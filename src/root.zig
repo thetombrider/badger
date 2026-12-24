@@ -1,0 +1,23 @@
+pub const types = @import("types.zig");
+pub const provider = @import("provider.zig");
+pub const tools = @import("tools.zig");
+pub const hooks = @import("hooks.zig");
+pub const mcp = @import("mcp.zig");
+pub const plugins = @import("plugins.zig");
+pub const session = @import("session.zig");
+pub const hub = @import("hub.zig");
+pub const agent = @import("agent.zig");
+pub const cli = @import("cli.zig");
+
+test {
+    _ = types;
+    _ = provider;
+    _ = tools;
+    _ = hooks;
+    _ = mcp;
+    _ = plugins;
+    _ = session;
+    _ = hub;
+    _ = agent;
+    _ = cli;
+}

@@ -1,0 +1,479 @@
+const std = @import("std");
+const Io = std.Io;
+const types = @import("types.zig");
+
+pub const StreamCallbacks = struct {
+    ctx: ?*anyopaque = null,
+    on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
+};
+
+pub const CompletionResult = struct {
+    content: []u8,
+    tool_calls: []types.ToolCall,
+    usage: types.Usage,
+    finish_reason: []u8,
+
+    pub fn deinit(self: *CompletionResult, gpa: std.mem.Allocator) void {
+        gpa.free(self.content);
+        for (self.tool_calls) |*tc| tc.deinit(gpa);
+        if (self.tool_calls.len > 0) gpa.free(self.tool_calls);
+        gpa.free(self.finish_reason);
+    }
+};
+
+const ToolCallBuilder = struct {
+    index: usize,
+    id: std.ArrayList(u8) = .empty,
+    name: std.ArrayList(u8) = .empty,
+    arguments: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *ToolCallBuilder, gpa: std.mem.Allocator) void {
+        self.id.deinit(gpa);
+        self.name.deinit(gpa);
+        self.arguments.deinit(gpa);
+    }
+};
+
+pub const SseAccumulator = struct {
+    gpa: std.mem.Allocator,
+    content: std.ArrayList(u8) = .empty,
+    tool_builders: std.ArrayList(ToolCallBuilder) = .empty,
+    usage: types.Usage = .{},
+    finish_reason: std.ArrayList(u8) = .empty,
+    callbacks: StreamCallbacks = .{},
+    done: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, callbacks: StreamCallbacks) SseAccumulator {
+        return .{
+            .gpa = gpa,
+            .callbacks = callbacks,
+        };
+    }
+
+    pub fn deinit(self: *SseAccumulator) void {
+        self.content.deinit(self.gpa);
+        for (self.tool_builders.items) |*tb| tb.deinit(self.gpa);
+        self.tool_builders.deinit(self.gpa);
+        self.finish_reason.deinit(self.gpa);
+    }
+
+    pub fn feedLine(self: *SseAccumulator, raw_line: []const u8) !void {
+        const line = std.mem.trimEnd(u8, raw_line, "\r\n");
+        if (line.len == 0) return;
+        if (line[0] == ':') return; // SSE comment / keepalive (OpenRouter sends `: OPENROUTER PROCESSING`)
+
+        const prefix = "data:";
+        if (!std.mem.startsWith(u8, line, prefix)) return;
+        const payload = std.mem.trim(u8, line[prefix.len..], " \t");
+        if (payload.len == 0) return;
+        if (std.mem.eql(u8, payload, "[DONE]")) {
+            self.done = true;
+            return;
+        }
+
+        try self.applyChunkJson(payload);
+    }
+
+    pub fn applyChunkJson(self: *SseAccumulator, payload: []const u8) !void {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, payload, .{}) catch return;
+        defer parsed.deinit();
+
+        if (parsed.value != .object) return;
+        const root = parsed.value.object;
+
+        if (root.get("usage")) |u_val| {
+            if (u_val == .object) {
+                const u_obj = u_val.object;
+                if (u_obj.get("prompt_tokens")) |v| {
+                    if (v == .integer and v.integer >= 0) self.usage.prompt_tokens = @intCast(v.integer);
+                }
+                if (u_obj.get("completion_tokens")) |v| {
+                    if (v == .integer and v.integer >= 0) self.usage.completion_tokens = @intCast(v.integer);
+                }
+                if (u_obj.get("total_tokens")) |v| {
+                    if (v == .integer and v.integer >= 0) self.usage.total_tokens = @intCast(v.integer);
+                }
+            }
+        }
+
+        const choices_val = root.get("choices") orelse return;
+        if (choices_val != .array or choices_val.array.items.len == 0) return;
+        const choice0 = choices_val.array.items[0];
+        if (choice0 != .object) return;
+
+        if (choice0.object.get("finish_reason")) |fr| {
+            if (fr == .string and fr.string.len > 0) {
+                self.finish_reason.clearRetainingCapacity();
+                try self.finish_reason.appendSlice(self.gpa, fr.string);
+            }
+        }
+
+        // Handle both streaming `delta` and non-streaming `message`
+        const delta_val = choice0.object.get("delta") orelse choice0.object.get("message") orelse return;
+        if (delta_val != .object) return;
+        const delta = delta_val.object;
+
+        if (delta.get("content")) |c_val| {
+            if (c_val == .string and c_val.string.len > 0) {
+                try self.content.appendSlice(self.gpa, c_val.string);
+                if (self.callbacks.on_text_delta) |cb| {
+                    cb(self.callbacks.ctx, c_val.string);
+                }
+            }
+        }
+
+        if (delta.get("tool_calls")) |tc_val| {
+            if (tc_val == .array) {
+                for (tc_val.array.items, 0..) |item, pos| {
+                    if (item != .object) continue;
+                    const obj = item.object;
+                    const idx: usize = blk: {
+                        if (obj.get("index")) |iv| {
+                            if (iv == .integer and iv.integer >= 0) break :blk @intCast(iv.integer);
+                        }
+                        break :blk pos;
+                    };
+
+                    const builder = try self.getOrCreateToolBuilder(idx);
+
+                    if (obj.get("id")) |id_v| {
+                        if (id_v == .string and id_v.string.len > 0) {
+                            builder.id.clearRetainingCapacity();
+                            try builder.id.appendSlice(self.gpa, id_v.string);
+                        }
+                    }
+
+                    if (obj.get("function")) |fn_v| {
+                        if (fn_v == .object) {
+                            if (fn_v.object.get("name")) |n_v| {
+                                if (n_v == .string and n_v.string.len > 0) {
+                                    try builder.name.appendSlice(self.gpa, n_v.string);
+                                }
+                            }
+                            if (fn_v.object.get("arguments")) |a_v| {
+                                if (a_v == .string and a_v.string.len > 0) {
+                                    try builder.arguments.appendSlice(self.gpa, a_v.string);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn getOrCreateToolBuilder(self: *SseAccumulator, idx: usize) !*ToolCallBuilder {
+        for (self.tool_builders.items) |*tb| {
+            if (tb.index == idx) return tb;
+        }
+        try self.tool_builders.append(self.gpa, .{ .index = idx });
+        return &self.tool_builders.items[self.tool_builders.items.len - 1];
+    }
+
+    pub fn finalize(self: *SseAccumulator) !CompletionResult {
+        const content = try self.content.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(content);
+
+        const finish_reason = try self.finish_reason.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(finish_reason);
+
+        var tcs = try self.gpa.alloc(types.ToolCall, self.tool_builders.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (tcs[0..built]) |*tc| tc.deinit(self.gpa);
+            self.gpa.free(tcs);
+        }
+
+        for (self.tool_builders.items, 0..) |*tb, i| {
+            const id = if (tb.id.items.len > 0)
+                try tb.id.toOwnedSlice(self.gpa)
+            else
+                try std.fmt.allocPrint(self.gpa, "call_{d}", .{i});
+            errdefer self.gpa.free(id);
+
+            const name = try tb.name.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(name);
+
+            const arguments = if (tb.arguments.items.len > 0)
+                try tb.arguments.toOwnedSlice(self.gpa)
+            else
+                try self.gpa.dupe(u8, "{}");
+
+            tcs[i] = .{ .id = id, .name = name, .arguments = arguments };
+            built += 1;
+        }
+
+        return .{
+            .content = content,
+            .tool_calls = tcs,
+            .usage = self.usage,
+            .finish_reason = finish_reason,
+        };
+    }
+};
+
+pub fn buildRequestBody(
+    gpa: std.mem.Allocator,
+    config: types.ProviderConfig,
+    messages: []const types.Message,
+    tools: []const types.ToolDef,
+) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+
+    try jw.beginObject();
+    try jw.objectField("model");
+    try jw.write(config.model);
+    try jw.objectField("stream");
+    try jw.write(true);
+    try jw.objectField("max_tokens");
+    try jw.write(config.max_tokens);
+
+    // Ask OpenAI-compatible servers for usage stats in the final stream chunk
+    try jw.objectField("stream_options");
+    try jw.beginObject();
+    try jw.objectField("include_usage");
+    try jw.write(true);
+    try jw.endObject();
+
+    try jw.objectField("messages");
+    try jw.beginArray();
+    for (messages) |msg| {
+        try jw.beginObject();
+        try jw.objectField("role");
+        try jw.write(msg.role.asString());
+
+        if (msg.content) |c| {
+            try jw.objectField("content");
+            try jw.write(c);
+        } else if (msg.tool_calls.len > 0) {
+            try jw.objectField("content");
+            try jw.write(null);
+        } else {
+            try jw.objectField("content");
+            try jw.write("");
+        }
+
+        if (msg.tool_call_id) |tid| {
+            try jw.objectField("tool_call_id");
+            try jw.write(tid);
+        }
+        if (msg.tool_name) |tn| {
+            try jw.objectField("name");
+            try jw.write(tn);
+        }
+
+        if (msg.tool_calls.len > 0) {
+            try jw.objectField("tool_calls");
+            try jw.beginArray();
+            for (msg.tool_calls) |tc| {
+                try jw.beginObject();
+                try jw.objectField("id");
+                try jw.write(tc.id);
+                try jw.objectField("type");
+                try jw.write("function");
+                try jw.objectField("function");
+                try jw.beginObject();
+                try jw.objectField("name");
+                try jw.write(tc.name);
+                try jw.objectField("arguments");
+                try jw.write(tc.arguments);
+                try jw.endObject();
+                try jw.endObject();
+            }
+            try jw.endArray();
+        }
+        try jw.endObject();
+    }
+    try jw.endArray();
+
+    if (tools.len > 0) {
+        try jw.objectField("tools");
+        try jw.beginArray();
+        for (tools) |tool| {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("function");
+            try jw.objectField("function");
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(tool.name);
+            try jw.objectField("description");
+            try jw.write(tool.description);
+            try jw.objectField("parameters");
+            try jw.beginWriteRaw();
+            try aw.writer.writeAll(tool.parameters_json);
+            jw.endWriteRaw();
+            try jw.endObject();
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
+
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
+pub fn chatCompletionsUrl(gpa: std.mem.Allocator, base_url: []const u8) ![]u8 {
+    const trimmed = std.mem.trimEnd(u8, base_url, "/");
+    if (std.mem.endsWith(u8, trimmed, "/chat/completions")) {
+        return gpa.dupe(u8, trimmed);
+    }
+    return std.fmt.allocPrint(gpa, "{s}/chat/completions", .{trimmed});
+}
+
+pub fn streamCompletion(
+    gpa: std.mem.Allocator,
+    io: Io,
+    config: types.ProviderConfig,
+    messages: []const types.Message,
+    tools: []const types.ToolDef,
+    callbacks: StreamCallbacks,
+) !CompletionResult {
+    const url = try chatCompletionsUrl(gpa, config.base_url);
+    defer gpa.free(url);
+
+    const payload = try buildRequestBody(gpa, config, messages, tools);
+    defer gpa.free(payload);
+
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    const uri = try std.Uri.parse(url);
+
+    var extra_headers: std.ArrayList(std.http.Header) = .empty;
+    defer extra_headers.deinit(gpa);
+
+    var auth_header: ?[]u8 = null;
+    defer if (auth_header) |a| gpa.free(a);
+
+    if (config.api_key.len > 0) {
+        auth_header = try std.fmt.allocPrint(gpa, "Bearer {s}", .{config.api_key});
+        try extra_headers.append(gpa, .{ .name = "authorization", .value = auth_header.? });
+    }
+    try extra_headers.append(gpa, .{ .name = "accept", .value = "text/event-stream" });
+
+    if (config.preset == .openrouter or std.mem.indexOf(u8, config.base_url, "openrouter.ai") != null) {
+        try extra_headers.append(gpa, .{ .name = "http-referer", .value = "https://github.com/zagent" });
+        try extra_headers.append(gpa, .{ .name = "x-title", .value = "zagent" });
+    }
+
+    for (config.extra_headers) |h| {
+        try extra_headers.append(gpa, .{ .name = h.name, .value = h.value });
+    }
+
+    var req = try client.request(.POST, uri, .{
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+            // Request identity encoding so SSE chunks flush immediately without gzip buffering
+            .accept_encoding = .{ .override = "identity" },
+        },
+        .extra_headers = extra_headers.items,
+        .keep_alive = false,
+    });
+    defer req.deinit();
+
+    req.transfer_encoding = .{ .content_length = payload.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(payload);
+    try body.end();
+    try req.connection.?.flush();
+
+    var redirect_buf: [8 * 1024]u8 = undefined;
+    var response = try req.receiveHead(&redirect_buf);
+
+    // Read response.head fields BEFORE calling readerDecompressing (which invalidates response.head)
+    const status = response.head.status;
+    const is_json = if (response.head.content_type) |ct|
+        std.mem.indexOf(u8, ct, "application/json") != null
+    else
+        false;
+    var transfer_buf: [8 * 1024]u8 = undefined;
+    const decompress_buf: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try gpa.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try gpa.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    defer if (decompress_buf.len > 0) gpa.free(decompress_buf);
+
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+
+    if (status != .ok) {
+        var err_aw: Io.Writer.Allocating = .init(gpa);
+        defer err_aw.deinit();
+        _ = reader.streamRemaining(&err_aw.writer) catch {};
+        const err_body = err_aw.written();
+        const preview = if (err_body.len > 600) err_body[0..600] else err_body;
+        std.debug.print("\n[provider error {d}] {s}\n", .{ @intFromEnum(status), preview });
+        return error.ProviderHttpError;
+    }
+
+    var acc = SseAccumulator.init(gpa, callbacks);
+    defer acc.deinit();
+
+    if (is_json) {
+        // Non-streaming JSON fallback (some OpenAI-compatible servers ignore stream=true)
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        _ = reader.streamRemaining(&aw.writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            else => return err,
+        };
+        try acc.applyChunkJson(aw.written());
+        return acc.finalize();
+    }
+
+    while (true) {
+        const line_opt = reader.takeDelimiter('\n') catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            error.StreamTooLong => {
+                // Fallback for very long SSE lines (> transfer_buf): accumulate via streamDelimiter
+                var line_aw: Io.Writer.Allocating = .init(gpa);
+                defer line_aw.deinit();
+                _ = reader.streamDelimiter(&line_aw.writer, '\n') catch |e| switch (e) {
+                    error.EndOfStream => {
+                        if (line_aw.written().len > 0) try acc.feedLine(line_aw.written());
+                        break;
+                    },
+                    else => return e,
+                };
+                _ = reader.takeByte() catch {};
+                try acc.feedLine(line_aw.written());
+                if (acc.done) break;
+                continue;
+            },
+        };
+        const line = line_opt orelse break;
+        try acc.feedLine(line);
+        if (acc.done) break;
+    }
+
+    return acc.finalize();
+}
+
+test "SseAccumulator parses streamed text and tool call deltas" {
+    const gpa = std.testing.allocator;
+    var acc = SseAccumulator.init(gpa, .{});
+    defer acc.deinit();
+
+    try acc.feedLine(": OPENROUTER PROCESSING");
+    try acc.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}");
+    try acc.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}");
+    try acc.feedLine("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}");
+    try acc.feedLine("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.zig\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}");
+    try acc.feedLine("data: [DONE]");
+
+    var res = try acc.finalize();
+    defer res.deinit(gpa);
+
+    try std.testing.expectEqualStrings("Hello world", res.content);
+    try std.testing.expectEqual(@as(usize, 1), res.tool_calls.len);
+    try std.testing.expectEqualStrings("call_1", res.tool_calls[0].id);
+    try std.testing.expectEqualStrings("read_file", res.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", res.tool_calls[0].arguments);
+    try std.testing.expectEqual(@as(u64, 15), res.usage.total_tokens);
+    try std.testing.expectEqualStrings("tool_calls", res.finish_reason);
+}
