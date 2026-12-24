@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const zagent = @import("zagent");
 
@@ -25,6 +26,7 @@ const ParsedArgs = struct {
     json_output: bool = false,
     // Multi-process peer flags
     bus_dir: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
     peer_name: ?[]const u8 = null,
     spawner_name: ?[]const u8 = null,
     task: ?[]const u8 = null,
@@ -98,6 +100,12 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             out.bus_dir = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--session")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.session_id = args[i];
             continue;
         }
         if (std.mem.eql(u8, arg, "--name")) {
@@ -210,7 +218,7 @@ pub fn main(init: std.process.Init) !void {
                     Io.File.stdout().writeStreamingAll(io, "No saved sessions.\n") catch {};
                 } else {
                     for (list.items) |s| {
-                        const line = try std.fmt.allocPrint(gpa, "{s}  ({d} messages)\n", .{ s.id, s.message_count });
+                        const line = try std.fmt.allocPrint(gpa, "{s}  ({d} room, {d} main msgs)\n", .{ s.id, s.room_count, s.message_count });
                         defer gpa.free(line);
                         Io.File.stdout().writeStreamingAll(io, line) catch {};
                     }
@@ -291,6 +299,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const session_id: []u8 = blk: {
+        if (parsed.session_id) |sid| break :blk try gpa.dupe(u8, sid);
         if (parsed.resume_id) |rid| break :blk try gpa.dupe(u8, rid);
         if (parsed.continue_latest) {
             if (try zagent.session.findLatestSessionId(gpa, io)) |latest| break :blk latest;
@@ -300,7 +309,7 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(session_id);
 
     const own_bus_dir: ?[]u8 = if (parsed.bus_dir == null)
-        try std.fmt.allocPrint(gpa, ".zagent/bus/{s}", .{session_id})
+        try zagent.session.sessionBusDirPath(gpa, session_id)
     else
         null;
     defer if (own_bus_dir) |d| gpa.free(d);
@@ -311,6 +320,7 @@ pub fn main(init: std.process.Init) !void {
     var hub = try zagent.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
     defer hub.deinit();
     hub.owns_bus = (parsed.bus_dir == null);
+    try hub.setSessionId(session_id);
     if (cwd_owned) |c| try hub.setCwd(c);
     if (parsed.mode == .interactive and is_tty) {
         hub.spawn_mode = detectSpawnMode(gpa, io, env);
@@ -330,7 +340,7 @@ pub fn main(init: std.process.Init) !void {
     main_agent.publish_tool_events = true;
 
     if (parsed.continue_latest or parsed.resume_id != null) {
-        var saved = try zagent.session.loadSession(gpa, io, session_id);
+        var saved = try zagent.session.loadSession(gpa, io, session_id, my_name);
         defer saved.deinit(gpa);
         try main_agent.loadSavedMessages(&saved);
     }
@@ -362,9 +372,22 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn detectSpawnMode(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) zagent.hub.SpawnMode {
+    if (env.get("REX_BLOCK") != null or env.get("REX_SERVER") != null) return .rex;
     if (env.get("TMUX") != null) return .tmux;
+
+    const path_env = env.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin";
+
+    if (builtin.os.tag == .macos) {
+        if (env.get("TERM_PROGRAM")) |tp| {
+            if (std.mem.eql(u8, tp, "iTerm.app")) return .macos_iterm;
+            if (std.mem.eql(u8, tp, "ghostty") and existsInPath(gpa, io, path_env, "ghostty")) return .ghostty;
+            if (std.mem.eql(u8, tp, "WezTerm") and existsInPath(gpa, io, path_env, "wezterm")) return .wezterm;
+        }
+        if (env.get("KITTY_WINDOW_ID") != null and existsInPath(gpa, io, path_env, "kitty")) return .kitty;
+        return .macos_terminal;
+    }
+
     if (env.get("DISPLAY") != null or env.get("WAYLAND_DISPLAY") != null) {
-        const path_env = env.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin";
         const candidates = [_]struct { bin: []const u8, mode: zagent.hub.SpawnMode }{
             .{ .bin = "konsole", .mode = .konsole },
             .{ .bin = "kitty", .mode = .kitty },

@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const hooks = @import("hooks.zig");
 const mcp = @import("mcp.zig");
 const plugins = @import("plugins.zig");
+const session = @import("session.zig");
 
 pub const PeerStatus = enum {
     running,
@@ -72,7 +73,10 @@ pub const EventCallback = *const fn (ctx: ?*anyopaque, ev: BusEvent) void;
 
 pub const SpawnMode = enum {
     headless,
+    rex,
     tmux,
+    macos_terminal,
+    macos_iterm,
     konsole,
     kitty,
     ghostty,
@@ -86,6 +90,7 @@ pub const AgentHub = struct {
     gpa: std.mem.Allocator,
     io: Io,
     bus_dir: []u8,
+    session_id: []u8 = &.{},
     self_exe: []u8,
     cwd: []u8 = &.{},
     owns_bus: bool = true,
@@ -154,6 +159,12 @@ pub const AgentHub = struct {
         self.gpa.free(self.bus_dir);
         self.gpa.free(self.self_exe);
         if (self.cwd.len > 0) self.gpa.free(self.cwd);
+        if (self.session_id.len > 0) self.gpa.free(self.session_id);
+    }
+
+    pub fn setSessionId(self: *AgentHub, sid: []const u8) !void {
+        if (self.session_id.len > 0) self.gpa.free(self.session_id);
+        self.session_id = try self.gpa.dupe(u8, sid);
     }
 
     pub fn setCwd(self: *AgentHub, path: []const u8) !void {
@@ -425,7 +436,7 @@ pub const AgentHub = struct {
 
         const initial_prompt = try std.fmt.allocPrint(
             self.gpa,
-            "Sibling peer '{s}' spawned you with this task:\n{s}\n\nCollaborate with '{s}' and other sibling peers via `send_message` and `read_messages`. You are also a full interactive session — the user may type follow-up prompts directly into your terminal.",
+            "Sibling peer '{s}' spawned you with this task:\n{s}\n\nCollaborate with '{s}' and other sibling peers via `send_message` and `read_messages`. Only send messages with real results or questions (no empty acknowledgments). You are also a full interactive session — the user may type follow-up prompts directly into your terminal.",
             .{ spawner_name, task, spawner_name },
         );
         defer self.gpa.free(initial_prompt);
@@ -433,19 +444,10 @@ pub const AgentHub = struct {
         const cwd_arg = if (self.cwd.len > 0) self.cwd else ".";
 
         if (self.spawn_mode != .headless) {
-            switch (self.spawn_mode) {
-                .tmux => try argv.appendSlice(self.gpa, &.{ "tmux", "split-window", "-d", "-h", "-c", cwd_arg, "--" }),
-                .konsole => try argv.appendSlice(self.gpa, &.{ "konsole", "--workdir", cwd_arg, "-e" }),
-                .kitty => try argv.appendSlice(self.gpa, &.{ "kitty", "--directory", cwd_arg }),
-                .ghostty => try argv.appendSlice(self.gpa, &.{ "ghostty", "-e" }),
-                .wezterm => try argv.appendSlice(self.gpa, &.{ "wezterm", "start", "--cwd", cwd_arg, "--" }),
-                .alacritty => try argv.appendSlice(self.gpa, &.{ "alacritty", "--working-directory", cwd_arg, "-e" }),
-                .gnome_terminal => try argv.appendSlice(self.gpa, &.{ "gnome-terminal", "--" }),
-                .xterm => try argv.appendSlice(self.gpa, &.{ "xterm", "-e" }),
-                .headless => unreachable,
-            }
+            var zagent_args: std.ArrayList([]const u8) = .empty;
+            defer zagent_args.deinit(self.gpa);
 
-            try argv.appendSlice(self.gpa, &.{
+            try zagent_args.appendSlice(self.gpa, &.{
                 self.self_exe,
                 "--bus",
                 self.bus_dir,
@@ -460,10 +462,50 @@ pub const AgentHub = struct {
                 "--model",
                 model,
             });
-            if (system_prompt_override) |sp| {
-                try argv.appendSlice(self.gpa, &.{ "--system-prompt", sp });
+            if (self.session_id.len > 0) {
+                try zagent_args.appendSlice(self.gpa, &.{ "--session", self.session_id });
             }
-            try argv.append(self.gpa, initial_prompt);
+            if (system_prompt_override) |sp| {
+                try zagent_args.appendSlice(self.gpa, &.{ "--system-prompt", sp });
+            }
+            try zagent_args.append(self.gpa, initial_prompt);
+
+            if (self.spawn_mode == .macos_terminal or self.spawn_mode == .macos_iterm) {
+                const shell_cmd = try buildShellCommand(self.gpa, cwd_arg, zagent_args.items);
+                defer self.gpa.free(shell_cmd);
+                const escaped = try escapeAppleScript(self.gpa, shell_cmd);
+                defer self.gpa.free(escaped);
+                const script = if (self.spawn_mode == .macos_iterm)
+                    try std.fmt.allocPrint(self.gpa, "tell application \"iTerm\" to create window with default profile command \"{s}\"", .{escaped})
+                else
+                    try std.fmt.allocPrint(self.gpa, "tell application \"Terminal\" to do script \"{s}\"", .{escaped});
+                defer self.gpa.free(script);
+
+                var child = try std.process.spawn(self.io, .{
+                    .argv = &.{ "osascript", "-e", script },
+                    .stdin = .ignore,
+                    .stdout = .ignore,
+                    .stderr = .ignore,
+                });
+                _ = child.wait(self.io) catch {};
+                return;
+            }
+
+            switch (self.spawn_mode) {
+                .rex => try argv.appendSlice(self.gpa, &.{
+                    "rex", "run", "--label", peer_name, "--split=right", "--focus=false", "--cwd", cwd_arg, "--shell=none", "--",
+                }),
+                .tmux => try argv.appendSlice(self.gpa, &.{ "tmux", "split-window", "-d", "-h", "-c", cwd_arg, "--" }),
+                .konsole => try argv.appendSlice(self.gpa, &.{ "konsole", "--workdir", cwd_arg, "-e" }),
+                .kitty => try argv.appendSlice(self.gpa, &.{ "kitty", "--directory", cwd_arg }),
+                .ghostty => try argv.appendSlice(self.gpa, &.{ "ghostty", "-e" }),
+                .wezterm => try argv.appendSlice(self.gpa, &.{ "wezterm", "start", "--cwd", cwd_arg, "--" }),
+                .alacritty => try argv.appendSlice(self.gpa, &.{ "alacritty", "--working-directory", cwd_arg, "-e" }),
+                .gnome_terminal => try argv.appendSlice(self.gpa, &.{ "gnome-terminal", "--" }),
+                .xterm => try argv.appendSlice(self.gpa, &.{ "xterm", "-e" }),
+                .headless, .macos_terminal, .macos_iterm => unreachable,
+            }
+            try argv.appendSlice(self.gpa, zagent_args.items);
 
             var child = try std.process.spawn(self.io, .{
                 .argv = argv.items,
@@ -472,8 +514,9 @@ pub const AgentHub = struct {
                 .stderr = .ignore,
             });
 
-            if (self.spawn_mode == .tmux) {
-                // Wait briefly for tmux split-window to finish, then tile panes neatly
+            if (self.spawn_mode == .rex) {
+                _ = child.wait(self.io) catch {};
+            } else if (self.spawn_mode == .tmux) {
                 _ = child.wait(self.io) catch {};
                 var tile = std.process.spawn(self.io, .{
                     .argv = &.{ "tmux", "select-layout", "tiled" },
@@ -558,8 +601,10 @@ pub const AgentHub = struct {
         }
 
         if (delivered > 0) {
-            const preview = if (body.len > 140) body[0..140] else body;
-            self.publishEvent("msg", from, to, preview, body, false);
+            if (self.session_id.len > 0) {
+                session.appendRoomMessage(self.gpa, self.io, self.session_id, from, to, body) catch {};
+            }
+            self.publishEvent("msg", from, to, body, body, false);
         }
 
         return delivered;
@@ -791,6 +836,46 @@ fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 
 pub fn currentPid() i64 {
     return @intCast(std.os.linux.getpid());
+}
+
+fn buildShellCommand(gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try aw.writer.writeAll("cd ");
+    try writeShellSingleQuoted(&aw.writer, cwd);
+    try aw.writer.writeAll(" &&");
+    for (args) |a| {
+        try aw.writer.writeByte(' ');
+        try writeShellSingleQuoted(&aw.writer, a);
+    }
+    return aw.toOwnedSlice();
+}
+
+fn writeShellSingleQuoted(w: *Io.Writer, s: []const u8) !void {
+    try w.writeByte('\'');
+    for (s) |c| {
+        if (c == '\'') {
+            try w.writeAll("'\\''");
+        } else {
+            try w.writeByte(c);
+        }
+    }
+    try w.writeByte('\'');
+}
+
+fn escapeAppleScript(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    for (s) |c| {
+        switch (c) {
+            '\\' => try aw.writer.writeAll("\\\\"),
+            '"' => try aw.writer.writeAll("\\\""),
+            '\n' => try aw.writer.writeAll("\\n"),
+            '\r' => {},
+            else => try aw.writer.writeByte(c),
+        }
+    }
+    return aw.toOwnedSlice();
 }
 
 test "AgentHub IPC bus delivers direct and broadcast messages between peers" {

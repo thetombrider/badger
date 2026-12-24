@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const agent_mod = @import("agent.zig");
 const hub_mod = @import("hub.zig");
 const md = @import("markdown.zig");
+const session = @import("session.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -15,7 +16,9 @@ pub const CliContext = struct {
     json_mode: bool = false,
     out_mutex: Io.Mutex = .init,
     renderer: md.StreamRenderer,
-    // Inline prompt state (guarded by out_mutex) so background bus events never split the prompt
+    // Inline prompt & streaming state (guarded by out_mutex)
+    turn_active: bool = false,
+    pending_events: std.ArrayList([]u8) = .empty,
     prompt_active: bool = false,
     prompt_cursor_row: usize = 0,
     prompt_text: []const u8 = "",
@@ -41,7 +44,20 @@ pub const CliContext = struct {
     }
 
     pub fn deinit(self: *CliContext) void {
+        for (self.pending_events.items) |ev| self.gpa.free(ev);
+        self.pending_events.deinit(self.gpa);
         self.renderer.deinit();
+    }
+
+    pub fn flushPendingEvents(self: *CliContext) void {
+        self.out_mutex.lockUncancelable(self.io);
+        defer self.out_mutex.unlock(self.io);
+        if (self.pending_events.items.len == 0) return;
+        for (self.pending_events.items) |line| {
+            Io.File.stderr().writeStreamingAll(self.io, line) catch {};
+            self.gpa.free(line);
+        }
+        self.pending_events.clearRetainingCapacity();
     }
 
     pub fn writeStdout(self: *CliContext, bytes: []const u8) void {
@@ -140,49 +156,53 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
         line_opt = if (cli.is_tty)
             std.fmt.allocPrint(
                 cli.gpa,
-                "  {s}◇{s} {s}{s}{s} {s}{s}{s}\n",
+                "  {s}◇{s} {s}@{s}{s} {s}{s}{s}\n",
                 .{ md.FG_ACCENT, md.RESET, a_color, ev.agent, md.RESET, md.FG_DIM, ev.text, md.RESET },
             ) catch return
         else
             std.fmt.allocPrint(cli.gpa, "  [peer] {s} {s}\n", .{ ev.agent, ev.text }) catch return;
     } else if (std.mem.eql(u8, ev.kind, "msg")) {
+        // Hybrid room feed: show clean conversational message without mid-sentence tearing
         var clean: std.ArrayList(u8) = .empty;
         defer clean.deinit(cli.gpa);
         for (ev.text) |c| {
-            if (clean.items.len >= 96) break;
-            if (c == '\n' or c == '\r') {
-                clean.append(cli.gpa, ' ') catch break;
+            if (clean.items.len >= 220) break;
+            if (c == '\r') continue;
+            if (c == '\n') {
+                clean.appendSlice(cli.gpa, "\n  ") catch break;
             } else {
                 clean.append(cli.gpa, c) catch break;
             }
         }
-        const ellipsis = if (ev.text.len > 96) "…" else "";
+        const ellipsis = if (ev.text.len > 220) "…" else "";
 
         line_opt = if (cli.is_tty)
             std.fmt.allocPrint(
                 cli.gpa,
-                "  {s}◆{s} {s}{s}{s} {s}→{s} {s}{s}{s}  {s}\"{s}{s}\"{s}\n",
-                .{ md.FG_WARN, md.RESET, a_color, ev.agent, md.RESET, md.FG_DIM, md.RESET, t_color, ev.target, md.RESET, md.FG_TEXT, clean.items, ellipsis, md.RESET },
+                "\n  {s}{s}@{s}{s} {s}→{s} {s}@{s}{s}\n  {s}{s}{s}{s}\n\n",
+                .{ md.BOLD, a_color, ev.agent, md.RESET, md.FG_DIM, md.RESET, t_color, ev.target, md.RESET, md.FG_TEXT, clean.items, ellipsis, md.RESET },
             ) catch return
         else
-            std.fmt.allocPrint(cli.gpa, "  [chat] {s} -> {s}: {s}{s}\n", .{ ev.agent, ev.target, clean.items, ellipsis }) catch return;
-    } else if (std.mem.eql(u8, ev.kind, "tool") and !std.mem.eql(u8, ev.agent, cli.agent.name)) {
-        const dot_color = if (ev.is_error) md.FG_RED else md.FG_DIM;
+            std.fmt.allocPrint(cli.gpa, "  [room] @{s} -> @{s}: {s}{s}\n", .{ ev.agent, ev.target, clean.items, ellipsis }) catch return;
+    } else if (std.mem.eql(u8, ev.kind, "tool") and !cli.is_tty and !std.mem.eql(u8, ev.agent, cli.agent.name)) {
+        // In non-TTY/ask mode keep compact remote tool trace; in interactive TTY panes tool work stays private per pane (Ctrl+O shows all)
         const dot = if (ev.is_error) "✗" else "●";
-        line_opt = if (cli.is_tty)
-            std.fmt.allocPrint(
-                cli.gpa,
-                "  {s}{s}{s} {s}{s}{s} {s}{s}{s}\n",
-                .{ dot_color, dot, md.RESET, a_color, ev.agent, md.RESET, md.FG_SECONDARY, ev.text, md.RESET },
-            ) catch return
-        else
-            std.fmt.allocPrint(cli.gpa, "  {s} [{s}] {s}\n", .{ dot, ev.agent, ev.text }) catch return;
+        line_opt = std.fmt.allocPrint(cli.gpa, "  {s} [{s}] {s}\n", .{ dot, ev.agent, ev.text }) catch return;
     }
 
     const line = line_opt orelse return;
 
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
+
+    if (cli.turn_active) {
+        // Queue until current agent finishes streaming so prose is never interrupted
+        if (cli.gpa.dupe(u8, line)) |dup| {
+            cli.pending_events.append(cli.gpa, dup) catch cli.gpa.free(dup);
+        } else |_| {}
+        return;
+    }
+
     cli.flushMarkdownLocked();
 
     if (cli.prompt_active) {
@@ -359,6 +379,38 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                     continue;
                 }
 
+                // Hybrid @mention routing: `@peer msg` or `@all msg` routes directly over the bus
+                if (trimmed[0] == '@' and trimmed.len > 1) {
+                    const sp = std.mem.indexOfScalar(u8, trimmed, ' ');
+                    const mention = if (sp) |idx| trimmed[1..idx] else trimmed[1..];
+                    const body = if (sp) |idx| std.mem.trim(u8, trimmed[idx + 1 ..], " \t") else "";
+                    if (body.len > 0) {
+                        if (std.mem.eql(u8, mention, "all")) {
+                            _ = cli.hub.sendMessage("you", "*", body) catch 0;
+                            cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
+                            try executeInteractiveTurn(cli, body);
+                            continue;
+                        }
+                        if (!std.mem.eql(u8, mention, cli.agent.name)) {
+                            const delivered = cli.hub.sendMessage("you", mention, body) catch 0;
+                            if (delivered > 0) {
+                                cli.printStdout("  {s}→ routed to @{s}{s}\n\n", .{ md.FG_DIM, mention, md.RESET });
+                                continue;
+                            }
+                        } else {
+                            if (cli.hub.session_id.len > 0) {
+                                session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, body) catch {};
+                            }
+                            cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
+                            try executeInteractiveTurn(cli, body);
+                            continue;
+                        }
+                    }
+                }
+
+                if (cli.hub.session_id.len > 0) {
+                    session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, trimmed) catch {};
+                }
                 cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                 try executeInteractiveTurn(cli, trimmed);
             },
@@ -369,11 +421,24 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
 fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
     cli.renderer.reset();
 
+    if (cli.is_tty) {
+        const a_col = md.agentColor(cli.agent.name);
+        cli.printStdout("  {s}{s}@{s}{s}\n", .{ md.BOLD, a_col, cli.agent.name, md.RESET });
+    }
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    cli.turn_active = true;
+    cli.out_mutex.unlock(cli.io);
+
     const reply = cli.agent.runTurn(prompt, .{
         .ctx = cli,
         .on_text_delta = onTextDelta,
         .on_tool_result = onToolResult,
     }) catch |err| {
+        cli.out_mutex.lockUncancelable(cli.io);
+        cli.turn_active = false;
+        cli.out_mutex.unlock(cli.io);
+        cli.flushPendingEvents();
         cli.printStderr("\n  {s}✗ error: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
         return;
     };
@@ -381,10 +446,16 @@ fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
 
     cli.out_mutex.lockUncancelable(cli.io);
     cli.flushMarkdownLocked();
+    cli.turn_active = false;
     cli.out_mutex.unlock(cli.io);
 
-    cli.hub.pollEvents();
+    if (cli.hub.session_id.len > 0 and reply.len > 0) {
+        session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, cli.agent.name, "you", reply) catch {};
+    }
+
     cli.writeStdout("\n");
+    cli.hub.pollEvents();
+    cli.flushPendingEvents();
 }
 
 fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
@@ -804,15 +875,42 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     const tok_str = formatTokens(cli.gpa, cli.agent.usage.total_tokens);
     defer cli.gpa.free(tok_str);
 
-    // Build single-line footer and clip to terminal width so footer never wraps
-    const footer_raw = std.fmt.allocPrint(
-        cli.gpa,
-        "{s} · {s} · {s} · Ctrl+O details · /help",
-        .{ cli.agent.name, cli.agent.provider_config.model, tok_str },
-    ) catch return;
+    // Build single-line footer with live peer status dots and clip to terminal width so footer never wraps
+    var peer_aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer peer_aw.deinit();
+    if (cli.hub.listPeers()) |peers_val| {
+        var peers = peers_val;
+        defer {
+            for (peers.items) |*p| p.deinit(cli.gpa);
+            peers.deinit(cli.gpa);
+        }
+        for (peers.items, 0..) |p, idx| {
+            if (idx > 0) peer_aw.writer.writeAll("  ") catch {};
+            const dot = switch (p.status) {
+                .running => "●",
+                .idle => "○",
+                .done => "✓",
+                .failed => "✗",
+            };
+            peer_aw.writer.print("{s} {s}", .{ dot, p.name }) catch {};
+        }
+    } else |_| {}
+
+    const footer_raw = if (peer_aw.written().len > 0)
+        std.fmt.allocPrint(
+            cli.gpa,
+            "{s} · {s} · {s} · Ctrl+O details · /help",
+            .{ cli.agent.name, tok_str, peer_aw.written() },
+        ) catch return
+    else
+        std.fmt.allocPrint(
+            cli.gpa,
+            "{s} · {s} · {s} · Ctrl+O details · /help",
+            .{ cli.agent.name, cli.agent.provider_config.model, tok_str },
+        ) catch return;
     defer cli.gpa.free(footer_raw);
     const max_footer = if (cols > 4) cols - 4 else 16;
-    const footer_txt = if (footer_raw.len > max_footer) footer_raw[0..max_footer] else footer_raw;
+    const footer_txt = truncateUtf8Safe(footer_raw, max_footer);
 
     const a_col = md.agentColor(cli.agent.name);
 
@@ -885,9 +983,22 @@ fn clearInlinePromptAndPrintSubmitted(cli: *CliContext, text: []const u8) void {
     const a_col = md.agentColor(cli.agent.name);
     const out = std.fmt.allocPrint(
         cli.gpa,
-        "  {s}┃{s}{s} {s}{s} {s}\n\n",
-        .{ a_col, md.RESET, md.BG_SURFACE, md.FG_HEADING, text, md.RESET },
+        "  {s}┃{s}{s} {s}you{s}{s}  {s}{s} {s}\n\n",
+        .{ a_col, md.RESET, md.BG_SURFACE, md.FG_DIM, md.RESET, md.BG_SURFACE, md.FG_HEADING, text, md.RESET },
     ) catch return;
     defer cli.gpa.free(out);
     CliContext.writeStdoutUnlocked(out, cli.io);
+}
+
+fn truncateUtf8Safe(s: []const u8, max_cols: usize) []const u8 {
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + seq_len > s.len) break;
+        if (col + 1 > max_cols) break;
+        i += seq_len;
+        col += 1;
+    }
+    return s[0..i];
 }

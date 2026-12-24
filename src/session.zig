@@ -5,9 +5,23 @@ const types = @import("types.zig");
 pub const SessionInfo = struct {
     id: []u8,
     message_count: usize,
+    room_count: usize = 0,
 
     pub fn deinit(self: *SessionInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
+    }
+};
+
+pub const RoomEntry = struct {
+    ts: i64,
+    from: []u8,
+    to: []u8,
+    body: []u8,
+
+    pub fn deinit(self: *RoomEntry, gpa: std.mem.Allocator) void {
+        gpa.free(self.from);
+        gpa.free(self.to);
+        gpa.free(self.body);
     }
 };
 
@@ -18,17 +32,110 @@ pub fn generateSessionId(gpa: std.mem.Allocator, io: Io) ![]u8 {
     return std.fmt.allocPrint(gpa, "s-{d}-{x:0>6}", .{ secs, sub & 0xffffff });
 }
 
-fn sessionsDirPath() []const u8 {
+fn sessionsRootPath() []const u8 {
     return ".zagent/sessions";
 }
 
-pub fn sessionFilePath(gpa: std.mem.Allocator, session_id: []const u8) ![]u8 {
-    return std.fmt.allocPrint(gpa, "{s}/{s}.jsonl", .{ sessionsDirPath(), session_id });
+pub fn sessionDirPath(gpa: std.mem.Allocator, session_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ sessionsRootPath(), session_id });
 }
 
-pub fn appendMessage(gpa: std.mem.Allocator, io: Io, session_id: []const u8, msg: types.Message) !void {
-    try Io.Dir.cwd().createDirPath(io, sessionsDirPath());
-    const path = try sessionFilePath(gpa, session_id);
+pub fn sessionBusDirPath(gpa: std.mem.Allocator, session_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}/{s}/bus", .{ sessionsRootPath(), session_id });
+}
+
+pub fn roomFilePath(gpa: std.mem.Allocator, session_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}/{s}/room.jsonl", .{ sessionsRootPath(), session_id });
+}
+
+pub fn agentFilePath(gpa: std.mem.Allocator, session_id: []const u8, agent_name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}/{s}/agents/{s}.jsonl", .{ sessionsRootPath(), session_id, agent_name });
+}
+
+pub fn appendRoomMessage(
+    gpa: std.mem.Allocator,
+    io: Io,
+    session_id: []const u8,
+    from: []const u8,
+    to: []const u8,
+    body: []const u8,
+) !void {
+    const sdir = try sessionDirPath(gpa, session_id);
+    defer gpa.free(sdir);
+    try Io.Dir.cwd().createDirPath(io, sdir);
+
+    const path = try roomFilePath(gpa, session_id);
+    defer gpa.free(path);
+
+    const ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("ts");
+    try jw.write(ts);
+    try jw.objectField("from");
+    try jw.write(from);
+    try jw.objectField("to");
+    try jw.write(to);
+    try jw.objectField("body");
+    try jw.write(body);
+    try jw.endObject();
+    try aw.writer.writeByte('\n');
+
+    try appendLineToFile(gpa, io, path, aw.written());
+}
+
+pub fn loadRoom(gpa: std.mem.Allocator, io: Io, session_id: []const u8) !std.ArrayList(RoomEntry) {
+    var entries: std.ArrayList(RoomEntry) = .empty;
+    errdefer {
+        for (entries.items) |*e| e.deinit(gpa);
+        entries.deinit(gpa);
+    }
+
+    const path = try roomFilePath(gpa, session_id);
+    defer gpa.free(path);
+
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch return entries;
+    defer gpa.free(raw);
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        const from_v = obj.get("from") orelse continue;
+        const to_v = obj.get("to") orelse continue;
+        const body_v = obj.get("body") orelse continue;
+        if (from_v != .string or to_v != .string or body_v != .string) continue;
+        const ts: i64 = if (obj.get("ts")) |tv| (if (tv == .integer) tv.integer else 0) else 0;
+
+        try entries.append(gpa, .{
+            .ts = ts,
+            .from = try gpa.dupe(u8, from_v.string),
+            .to = try gpa.dupe(u8, to_v.string),
+            .body = try gpa.dupe(u8, body_v.string),
+        });
+    }
+    return entries;
+}
+
+pub fn appendMessage(
+    gpa: std.mem.Allocator,
+    io: Io,
+    session_id: []const u8,
+    agent_name: []const u8,
+    msg: types.Message,
+) !void {
+    const agents_dir = try std.fmt.allocPrint(gpa, "{s}/{s}/agents", .{ sessionsRootPath(), session_id });
+    defer gpa.free(agents_dir);
+    try Io.Dir.cwd().createDirPath(io, agents_dir);
+
+    const path = try agentFilePath(gpa, session_id, agent_name);
     defer gpa.free(path);
 
     var aw: Io.Writer.Allocating = .init(gpa);
@@ -68,29 +175,37 @@ pub fn appendMessage(gpa: std.mem.Allocator, io: Io, session_id: []const u8, msg
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
-    // Read existing + append (simple, portable in Zig 0.17 Io.Dir)
+    try appendLineToFile(gpa, io, path, aw.written());
+}
+
+fn appendLineToFile(gpa: std.mem.Allocator, io: Io, path: []const u8, line: []const u8) !void {
     const existing = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch null;
     defer if (existing) |e| gpa.free(e);
 
     if (existing) |e| {
-        const combined = try gpa.alloc(u8, e.len + aw.written().len);
+        const combined = try gpa.alloc(u8, e.len + line.len);
         defer gpa.free(combined);
         @memcpy(combined[0..e.len], e);
-        @memcpy(combined[e.len..], aw.written());
+        @memcpy(combined[e.len..], line);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = combined });
     } else {
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line });
     }
 }
 
-pub fn loadSession(gpa: std.mem.Allocator, io: Io, session_id: []const u8) !std.ArrayList(types.Message) {
+pub fn loadSession(
+    gpa: std.mem.Allocator,
+    io: Io,
+    session_id: []const u8,
+    agent_name: []const u8,
+) !std.ArrayList(types.Message) {
     var msgs: std.ArrayList(types.Message) = .empty;
     errdefer {
         for (msgs.items) |*m| m.deinit(gpa);
         msgs.deinit(gpa);
     }
 
-    const path = try sessionFilePath(gpa, session_id);
+    const path = try agentFilePath(gpa, session_id, agent_name);
     defer gpa.free(path);
 
     const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch return msgs;
@@ -151,6 +266,17 @@ pub fn loadSession(gpa: std.mem.Allocator, io: Io, session_id: []const u8) !std.
     return msgs;
 }
 
+fn countFileLines(gpa: std.mem.Allocator, io: Io, path: []const u8) usize {
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch return 0;
+    defer gpa.free(raw);
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |l| {
+        if (std.mem.trim(u8, l, " \t\r").len > 0) count += 1;
+    }
+    return count;
+}
+
 pub fn listSessions(gpa: std.mem.Allocator, io: Io) !std.ArrayList(SessionInfo) {
     var list: std.ArrayList(SessionInfo) = .empty;
     errdefer {
@@ -158,29 +284,23 @@ pub fn listSessions(gpa: std.mem.Allocator, io: Io) !std.ArrayList(SessionInfo) 
         list.deinit(gpa);
     }
 
-    var dir = Io.Dir.cwd().openDir(io, sessionsDirPath(), .{ .iterate = true }) catch return list;
+    var dir = Io.Dir.cwd().openDir(io, sessionsRootPath(), .{ .iterate = true }) catch return list;
     defer dir.close(io);
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
-        const id = entry.name[0 .. entry.name.len - ".jsonl".len];
+        if (entry.kind != .directory) continue;
+        const id = entry.name;
 
-        const path = try sessionFilePath(gpa, id);
-        defer gpa.free(path);
-        const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch "";
-        defer if (raw.len > 0) gpa.free(raw);
-
-        var count: usize = 0;
-        var lines = std.mem.splitScalar(u8, raw, '\n');
-        while (lines.next()) |l| {
-            if (std.mem.trim(u8, l, " \t\r").len > 0) count += 1;
-        }
+        const main_path = try agentFilePath(gpa, id, "main");
+        defer gpa.free(main_path);
+        const r_path = try roomFilePath(gpa, id);
+        defer gpa.free(r_path);
 
         try list.append(gpa, .{
             .id = try gpa.dupe(u8, id),
-            .message_count = count,
+            .message_count = countFileLines(gpa, io, main_path),
+            .room_count = countFileLines(gpa, io, r_path),
         });
     }
 
@@ -202,4 +322,34 @@ pub fn findLatestSessionId(gpa: std.mem.Allocator, io: Io) !?[]u8 {
     }
     if (list.items.len == 0) return null;
     return try gpa.dupe(u8, list.items[0].id);
+}
+
+test "unified session layout persists agent private thread and shared room.jsonl" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sid = "s-test-unified-001";
+    const sdir = try sessionDirPath(gpa, sid);
+    defer gpa.free(sdir);
+    Io.Dir.cwd().deleteTree(io, sdir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, sdir) catch {};
+
+    try appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("hello") });
+    try appendRoomMessage(gpa, io, sid, "you", "main", "hello");
+    try appendRoomMessage(gpa, io, sid, "main", "architect", "check src/hub.zig");
+
+    var msgs = try loadSession(gpa, io, sid, "main");
+    defer {
+        for (msgs.items) |*m| m.deinit(gpa);
+        msgs.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 1), msgs.items.len);
+    try std.testing.expectEqualStrings("hello", msgs.items[0].content.?);
+
+    var room = try loadRoom(gpa, io, sid);
+    defer {
+        for (room.items) |*e| e.deinit(gpa);
+        room.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 2), room.items.len);
+    try std.testing.expectEqualStrings("architect", room.items[1].to);
 }

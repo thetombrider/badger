@@ -119,7 +119,7 @@ pub const Agent = struct {
         };
         try self.messages.append(self.gpa, user_msg);
         if (self.session_id) |sid| {
-            session.appendMessage(self.gpa, self.io, sid, user_msg) catch {};
+            session.appendMessage(self.gpa, self.io, sid, self.name, user_msg) catch {};
         }
 
         var tool_defs: std.ArrayList(types.ToolDef) = .empty;
@@ -168,7 +168,7 @@ pub const Agent = struct {
             };
             try self.messages.append(self.gpa, assistant_msg);
             if (self.session_id) |sid| {
-                session.appendMessage(self.gpa, self.io, sid, assistant_msg) catch {};
+                session.appendMessage(self.gpa, self.io, sid, self.name, assistant_msg) catch {};
             }
 
             if (comp.content.len > 0) {
@@ -208,7 +208,7 @@ pub const Agent = struct {
                 };
                 try self.messages.append(self.gpa, tool_msg);
                 if (self.session_id) |sid| {
-                    session.appendMessage(self.gpa, self.io, sid, tool_msg) catch {};
+                    session.appendMessage(self.gpa, self.io, sid, self.name, tool_msg) catch {};
                 }
             }
         }
