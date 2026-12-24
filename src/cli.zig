@@ -27,6 +27,8 @@ pub const CliContext = struct {
     prompt_cursor_row: usize = 0,
     prompt_text: []const u8 = "",
     prompt_cursor: usize = 0,
+    slash_menu_idx: usize = 0,
+    slash_menu_dismissed: bool = false,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -615,13 +617,9 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     if (std.mem.eql(u8, head, "/model")) {
         if (it.next()) |new_model| {
-            const dup = try cli.dupeCfg(new_model);
-            cli.agent.provider_config.model = dup;
-            cli.hub.provider_config.model = dup;
-            cli.hub.setPeerStatus(cli.agent.name, dup, .idle);
-            cli.printStdout("  {s}Model hot-swapped to{s} {s}{s}{s} {s}({s}){s}\n\n", .{
-                md.FG_DIM, md.RESET, md.FG_HEADING, dup, md.RESET, md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET,
-            });
+            try applyModelHotSwap(cli, new_model);
+        } else if (cli.is_tty and !cli.json_mode) {
+            try runModelPicker(cli);
         } else {
             cli.printStdout("  {s}Model:{s} {s}{s}{s} {s}({s}){s}\n\n", .{
                 md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.model, md.RESET, md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET,
@@ -653,48 +651,15 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                 const url_arg = it.next();
                 const model_arg = it.next();
                 const key_arg = it.next();
-
-                const resolved_url = url_arg orelse (if (cli.env) |e| preset.resolveBaseUrlFromEnv(e) else preset.defaultBaseUrl());
-                if (resolved_url.len == 0) {
-                    cli.printStdout(
-                        "  {s}Endpoint URL required for {s}. Usage: /provider {s} <endpoint_url> [model/deployment] [api_key]{s}\n\n",
-                        .{ md.FG_RED, preset.asString(), preset.asString(), md.RESET },
-                    );
-                    return true;
-                }
-
-                const resolved_model = model_arg orelse (if (cli.env) |e| preset.resolveModelFromEnv(e) else preset.defaultModel());
-                const resolved_key = key_arg orelse (if (cli.env) |e| preset.resolveApiKeyFromEnv(e) else "");
-
-                const url_dup = try cli.dupeCfg(resolved_url);
-                const model_dup = try cli.dupeCfg(resolved_model);
-                const key_dup = try cli.dupeCfg(resolved_key);
-
-                cli.agent.provider_config.preset = preset;
-                cli.agent.provider_config.base_url = url_dup;
-                cli.agent.provider_config.model = model_dup;
-                cli.agent.provider_config.api_key = key_dup;
-                if (preset == .azure_foundry) {
-                    if (cli.env) |e| {
-                        cli.agent.provider_config.api_version = e.get("AZURE_OPENAI_API_VERSION");
-                    }
-                } else {
-                    cli.agent.provider_config.api_version = null;
-                }
-
-                cli.hub.provider_config = cli.agent.provider_config;
-                cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
-
-                const key_note = if (key_dup.len > 0 or preset == .ollama) "key ok" else "no key — run /apikey <key>";
-                cli.printStdout("  {s}Provider hot-swapped:{s} {s}{s}{s} · {s} · {s} {s}({s}){s}\n\n", .{
-                    md.FG_DIM, md.RESET, md.FG_HEADING, preset.asString(), md.RESET, model_dup, url_dup, md.FG_DIM, key_note, md.RESET,
-                });
+                try applyProviderHotSwap(cli, preset, url_arg, model_arg, key_arg);
             } else {
                 cli.printStdout(
                     "  {s}Unknown preset. Use: openrouter | opencode-go | azure-foundry | openai | ollama | custom{s}\n\n",
                     .{ md.FG_RED, md.RESET },
                 );
             }
+        } else if (cli.is_tty and !cli.json_mode) {
+            try runProviderPicker(cli);
         } else {
             cli.printStdout("  {s}Provider:{s} {s} ({s}) · {s}model:{s} {s}\n\n", .{
                 md.FG_DIM,
@@ -803,6 +768,8 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
     errdefer buf.deinit(cli.gpa);
     var cursor: usize = 0;
     var hist_idx: usize = history.len;
+    cli.slash_menu_idx = 0;
+    cli.slash_menu_dismissed = false;
 
     renderInlinePrompt(cli, buf.items, cursor);
 
@@ -832,15 +799,37 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
 
         const b = r.interface.takeByte() catch return .eof;
 
+        var slash_matches_buf: [SLASH_COMMANDS.len]usize = undefined;
+        const slash_matches = matchingSlashCommands(buf.items, cli.slash_menu_dismissed, &slash_matches_buf);
+
         switch (b) {
             '\r', '\n' => {
+                if (slash_matches.len > 0) {
+                    const sel = @min(cli.slash_menu_idx, slash_matches.len - 1);
+                    const chosen = SLASH_COMMANDS[slash_matches[sel]].name;
+                    buf.clearRetainingCapacity();
+                    try buf.appendSlice(cli.gpa, chosen);
+                }
                 clearInlinePromptAndPrintSubmitted(cli, buf.items);
                 return .{ .line = try buf.toOwnedSlice(cli.gpa) };
+            },
+            '\t' => {
+                if (slash_matches.len > 0) {
+                    const sel = @min(cli.slash_menu_idx, slash_matches.len - 1);
+                    const chosen = SLASH_COMMANDS[slash_matches[sel]].name;
+                    buf.clearRetainingCapacity();
+                    try buf.appendSlice(cli.gpa, chosen);
+                    cursor = buf.items.len;
+                    cli.slash_menu_idx = 0;
+                    renderInlinePrompt(cli, buf.items, cursor);
+                }
             },
             3 => {
                 if (buf.items.len > 0) {
                     buf.clearRetainingCapacity();
                     cursor = 0;
+                    cli.slash_menu_idx = 0;
+                    cli.slash_menu_dismissed = false;
                     renderInlinePrompt(cli, buf.items, cursor);
                 } else {
                     clearInlinePrompt(cli);
@@ -869,6 +858,8 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
             21 => {
                 buf.clearRetainingCapacity();
                 cursor = 0;
+                cli.slash_menu_idx = 0;
+                cli.slash_menu_dismissed = false;
                 renderInlinePrompt(cli, buf.items, cursor);
             },
             23 => {
@@ -880,22 +871,38 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                     _ = buf.orderedRemove(cursor - 1);
                     cursor -= 1;
                 }
+                cli.slash_menu_idx = 0;
+                cli.slash_menu_dismissed = false;
                 renderInlinePrompt(cli, buf.items, cursor);
             },
             127, 8 => {
                 if (cursor > 0) {
                     _ = buf.orderedRemove(cursor - 1);
                     cursor -= 1;
+                    cli.slash_menu_idx = 0;
+                    cli.slash_menu_dismissed = false;
                     renderInlinePrompt(cli, buf.items, cursor);
                 }
             },
             27 => {
+                var esc_fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                const has_more = (std.posix.poll(&esc_fds, 25) catch 0) > 0;
+                if (!has_more) {
+                    if (slash_matches.len > 0) {
+                        cli.slash_menu_dismissed = true;
+                        renderInlinePrompt(cli, buf.items, cursor);
+                    }
+                    continue;
+                }
                 const b1 = r.interface.takeByte() catch continue;
                 if (b1 == '[') {
                     const b2 = r.interface.takeByte() catch continue;
                     switch (b2) {
                         'A' => {
-                            if (hist_idx > 0) {
+                            if (slash_matches.len > 0) {
+                                cli.slash_menu_idx = if (cli.slash_menu_idx == 0) slash_matches.len - 1 else cli.slash_menu_idx - 1;
+                                renderInlinePrompt(cli, buf.items, cursor);
+                            } else if (hist_idx > 0) {
                                 hist_idx -= 1;
                                 buf.clearRetainingCapacity();
                                 try buf.appendSlice(cli.gpa, history[hist_idx]);
@@ -904,7 +911,10 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                             }
                         },
                         'B' => {
-                            if (hist_idx < history.len) {
+                            if (slash_matches.len > 0) {
+                                cli.slash_menu_idx = (cli.slash_menu_idx + 1) % slash_matches.len;
+                                renderInlinePrompt(cli, buf.items, cursor);
+                            } else if (hist_idx < history.len) {
                                 hist_idx += 1;
                                 buf.clearRetainingCapacity();
                                 if (hist_idx < history.len) {
@@ -942,6 +952,8 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 if (b >= 32 and b != 127) {
                     try buf.insert(cli.gpa, cursor, b);
                     cursor += 1;
+                    cli.slash_menu_idx = 0;
+                    cli.slash_menu_dismissed = false;
                     renderInlinePrompt(cli, buf.items, cursor);
                 }
             },
@@ -1017,6 +1029,49 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
 
     const a_col = md.agentColor(cli.agent.name);
 
+    // Optional live slash-command autocomplete card rendered ABOVE the composer
+    var slash_matches_buf: [SLASH_COMMANDS.len]usize = undefined;
+    const slash_matches = matchingSlashCommands(text, cli.slash_menu_dismissed, &slash_matches_buf);
+
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+    var card_rows: usize = 0;
+
+    if (slash_matches.len > 0) {
+        const sel = @min(cli.slash_menu_idx, slash_matches.len - 1);
+        const max_vis: usize = 7;
+        const vis_count: usize = @min(slash_matches.len, max_vis);
+        const win_start = if (sel >= vis_count) sel - vis_count + 1 else 0;
+
+        aw.writer.print("  {s}╭─ Commands ───────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
+        for (slash_matches[win_start .. win_start + vis_count], win_start..) |cmd_idx, match_i| {
+            const cmd = SLASH_COMMANDS[cmd_idx];
+            const is_sel = (match_i == sel);
+            const pad_len = if (cmd.name.len < 12) 12 - cmd.name.len else 1;
+            if (is_sel) {
+                aw.writer.print("  {s}│{s} {s}{s}› {s}{s}", .{
+                    md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, cmd.name, md.RESET,
+                }) catch {};
+                aw.writer.print("{s}", .{md.BG_SURFACE}) catch {};
+                var p: usize = 0;
+                while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
+                aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, cmd.desc, md.RESET }) catch {};
+            } else {
+                aw.writer.print("  {s}│{s}   {s}{s}{s}", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, cmd.name, md.RESET }) catch {};
+                var p: usize = 0;
+                while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
+                aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, cmd.desc, md.RESET }) catch {};
+            }
+        }
+        aw.writer.print("  {s}╰──────────────────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
+        card_rows = vis_count + 2;
+    }
+
+    const active_footer = if (slash_matches.len > 0)
+        truncateUtf8Safe("↑/↓ navigate · Tab complete · Enter run · Esc close", max_footer)
+    else
+        footer_txt;
+
     // Prefix "  ┃ " occupies 4 display columns
     const total_chars = 4 + text.len;
     const last_text_row: usize = if (total_chars == 0) 0 else (total_chars - 1) / cols;
@@ -1030,10 +1085,9 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     else
         (cur_pos % cols) + 1; // 1-based ANSI column
 
-    // Print prompt + footer (on row last_text_row + 1), then move cursor back up to cur_row
+    // Print card (optional) + prompt + footer (on row card_rows + last_text_row + 1), then move cursor back up to cur_row
     const up_rows = (last_text_row + 1) - cur_row;
-    const out = std.fmt.allocPrint(
-        cli.gpa,
+    aw.writer.print(
         "  {s}┃{s} {s}{s}{s}\n  {s}{s}{s}\x1b[{d}A\r\x1b[{d}G",
         .{
             a_col,
@@ -1042,17 +1096,16 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
             text,
             md.RESET,
             md.FG_DIM,
-            footer_txt,
+            active_footer,
             md.RESET,
             up_rows,
             cur_col,
         },
     ) catch return;
-    defer cli.gpa.free(out);
 
-    CliContext.writeStdoutUnlocked(out, cli.io);
+    CliContext.writeStdoutUnlocked(aw.written(), cli.io);
     cli.prompt_active = true;
-    cli.prompt_cursor_row = cur_row;
+    cli.prompt_cursor_row = card_rows + cur_row;
     cli.prompt_text = text;
     cli.prompt_cursor = cursor;
 }
@@ -1312,4 +1365,359 @@ fn promptApprovalCardTty(cli: *CliContext, tool_name: []const u8, tool_args: ?[]
     CliContext.writeStdoutUnlocked(stamp, cli.io);
 
     return approved;
+}
+
+const SlashCmd = struct {
+    name: []const u8,
+    desc: []const u8,
+};
+
+const SLASH_COMMANDS = [_]SlashCmd{
+    .{ .name = "/provider", .desc = "Hot-swap provider preset & endpoint" },
+    .{ .name = "/model", .desc = "Hot-swap active model or Azure deployment" },
+    .{ .name = "/apikey", .desc = "Hot-swap API key at runtime" },
+    .{ .name = "/approvals", .desc = "Toggle Accept/Deny tool approval cards" },
+    .{ .name = "/agents", .desc = "List sibling peer processes on the bus" },
+    .{ .name = "/plugins", .desc = "List loaded plugins, hooks & MCP servers" },
+    .{ .name = "/detail", .desc = "Show full output of recent tool calls" },
+    .{ .name = "/status", .desc = "Show session, provider, usage & bus path" },
+    .{ .name = "/compact", .desc = "Compact older conversation turns" },
+    .{ .name = "/clear", .desc = "Clear conversation history" },
+    .{ .name = "/help", .desc = "List all commands" },
+    .{ .name = "/quit", .desc = "Shut down peers and exit" },
+};
+
+fn matchingSlashCommands(text: []const u8, dismissed: bool, out_buf: *[SLASH_COMMANDS.len]usize) []usize {
+    if (dismissed or text.len == 0 or text[0] != '/') return out_buf[0..0];
+    if (std.mem.indexOfScalar(u8, text, ' ') != null) return out_buf[0..0];
+    var n: usize = 0;
+    for (SLASH_COMMANDS, 0..) |cmd, idx| {
+        if (cmd.name.len >= text.len and std.ascii.eqlIgnoreCase(cmd.name[0..text.len], text)) {
+            out_buf[n] = idx;
+            n += 1;
+        }
+    }
+    return out_buf[0..n];
+}
+
+fn applyModelHotSwap(cli: *CliContext, new_model: []const u8) !void {
+    const dup = try cli.dupeCfg(new_model);
+    cli.agent.provider_config.model = dup;
+    cli.hub.provider_config.model = dup;
+    cli.hub.setPeerStatus(cli.agent.name, dup, .idle);
+    cli.printStdout("  {s}Model hot-swapped to{s} {s}{s}{s} {s}({s}){s}\n\n", .{
+        md.FG_DIM, md.RESET, md.FG_HEADING, dup, md.RESET, md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET,
+    });
+}
+
+fn applyProviderHotSwap(
+    cli: *CliContext,
+    preset: types.ProviderPreset,
+    url_arg: ?[]const u8,
+    model_arg: ?[]const u8,
+    key_arg: ?[]const u8,
+) !void {
+    const resolved_url = url_arg orelse (if (cli.env) |e| preset.resolveBaseUrlFromEnv(e) else preset.defaultBaseUrl());
+    if (resolved_url.len == 0) {
+        cli.printStdout(
+            "  {s}Endpoint URL required for {s}. Usage: /provider {s} <endpoint_url> [model/deployment] [api_key]{s}\n\n",
+            .{ md.FG_RED, preset.asString(), preset.asString(), md.RESET },
+        );
+        return;
+    }
+
+    const resolved_model = model_arg orelse (if (cli.env) |e| preset.resolveModelFromEnv(e) else preset.defaultModel());
+    const resolved_key = key_arg orelse (if (cli.env) |e| preset.resolveApiKeyFromEnv(e) else "");
+
+    const url_dup = try cli.dupeCfg(resolved_url);
+    const model_dup = try cli.dupeCfg(resolved_model);
+    const key_dup = try cli.dupeCfg(resolved_key);
+
+    cli.agent.provider_config.preset = preset;
+    cli.agent.provider_config.base_url = url_dup;
+    cli.agent.provider_config.model = model_dup;
+    cli.agent.provider_config.api_key = key_dup;
+    if (preset == .azure_foundry) {
+        if (cli.env) |e| {
+            cli.agent.provider_config.api_version = e.get("AZURE_OPENAI_API_VERSION");
+        }
+    } else {
+        cli.agent.provider_config.api_version = null;
+    }
+
+    cli.hub.provider_config = cli.agent.provider_config;
+    cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+
+    const key_note = if (key_dup.len > 0 or preset == .ollama) "key ok" else "no key — run /apikey <key>";
+    cli.printStdout("  {s}Provider hot-swapped:{s} {s}{s}{s} · {s} · {s} {s}({s}){s}\n\n", .{
+        md.FG_DIM, md.RESET, md.FG_HEADING, preset.asString(), md.RESET, model_dup, url_dup, md.FG_DIM, key_note, md.RESET,
+    });
+}
+
+const PickerItem = struct {
+    label: []const u8,
+    detail: []const u8,
+    active: bool = false,
+};
+
+fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerItem, selected: usize, redraw: bool) void {
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+
+    // Card (2 + items.len lines) + composer (1 line) + footer (1 line, no trailing \n) -> items.len + 3 rows up
+    const up_rows = items.len + 3;
+    if (redraw) {
+        var seq_buf: [32]u8 = undefined;
+        const seq = std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{up_rows}) catch "\r\x1b[J";
+        CliContext.writeStdoutUnlocked(seq, cli.io);
+    }
+
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+
+    aw.writer.print("  {s}╭─ {s} ", .{ md.FG_ACCENT, title }) catch {};
+    const title_used = title.len + 4;
+    const rule_len = if (title_used < 58) 58 - title_used else 4;
+    var r_i: usize = 0;
+    while (r_i < rule_len) : (r_i += 1) aw.writer.writeAll("─") catch {};
+    aw.writer.print("{s}\n", .{md.RESET}) catch {};
+
+    for (items, 0..) |item, idx| {
+        const is_sel = (idx == selected);
+        const dot = if (item.active) "●" else " ";
+        const pad_len = if (item.label.len < 16) 16 - item.label.len else 1;
+        if (is_sel) {
+            aw.writer.print("  {s}│{s} {s}{s}› {s} {s}{s}", .{
+                md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, dot, item.label, md.RESET,
+            }) catch {};
+            aw.writer.print("{s}", .{md.BG_SURFACE}) catch {};
+            var p: usize = 0;
+            while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
+            aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, item.detail, md.RESET }) catch {};
+        } else {
+            const dot_col = if (item.active) md.FG_ACCENT else md.FG_DIM;
+            aw.writer.print("  {s}│{s}   {s}{s}{s} {s}{s}{s}", .{
+                md.FG_ACCENT, md.RESET, dot_col, dot, md.RESET, md.FG_HEADING, item.label, md.RESET,
+            }) catch {};
+            var p: usize = 0;
+            while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
+            aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, item.detail, md.RESET }) catch {};
+        }
+    }
+
+    aw.writer.print(
+        "  {s}╰──────────────────────────────────────────────────────────{s}\n" ++
+            "  {s}┃{s} {s}↑/↓ to choose · Enter to switch · Esc to cancel{s}\n" ++
+            "  {s}{s} · {s}{s}",
+        .{
+            md.FG_ACCENT, md.RESET,
+            md.FG_ACCENT, md.RESET, md.FG_DIM, md.RESET,
+            md.FG_DIM, cli.agent.name, cli.agent.provider_config.preset.asString(), md.RESET,
+        },
+    ) catch return;
+
+    CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+}
+
+fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const PickerItem, initial_idx: usize) ?usize {
+    if (items.len == 0) return null;
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return null;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.iflag.ICRNL = false;
+    raw.iflag.IXON = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+    std.posix.tcsetattr(fd, .FLUSH, raw) catch return null;
+    defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
+
+    var selected: usize = @min(initial_idx, items.len - 1);
+    renderPickerCard(cli, title, items, selected, false);
+
+    var byte_buf: [1]u8 = undefined;
+    var r = Io.File.stdin().reader(cli.io, &byte_buf);
+
+    var chosen: ?usize = null;
+    while (true) {
+        const b = r.interface.takeByte() catch break;
+        switch (b) {
+            '\r', '\n' => {
+                chosen = selected;
+                break;
+            },
+            'q', 'Q', 3, 4 => {
+                chosen = null;
+                break;
+            },
+            'j', 'J', '\t' => {
+                selected = (selected + 1) % items.len;
+                renderPickerCard(cli, title, items, selected, true);
+            },
+            'k', 'K' => {
+                selected = if (selected == 0) items.len - 1 else selected - 1;
+                renderPickerCard(cli, title, items, selected, true);
+            },
+            27 => {
+                var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                const has_more = (std.posix.poll(&fds, 25) catch 0) > 0;
+                if (!has_more) {
+                    chosen = null;
+                    break;
+                }
+                const b1 = r.interface.takeByte() catch continue;
+                if (b1 == '[') {
+                    const b2 = r.interface.takeByte() catch continue;
+                    if (b2 == 'A') {
+                        selected = if (selected == 0) items.len - 1 else selected - 1;
+                        renderPickerCard(cli, title, items, selected, true);
+                    } else if (b2 == 'B') {
+                        selected = (selected + 1) % items.len;
+                        renderPickerCard(cli, title, items, selected, true);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Clear the picker card + composer cleanly
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    const up_rows = items.len + 3;
+    var seq_buf: [32]u8 = undefined;
+    const seq = std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{up_rows}) catch "\r\x1b[J";
+    CliContext.writeStdoutUnlocked(seq, cli.io);
+
+    return chosen;
+}
+
+fn runProviderPicker(cli: *CliContext) !void {
+    const presets = [_]types.ProviderPreset{
+        .openrouter,
+        .opencode_go,
+        .azure_foundry,
+        .openai,
+        .ollama,
+        .custom,
+    };
+    const details = [_][]const u8{
+        "https://openrouter.ai/api/v1",
+        "https://opencode.ai/inference/go/openai/v1",
+        "Azure AI Foundry deployment",
+        "https://api.openai.com/v1",
+        "http://127.0.0.1:11434/v1",
+        "Custom OpenAI-compatible URL",
+    };
+
+    var items: [presets.len]PickerItem = undefined;
+    var initial_idx: usize = 0;
+    for (presets, 0..) |p, idx| {
+        const active = (cli.agent.provider_config.preset == p);
+        if (active) initial_idx = idx;
+        items[idx] = .{
+            .label = p.asString(),
+            .detail = details[idx],
+            .active = active,
+        };
+    }
+
+    if (promptPickerCardTty(cli, "Select provider", &items, initial_idx)) |sel| {
+        try applyProviderHotSwap(cli, presets[sel], null, null, null);
+    }
+}
+
+fn runModelPicker(cli: *CliContext) !void {
+    const preset = cli.agent.provider_config.preset;
+    const current = cli.agent.provider_config.model;
+
+    const presets_models: []const []const u8 = switch (preset) {
+        .openrouter => &.{
+            "anthropic/claude-sonnet-4.5",
+            "openai/gpt-4o-mini",
+            "openai/gpt-4.1",
+            "google/gemini-2.5-pro",
+            "deepseek/deepseek-r1",
+        },
+        .opencode_go => &.{
+            "kimi-k2.5",
+            "glm-5",
+            "minimax-m2.5",
+            "qwen3-coder",
+        },
+        .azure_foundry => &.{
+            "gpt-4o",
+            "gpt-4.1",
+            "o4-mini",
+            "DeepSeek-R1",
+            "Phi-4",
+        },
+        .openai => &.{
+            "gpt-4.1",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "o4-mini",
+        },
+        .ollama => &.{
+            "qwen2.5-coder:14b",
+            "llama3.3",
+            "deepseek-r1:14b",
+        },
+        .custom => &.{
+            "gpt-4o",
+            "gpt-4o-mini",
+        },
+    };
+
+    var items_list: std.ArrayList(PickerItem) = .empty;
+    defer items_list.deinit(cli.gpa);
+
+    var initial_idx: usize = 0;
+    var current_found = false;
+    for (presets_models, 0..) |m, idx| {
+        const active = std.mem.eql(u8, current, m);
+        if (active) {
+            initial_idx = idx;
+            current_found = true;
+        }
+        try items_list.append(cli.gpa, .{
+            .label = m,
+            .detail = if (active) "active" else preset.asString(),
+            .active = active,
+        });
+    }
+    if (!current_found and current.len > 0) {
+        initial_idx = items_list.items.len;
+        try items_list.append(cli.gpa, .{
+            .label = current,
+            .detail = "active",
+            .active = true,
+        });
+    }
+
+    const title = try std.fmt.allocPrint(cli.gpa, "Select model ({s})", .{preset.asString()});
+    defer cli.gpa.free(title);
+
+    if (promptPickerCardTty(cli, title, items_list.items, initial_idx)) |sel| {
+        try applyModelHotSwap(cli, items_list.items[sel].label);
+    }
+}
+
+test "matchingSlashCommands filters prefix and respects dismissed flag" {
+    var buf: [SLASH_COMMANDS.len]usize = undefined;
+    const all = matchingSlashCommands("/", false, &buf);
+    try std.testing.expectEqual(SLASH_COMMANDS.len, all.len);
+
+    const pro = matchingSlashCommands("/pro", false, &buf);
+    try std.testing.expectEqual(@as(usize, 1), pro.len);
+    try std.testing.expectEqualStrings("/provider", SLASH_COMMANDS[pro[0]].name);
+
+    const dismissed = matchingSlashCommands("/pro", true, &buf);
+    try std.testing.expectEqual(@as(usize, 0), dismissed.len);
+
+    const with_arg = matchingSlashCommands("/model gpt-4o", false, &buf);
+    try std.testing.expectEqual(@as(usize, 0), with_arg.len);
 }
