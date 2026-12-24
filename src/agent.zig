@@ -47,7 +47,7 @@ pub const Agent = struct {
             try std.fmt.allocPrint(gpa, "{s}\n\nYour peer name on the multi-process agent bus is '{s}'. You can spawn sibling peer processes with spawn_agent and chat directly with any peer via send_message / read_messages / list_agents.", .{ sp, name })
         else
             try std.fmt.allocPrint(gpa,
-                \\You are zagent, a concise, capable coding agent running in a terminal.
+                \\You are badger, a concise, capable coding agent running in a terminal.
                 \\Your peer name on the multi-process agent bus is '{s}'.
                 \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
                 \\You can collaborate with sibling peer agents (separate OS processes) using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Peers stay alive to exchange multiple rounds of messages.
@@ -441,7 +441,7 @@ pub const Agent = struct {
     }
 };
 
-/// Main loop for a standalone sibling peer process (`zagent peer ...`).
+/// Main loop for a standalone sibling peer process (`badger peer ...`).
 /// Runs its initial task, then stays alive in `idle` mode listening for follow-up
 /// peer messages so multiple sibling processes can chat back and forth.
 pub fn runPeerProcess(

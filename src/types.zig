@@ -162,15 +162,15 @@ pub const ProviderPreset = enum {
 
     pub fn resolveApiKeyFromEnv(self: ProviderPreset, env: *const std.process.Environ.Map) []const u8 {
         return switch (self) {
-            .openrouter => env.get("OPENROUTER_API_KEY") orelse env.get("ZAGENT_API_KEY") orelse "",
-            .opencode_go => env.get("OPENCODE_API_KEY") orelse env.get("OPENCODE_GO_API_KEY") orelse env.get("ZAGENT_API_KEY") orelse "",
+            .openrouter => env.get("OPENROUTER_API_KEY") orelse env.get("BADGER_API_KEY") orelse "",
+            .opencode_go => env.get("OPENCODE_API_KEY") orelse env.get("OPENCODE_GO_API_KEY") orelse env.get("BADGER_API_KEY") orelse "",
             .azure_foundry => env.get("AZURE_AI_FOUNDRY_API_KEY") orelse
                 env.get("AZURE_INFERENCE_CREDENTIAL") orelse
                 env.get("AZURE_OPENAI_API_KEY") orelse
-                env.get("ZAGENT_API_KEY") orelse "",
-            .openai => env.get("OPENAI_API_KEY") orelse env.get("ZAGENT_API_KEY") orelse "",
+                env.get("BADGER_API_KEY") orelse "",
+            .openai => env.get("OPENAI_API_KEY") orelse env.get("BADGER_API_KEY") orelse "",
             .ollama => env.get("OLLAMA_API_KEY") orelse "",
-            .custom => env.get("ZAGENT_API_KEY") orelse env.get("OPENAI_API_KEY") orelse env.get("OPENROUTER_API_KEY") orelse "",
+            .custom => env.get("BADGER_API_KEY") orelse env.get("OPENAI_API_KEY") orelse env.get("OPENROUTER_API_KEY") orelse "",
         };
     }
 
@@ -179,7 +179,7 @@ pub const ProviderPreset = enum {
             .azure_foundry => env.get("AZURE_AI_FOUNDRY_ENDPOINT") orelse
                 env.get("AZURE_INFERENCE_ENDPOINT") orelse
                 env.get("AZURE_OPENAI_ENDPOINT") orelse
-                env.get("ZAGENT_BASE_URL") orelse "",
+                env.get("BADGER_BASE_URL") orelse "",
             .opencode_go => env.get("OPENCODE_GO_BASE_URL") orelse self.defaultBaseUrl(),
             else => self.defaultBaseUrl(),
         };

@@ -33,7 +33,7 @@ pub fn generateSessionId(gpa: std.mem.Allocator, io: Io) ![]u8 {
 }
 
 fn sessionsRootPath() []const u8 {
-    return ".zagent/sessions";
+    return ".badger/sessions";
 }
 
 pub fn sessionDirPath(gpa: std.mem.Allocator, session_id: []const u8) ![]u8 {

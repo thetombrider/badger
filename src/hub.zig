@@ -444,10 +444,10 @@ pub const AgentHub = struct {
         const cwd_arg = if (self.cwd.len > 0) self.cwd else ".";
 
         if (self.spawn_mode != .headless) {
-            var zagent_args: std.ArrayList([]const u8) = .empty;
-            defer zagent_args.deinit(self.gpa);
+            var badger_args: std.ArrayList([]const u8) = .empty;
+            defer badger_args.deinit(self.gpa);
 
-            try zagent_args.appendSlice(self.gpa, &.{
+            try badger_args.appendSlice(self.gpa, &.{
                 self.self_exe,
                 "--bus",
                 self.bus_dir,
@@ -463,18 +463,18 @@ pub const AgentHub = struct {
                 model,
             });
             if (self.provider_config.api_version) |av| {
-                try zagent_args.appendSlice(self.gpa, &.{ "--api-version", av });
+                try badger_args.appendSlice(self.gpa, &.{ "--api-version", av });
             }
             if (self.session_id.len > 0) {
-                try zagent_args.appendSlice(self.gpa, &.{ "--session", self.session_id });
+                try badger_args.appendSlice(self.gpa, &.{ "--session", self.session_id });
             }
             if (system_prompt_override) |sp| {
-                try zagent_args.appendSlice(self.gpa, &.{ "--system-prompt", sp });
+                try badger_args.appendSlice(self.gpa, &.{ "--system-prompt", sp });
             }
-            try zagent_args.append(self.gpa, initial_prompt);
+            try badger_args.append(self.gpa, initial_prompt);
 
             if (self.spawn_mode == .macos_terminal or self.spawn_mode == .macos_iterm) {
-                const shell_cmd = try buildShellCommand(self.gpa, cwd_arg, zagent_args.items);
+                const shell_cmd = try buildShellCommand(self.gpa, cwd_arg, badger_args.items);
                 defer self.gpa.free(shell_cmd);
                 const escaped = try escapeAppleScript(self.gpa, shell_cmd);
                 defer self.gpa.free(escaped);
@@ -508,7 +508,7 @@ pub const AgentHub = struct {
                 .xterm => try argv.appendSlice(self.gpa, &.{ "xterm", "-e" }),
                 .headless, .macos_terminal, .macos_iterm => unreachable,
             }
-            try argv.appendSlice(self.gpa, zagent_args.items);
+            try argv.appendSlice(self.gpa, badger_args.items);
 
             var child = try std.process.spawn(self.io, .{
                 .argv = argv.items,
@@ -531,7 +531,7 @@ pub const AgentHub = struct {
                     _ = t.wait(self.io) catch {};
                 }
             } else {
-                // Separate GUI terminal window — let it run independently; shutdown sentinel closes zagent cleanly
+                // Separate GUI terminal window — let it run independently; shutdown sentinel closes badger cleanly
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
                 try self.children.append(self.gpa, child);
@@ -895,7 +895,7 @@ test "AgentHub IPC bus delivers direct and broadcast messages between peers" {
     Io.Dir.cwd().deleteTree(io, test_bus) catch {};
     defer Io.Dir.cwd().deleteTree(io, test_bus) catch {};
 
-    var hub = try AgentHub.init(gpa, io, test_bus, "zagent", .{}, &hr, &mm, &pm);
+    var hub = try AgentHub.init(gpa, io, test_bus, "badger", .{}, &hr, &mm, &pm);
     defer hub.deinit();
 
     try hub.registerPeer("main", "test-model", .running);

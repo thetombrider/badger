@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
-const zagent = @import("zagent");
+const badger = @import("badger");
 
 const VERSION = "0.1.0";
 
@@ -17,7 +17,7 @@ const Mode = enum {
 const ParsedArgs = struct {
     mode: Mode = .interactive,
     prompt: ?[]const u8 = null,
-    provider_preset: ?zagent.types.ProviderPreset = null,
+    provider_preset: ?badger.types.ProviderPreset = null,
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -76,7 +76,7 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
         if (std.mem.eql(u8, arg, "--provider")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
-            out.provider_preset = zagent.types.ProviderPreset.fromString(args[i]) orelse return error.InvalidProvider;
+            out.provider_preset = badger.types.ProviderPreset.fromString(args[i]) orelse return error.InvalidProvider;
             continue;
         }
         if (std.mem.eql(u8, arg, "--base-url")) {
@@ -148,20 +148,20 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
 
 fn printHelp(io: Io) void {
     const text =
-        \\zagent — native Zig coding agent with multi-process sibling peers, MCP, hooks, and plugins
+        \\badger — native Zig coding agent with multi-process sibling peers, MCP, hooks, and plugins
         \\
         \\Usage:
-        \\  zagent [options] ["<prompt>"]          Start interactive native-scrollback session
-        \\  zagent ask [options] "<prompt>"        Run one non-interactive request
-        \\  zagent peer --bus <dir> --name <n> --task <t>
+        \\  badger [options] ["<prompt>"]          Start interactive native-scrollback session
+        \\  badger ask [options] "<prompt>"        Run one non-interactive request
+        \\  badger peer --bus <dir> --name <n> --task <t>
         \\                                         Join an IPC bus as a separate sibling peer process
-        \\  zagent sessions [--json]               List saved sessions in this workspace
+        \\  badger sessions [--json]               List saved sessions in this workspace
         \\
         \\Options:
         \\  --provider <preset>   openrouter (default) | opencode-go | azure-foundry | openai | ollama | custom
         \\  --base-url <url>      Any OpenAI-compatible API or Azure AI Foundry deployment URL
         \\  --model, -m <id>      Model ID or Azure deployment name
-        \\  --api-key <key>       API key (or provider env var / ZAGENT_API_KEY)
+        \\  --api-key <key>       API key (or provider env var / BADGER_API_KEY)
         \\  --api-version <ver>   Optional Azure OpenAI api-version (e.g. 2024-10-21)
         \\  --bus <dir>           Join or share an IPC peer bus directory
         \\  --name <name>         Peer name on the bus (default: main)
@@ -195,12 +195,12 @@ pub fn main(init: std.process.Init) !void {
         },
         .version => {
             var buf: [64]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "zagent {s}\n", .{VERSION}) catch return;
+            const s = std.fmt.bufPrint(&buf, "badger {s}\n", .{VERSION}) catch return;
             Io.File.stdout().writeStreamingAll(io, s) catch {};
             return;
         },
         .sessions => {
-            var list = try zagent.session.listSessions(gpa, io);
+            var list = try badger.session.listSessions(gpa, io);
             defer {
                 for (list.items) |*s| s.deinit(gpa);
                 list.deinit(gpa);
@@ -237,15 +237,15 @@ pub fn main(init: std.process.Init) !void {
         .interactive, .ask, .peer => {},
     }
 
-    const preset: zagent.types.ProviderPreset = parsed.provider_preset orelse blk: {
-        if (env.get("ZAGENT_PROVIDER")) |p| {
-            if (zagent.types.ProviderPreset.fromString(p)) |pr| break :blk pr;
+    const preset: badger.types.ProviderPreset = parsed.provider_preset orelse blk: {
+        if (env.get("BADGER_PROVIDER")) |p| {
+            if (badger.types.ProviderPreset.fromString(p)) |pr| break :blk pr;
         }
         break :blk .openrouter;
     };
 
     const base_url = parsed.base_url orelse preset.resolveBaseUrlFromEnv(env);
-    const model = parsed.model orelse env.get("ZAGENT_MODEL") orelse preset.resolveModelFromEnv(env);
+    const model = parsed.model orelse env.get("BADGER_MODEL") orelse preset.resolveModelFromEnv(env);
     const api_key = parsed.api_key orelse preset.resolveApiKeyFromEnv(env);
     const api_version = parsed.api_version orelse env.get("AZURE_OPENAI_API_VERSION");
 
@@ -259,13 +259,13 @@ pub fn main(init: std.process.Init) !void {
 
     if (api_key.len == 0 and preset != .ollama) {
         std.debug.print(
-            "Missing API key for provider '{s}'. Set {s} (or ZAGENT_API_KEY) or pass --api-key.\n",
+            "Missing API key for provider '{s}'. Set {s} (or BADGER_API_KEY) or pass --api-key.\n",
             .{ preset.asString(), preset.defaultEnvKey() },
         );
         std.process.exit(1);
     }
 
-    var provider_cfg: zagent.types.ProviderConfig = .{
+    var provider_cfg: badger.types.ProviderConfig = .{
         .preset = preset,
         .base_url = base_url,
         .api_key = api_key,
@@ -273,18 +273,18 @@ pub fn main(init: std.process.Init) !void {
         .api_version = api_version,
     };
 
-    var hook_reg = zagent.hooks.HookRegistry.init(gpa, io);
+    var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
     defer hook_reg.deinit();
 
-    var mcp_mgr = zagent.mcp.McpManager.init(gpa, io);
+    var mcp_mgr = badger.mcp.McpManager.init(gpa, io);
     defer mcp_mgr.deinit();
 
-    var plugin_mgr = zagent.plugins.PluginManager.init(gpa, io);
+    var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
     defer plugin_mgr.deinit();
 
     try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, env.get("HOME"));
 
-    const raw_exe = if (args.len > 0) args[0] else "zagent";
+    const raw_exe = if (args.len > 0) args[0] else "badger";
     const abs_exe_owned: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io, raw_exe, gpa) catch null;
     defer if (abs_exe_owned) |p| gpa.free(p);
     const self_exe = abs_exe_owned orelse raw_exe;
@@ -292,22 +292,22 @@ pub fn main(init: std.process.Init) !void {
     const cwd_owned: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
     defer if (cwd_owned) |p| gpa.free(p);
 
-    // Standalone headless peer process mode (`zagent peer ...`)
+    // Standalone headless peer process mode (`badger peer ...`)
     if (parsed.mode == .peer) {
         const bus_dir = parsed.bus_dir orelse {
-            std.debug.print("Error: `zagent peer` requires --bus <dir>.\n", .{});
+            std.debug.print("Error: `badger peer` requires --bus <dir>.\n", .{});
             std.process.exit(2);
         };
         const peer_name = parsed.peer_name orelse "peer";
         const spawner_name = parsed.spawner_name orelse "main";
         const task = parsed.task orelse "Check unread messages and collaborate with your peers.";
 
-        var hub = try zagent.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+        var hub = try badger.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
         defer hub.deinit();
         hub.owns_bus = false;
         if (cwd_owned) |c| try hub.setCwd(c);
 
-        try zagent.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, parsed.system_prompt, 25_000);
+        try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, parsed.system_prompt, 25_000);
         return;
     }
 
@@ -315,15 +315,15 @@ pub fn main(init: std.process.Init) !void {
         if (parsed.session_id) |sid| break :blk try gpa.dupe(u8, sid);
         if (parsed.resume_id) |rid| break :blk try gpa.dupe(u8, rid);
         if (parsed.continue_latest) {
-            if (try zagent.session.findLatestSessionId(gpa, io)) |latest| break :blk latest;
+            if (try badger.session.findLatestSessionId(gpa, io)) |latest| break :blk latest;
         }
-        break :blk try zagent.session.generateSessionId(gpa, io);
+        break :blk try badger.session.generateSessionId(gpa, io);
     };
     defer gpa.free(session_id);
     provider_cfg.session_id = session_id;
 
     const own_bus_dir: ?[]u8 = if (parsed.bus_dir == null)
-        try zagent.session.sessionBusDirPath(gpa, session_id)
+        try badger.session.sessionBusDirPath(gpa, session_id)
     else
         null;
     defer if (own_bus_dir) |d| gpa.free(d);
@@ -331,7 +331,7 @@ pub fn main(init: std.process.Init) !void {
     const my_name = parsed.peer_name orelse "main";
     const is_tty = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
 
-    var hub = try zagent.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+    var hub = try badger.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
     defer hub.deinit();
     hub.owns_bus = (parsed.bus_dir == null);
     try hub.setSessionId(session_id);
@@ -344,49 +344,49 @@ pub fn main(init: std.process.Init) !void {
     defer hub.setPeerStatus(my_name, model, .done);
 
     if (parsed.bus_dir != null) {
-        const join_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{zagent.hub.currentPid()});
+        const join_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{badger.hub.currentPid()});
         defer gpa.free(join_note);
         hub.publishEvent("spawn", my_name, parsed.spawner_name orelse "main", join_note, null, false);
     }
 
-    var main_agent = try zagent.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, parsed.system_prompt, session_id);
+    var main_agent = try badger.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, parsed.system_prompt, session_id);
     defer main_agent.deinit();
     main_agent.publish_tool_events = true;
 
     if (parsed.continue_latest or parsed.resume_id != null) {
-        var saved = try zagent.session.loadSession(gpa, io, session_id, my_name);
+        var saved = try badger.session.loadSession(gpa, io, session_id, my_name);
         defer saved.deinit(gpa);
         try main_agent.loadSavedMessages(&saved);
     }
 
-    var start_dec: zagent.hooks.Decision = hook_reg.dispatch(.{ .event = .session_start, .agent_name = my_name }) catch .{ .allow = true };
+    var start_dec: badger.hooks.Decision = hook_reg.dispatch(.{ .event = .session_start, .agent_name = my_name }) catch .{ .allow = true };
     start_dec.deinit(gpa);
 
     defer {
-        var end_dec: zagent.hooks.Decision = hook_reg.dispatch(.{ .event = .session_end, .agent_name = my_name }) catch .{ .allow = true };
+        var end_dec: badger.hooks.Decision = hook_reg.dispatch(.{ .event = .session_end, .agent_name = my_name }) catch .{ .allow = true };
         end_dec.deinit(gpa);
     }
 
-    var cli_ctx = zagent.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
+    var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
     cli_ctx.env = env;
     defer cli_ctx.deinit();
 
     switch (parsed.mode) {
         .ask => {
             const prompt = parsed.prompt orelse {
-                std.debug.print("Error: `zagent ask` requires a prompt.\n", .{});
+                std.debug.print("Error: `badger ask` requires a prompt.\n", .{});
                 std.process.exit(2);
             };
-            try zagent.cli.runAsk(&cli_ctx, prompt);
+            try badger.cli.runAsk(&cli_ctx, prompt);
         },
         .interactive => {
-            try zagent.cli.runInteractive(&cli_ctx, parsed.prompt);
+            try badger.cli.runInteractive(&cli_ctx, parsed.prompt);
         },
         else => unreachable,
     }
 }
 
-fn detectSpawnMode(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) zagent.hub.SpawnMode {
+fn detectSpawnMode(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) badger.hub.SpawnMode {
     if (env.get("REX_BLOCK") != null or env.get("REX_SERVER") != null) return .rex;
     if (env.get("TMUX") != null) return .tmux;
 
@@ -403,7 +403,7 @@ fn detectSpawnMode(gpa: std.mem.Allocator, io: Io, env: *const std.process.Envir
     }
 
     if (env.get("DISPLAY") != null or env.get("WAYLAND_DISPLAY") != null) {
-        const candidates = [_]struct { bin: []const u8, mode: zagent.hub.SpawnMode }{
+        const candidates = [_]struct { bin: []const u8, mode: badger.hub.SpawnMode }{
             .{ .bin = "konsole", .mode = .konsole },
             .{ .bin = "kitty", .mode = .kitty },
             .{ .bin = "ghostty", .mode = .ghostty },
@@ -433,15 +433,15 @@ fn existsInPath(gpa: std.mem.Allocator, io: Io, path_env: []const u8, bin: []con
 }
 
 test "parseArgs handles ask, peer, provider, model, and json flags" {
-    const argv: []const []const u8 = &.{ "zagent", "ask", "--provider", "ollama", "--model", "qwen2.5", "--json", "hello" };
+    const argv: []const []const u8 = &.{ "badger", "ask", "--provider", "ollama", "--model", "qwen2.5", "--json", "hello" };
     const p = try parseArgs(argv);
     try std.testing.expectEqual(Mode.ask, p.mode);
-    try std.testing.expectEqual(zagent.types.ProviderPreset.ollama, p.provider_preset.?);
+    try std.testing.expectEqual(badger.types.ProviderPreset.ollama, p.provider_preset.?);
     try std.testing.expectEqualStrings("qwen2.5", p.model.?);
     try std.testing.expect(p.json_output);
     try std.testing.expectEqualStrings("hello", p.prompt.?);
 
-    const peer_argv: []const []const u8 = &.{ "zagent", "peer", "--bus", "/tmp/b", "--name", "reviewer", "--task", "check" };
+    const peer_argv: []const []const u8 = &.{ "badger", "peer", "--bus", "/tmp/b", "--name", "reviewer", "--task", "check" };
     const p2 = try parseArgs(peer_argv);
     try std.testing.expectEqual(Mode.peer, p2.mode);
     try std.testing.expectEqualStrings("/tmp/b", p2.bus_dir.?);

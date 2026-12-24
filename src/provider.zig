@@ -396,20 +396,20 @@ pub fn streamCompletion(
     try extra_headers.append(gpa, .{ .name = "accept", .value = "text/event-stream" });
 
     if (config.preset == .openrouter or std.mem.indexOf(u8, config.base_url, "openrouter.ai") != null) {
-        try extra_headers.append(gpa, .{ .name = "http-referer", .value = "https://github.com/thetombrider/zagent" });
-        try extra_headers.append(gpa, .{ .name = "x-title", .value = "zagent" });
+        try extra_headers.append(gpa, .{ .name = "http-referer", .value = "https://github.com/thetombrider/badger" });
+        try extra_headers.append(gpa, .{ .name = "x-title", .value = "badger" });
     }
 
     var opencode_ses: ?[]u8 = null;
     defer if (opencode_ses) |s| gpa.free(s);
     if (is_opencode_go) {
-        const sid = config.session_id orelse "zagent";
+        const sid = config.session_id orelse "badger";
         opencode_ses = if (std.mem.startsWith(u8, sid, "ses_"))
             try gpa.dupe(u8, sid)
         else
             try std.fmt.allocPrint(gpa, "ses_{s}", .{sid});
         try extra_headers.append(gpa, .{ .name = "x-opencode-session", .value = opencode_ses.? });
-        try extra_headers.append(gpa, .{ .name = "user-agent", .value = "zagent/0.1.0" });
+        try extra_headers.append(gpa, .{ .name = "user-agent", .value = "badger/0.1.0" });
     }
 
     for (config.extra_headers) |h| {

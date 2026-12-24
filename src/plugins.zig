@@ -46,8 +46,8 @@ pub const PluginManager = struct {
         self.peer_profiles.deinit(self.gpa);
     }
 
-    /// Loads `.zagent/config.json` (if present) and scans `.zagent/plugins/*/plugin.json`
-    /// plus `~/.zagent/plugins/*/plugin.json`.
+    /// Loads `.badger/config.json` (if present) and scans `.badger/plugins/*/plugin.json`
+    /// plus `~/.badger/plugins/*/plugin.json`.
     pub fn loadAll(
         self: *PluginManager,
         hook_reg: *hooks.HookRegistry,
@@ -55,18 +55,18 @@ pub const PluginManager = struct {
         home_dir: ?[]const u8,
     ) !void {
         // 1. Project-local config
-        self.loadManifestFile(".zagent/config.json", "project-config", hook_reg, mcp_mgr, false) catch {};
+        self.loadManifestFile(".badger/config.json", "project-config", hook_reg, mcp_mgr, false) catch {};
 
-        // 2. Project-local plugins: .zagent/plugins/<name>/plugin.json
-        self.scanPluginsDir(".zagent/plugins", hook_reg, mcp_mgr) catch {};
+        // 2. Project-local plugins: .badger/plugins/<name>/plugin.json
+        self.scanPluginsDir(".badger/plugins", hook_reg, mcp_mgr) catch {};
 
-        // 3. User-global plugins: ~/.zagent/plugins/<name>/plugin.json
+        // 3. User-global plugins: ~/.badger/plugins/<name>/plugin.json
         if (home_dir) |home| {
-            const global_cfg = std.fmt.allocPrint(self.gpa, "{s}/.zagent/config.json", .{home}) catch return;
+            const global_cfg = std.fmt.allocPrint(self.gpa, "{s}/.badger/config.json", .{home}) catch return;
             defer self.gpa.free(global_cfg);
             self.loadManifestFile(global_cfg, "user-config", hook_reg, mcp_mgr, false) catch {};
 
-            const global_plugins = std.fmt.allocPrint(self.gpa, "{s}/.zagent/plugins", .{home}) catch return;
+            const global_plugins = std.fmt.allocPrint(self.gpa, "{s}/.badger/plugins", .{home}) catch return;
             defer self.gpa.free(global_plugins);
             self.scanPluginsDir(global_plugins, hook_reg, mcp_mgr) catch {};
         }

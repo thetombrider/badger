@@ -318,7 +318,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     if (cli.is_tty) {
         const a_col = md.agentColor(cli.agent.name);
         cli.printStdout(
-            "\n  {s}{s}zagent{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s} {s}(pid {d}){s}  {s}·{s}  {s}{s}{s}\n  {s}────────────────────────────────────────────────────────────{s}\n\n",
+            "\n  {s}{s}badger{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s} {s}(pid {d}){s}  {s}·{s}  {s}{s}{s}\n  {s}────────────────────────────────────────────────────────────{s}\n\n",
             .{
                 md.BOLD,
                 md.FG_HEADING,

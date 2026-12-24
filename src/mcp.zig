@@ -86,7 +86,7 @@ pub const McpServer = struct {
 
         // Send MCP initialize request
         const init_params =
-            \\{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"zagent","version":"0.1.0"}}
+            \\{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"badger","version":"0.1.0"}}
         ;
         const init_resp = try self.rpcRequest("initialize", init_params);
         self.gpa.free(init_resp);
