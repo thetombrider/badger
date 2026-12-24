@@ -9,7 +9,7 @@ const session = @import("session.zig");
 pub const AgentCallbacks = struct {
     ctx: ?*anyopaque = null,
     on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
-    on_tool_result: ?*const fn (ctx: ?*anyopaque, agent_name: []const u8, summary: []const u8, is_error: bool) void = null,
+    on_tool_result: ?*const fn (ctx: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, is_error: bool) void = null,
 };
 
 pub const Agent = struct {
@@ -22,6 +22,7 @@ pub const Agent = struct {
     usage: types.Usage = .{},
     session_id: ?[]u8 = null,
     max_steps: usize = 25,
+    publish_tool_events: bool = false,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -43,13 +44,13 @@ pub const Agent = struct {
         errdefer self.deinit();
 
         const sys = if (custom_system_prompt) |sp|
-            try std.fmt.allocPrint(gpa, "{s}\n\nYour peer name on the agent hub is '{s}'. You can spawn sibling peers with spawn_agent and exchange messages via send_message / read_messages / list_agents.", .{ sp, name })
+            try std.fmt.allocPrint(gpa, "{s}\n\nYour peer name on the multi-process agent bus is '{s}'. You can spawn sibling peer processes with spawn_agent and chat directly with any peer via send_message / read_messages / list_agents.", .{ sp, name })
         else
             try std.fmt.allocPrint(gpa,
                 \\You are zagent, a concise, capable coding agent running in a terminal.
-                \\Your peer name on the agent hub is '{s}'.
+                \\Your peer name on the multi-process agent bus is '{s}'.
                 \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
-                \\You can collaborate with sibling peer agents using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`.
+                \\You can collaborate with sibling peer agents (separate OS processes) using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Peers stay alive to exchange multiple rounds of messages.
                 \\Be direct and accurate. Prefer minimal edits and verify your work.
             , .{name});
 
@@ -76,7 +77,6 @@ pub const Agent = struct {
 
     pub fn compactHistory(self: *Agent) !void {
         if (self.messages.items.len <= 6) return;
-        // Keep system prompt + last 4 messages, summarize older turns count
         const drop_count = self.messages.items.len - 5;
         for (self.messages.items[1 .. 1 + drop_count]) |*m| m.deinit(self.gpa);
         const remaining = self.messages.items[1 + drop_count ..];
@@ -103,7 +103,6 @@ pub const Agent = struct {
     }
 
     pub fn runTurn(self: *Agent, user_input: []const u8, callbacks: AgentCallbacks) ![]u8 {
-        // Lifecycle hook: pre_turn
         var pre_dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
             .event = .pre_turn,
             .agent_name = self.name,
@@ -134,7 +133,6 @@ pub const Agent = struct {
 
         var step: usize = 0;
         while (step < self.max_steps) : (step += 1) {
-            // Check peer inbox before each model step so sibling messages arrive live
             try self.injectUnreadPeerMessages();
 
             var comp = try provider.streamCompletion(
@@ -152,7 +150,6 @@ pub const Agent = struct {
 
             self.usage.add(comp.usage);
 
-            // Clone assistant message into history
             var cloned_tcs = try self.gpa.alloc(types.ToolCall, comp.tool_calls.len);
             var cloned_n: usize = 0;
             errdefer {
@@ -181,17 +178,18 @@ pub const Agent = struct {
 
             if (comp.tool_calls.len == 0) break;
 
-            // Execute each tool call
             for (comp.tool_calls) |tc| {
                 var outcome = try self.dispatchToolCall(tc);
                 defer outcome.deinit(self.gpa);
 
                 self.hub.recordTrace(self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
+                if (self.publish_tool_events) {
+                    self.hub.publishEvent("tool", self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
+                }
                 if (callbacks.on_tool_result) |cb| {
-                    cb(callbacks.ctx, self.name, outcome.summary, outcome.is_error);
+                    cb(callbacks.ctx, self.name, tc.name, outcome.summary, outcome.is_error);
                 }
 
-                // Truncate very large tool output before feeding into model context (full output kept in trace for Ctrl+O)
                 const max_model_bytes = 24 * 1024;
                 const model_content = if (outcome.output.len > max_model_bytes)
                     try std.fmt.allocPrint(
@@ -215,7 +213,6 @@ pub const Agent = struct {
             }
         }
 
-        // Lifecycle hook: post_turn
         var post_dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
             .event = .post_turn,
             .agent_name = self.name,
@@ -248,7 +245,6 @@ pub const Agent = struct {
     }
 
     fn dispatchToolCall(self: *Agent, tc: types.ToolCall) !tools.ToolOutcome {
-        // Lifecycle hook: pre_tool
         var pre: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
             .event = .pre_tool,
             .agent_name = self.name,
@@ -267,15 +263,12 @@ pub const Agent = struct {
         }
 
         const outcome: tools.ToolOutcome = blk: {
-            // 1. Peer collaboration tools
             if (try self.tryExecPeerTool(tc.name, tc.arguments)) |peer_out| {
                 break :blk peer_out;
             }
-            // 2. Builtin coding tools
             if (try tools.executeBuiltin(self.gpa, self.io, tc.name, tc.arguments)) |builtin_out| {
                 break :blk builtin_out;
             }
-            // 3. MCP tools
             if (try self.hub.mcp_mgr.tryCallTool(tc.name, tc.arguments)) |mcp_text| {
                 break :blk .{
                     .summary = try std.fmt.allocPrint(self.gpa, "{s} (mcp ok)", .{tc.name}),
@@ -290,7 +283,6 @@ pub const Agent = struct {
             };
         };
 
-        // Lifecycle hook: post_tool
         var post: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
             .event = .post_tool,
             .agent_name = self.name,
@@ -415,7 +407,6 @@ pub const Agent = struct {
                 }
             }
 
-            // Lifecycle hook: peer_spawn
             var dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
                 .event = .peer_spawn,
                 .agent_name = self.name,
@@ -431,17 +422,17 @@ pub const Agent = struct {
                 };
             }
 
-            spawnSiblingPeer(self.hub, self.name, peer_name, task, model_ov, sp_ov) catch |err| {
+            self.hub.spawnPeerProcess(self.name, peer_name, task, model_ov, sp_ov) catch |err| {
                 return .{
                     .summary = try std.fmt.allocPrint(self.gpa, "spawn_agent {s} ({s})", .{ peer_name, @errorName(err) }),
-                    .output = try std.fmt.allocPrint(self.gpa, "Failed to spawn sibling peer '{s}': {s}", .{ peer_name, @errorName(err) }),
+                    .output = try std.fmt.allocPrint(self.gpa, "Failed to spawn sibling peer process '{s}': {s}", .{ peer_name, @errorName(err) }),
                     .is_error = true,
                 };
             };
 
             return .{
-                .summary = try std.fmt.allocPrint(self.gpa, "spawn_agent {s} (started)", .{peer_name}),
-                .output = try std.fmt.allocPrint(self.gpa, "Spawned sibling peer '{s}'. Use send_message(to='{s}', ...) and read_messages(wait_ms=...) to collaborate.", .{ peer_name, peer_name }),
+                .summary = try std.fmt.allocPrint(self.gpa, "spawn_agent {s} (process started)", .{peer_name}),
+                .output = try std.fmt.allocPrint(self.gpa, "Spawned sibling peer process '{s}'. Use send_message(to='{s}', ...) and read_messages(wait_ms=...) to chat with it.", .{ peer_name, peer_name }),
                 .is_error = false,
             };
         }
@@ -450,105 +441,71 @@ pub const Agent = struct {
     }
 };
 
-const PeerThreadArgs = struct {
+/// Main loop for a standalone sibling peer process (`zagent peer ...`).
+/// Runs its initial task, then stays alive in `idle` mode listening for follow-up
+/// peer messages so multiple sibling processes can chat back and forth.
+pub fn runPeerProcess(
+    gpa: std.mem.Allocator,
+    io: Io,
     hub: *hub_mod.AgentHub,
-    spawner_name: []u8,
-    peer_name: []u8,
-    task: []u8,
-    model_override: ?[]u8,
-    system_prompt_override: ?[]u8,
-
-    fn deinit(self: *PeerThreadArgs, gpa: std.mem.Allocator) void {
-        gpa.free(self.spawner_name);
-        gpa.free(self.peer_name);
-        gpa.free(self.task);
-        if (self.model_override) |m| gpa.free(m);
-        if (self.system_prompt_override) |s| gpa.free(s);
-    }
-};
-
-pub fn spawnSiblingPeer(
-    hub: *hub_mod.AgentHub,
-    spawner_name: []const u8,
     peer_name: []const u8,
+    spawner_name: []const u8,
     task: []const u8,
-    model_override: ?[]const u8,
     system_prompt_override: ?[]const u8,
+    idle_timeout_ms: u32,
 ) !void {
-    const model = model_override orelse hub.provider_config.model;
-    _ = try hub.registerPeer(peer_name, model, .running);
+    try hub.registerPeer(peer_name, hub.provider_config.model, .running);
+    const spawn_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{hub_mod.currentPid()});
+    defer gpa.free(spawn_note);
+    hub.publishEvent("spawn", peer_name, spawner_name, spawn_note, null, false);
 
-    const args = try hub.gpa.create(PeerThreadArgs);
-    errdefer hub.gpa.destroy(args);
-    args.* = .{
-        .hub = hub,
-        .spawner_name = try hub.gpa.dupe(u8, spawner_name),
-        .peer_name = try hub.gpa.dupe(u8, peer_name),
-        .task = try hub.gpa.dupe(u8, task),
-        .model_override = if (model_override) |m| try hub.gpa.dupe(u8, m) else null,
-        .system_prompt_override = if (system_prompt_override) |s| try hub.gpa.dupe(u8, s) else null,
-    };
-
-    const thread = try std.Thread.spawn(.{}, peerThreadMain, .{args});
-    hub.attachThread(peer_name, thread);
-}
-
-fn peerThreadMain(args: *PeerThreadArgs) void {
-    const hub = args.hub;
-    const gpa = hub.gpa;
-    defer {
-        args.deinit(gpa);
-        gpa.destroy(args);
-    }
-
-    var cfg = hub.provider_config;
-    if (args.model_override) |m| cfg.model = m;
-
-    var peer = Agent.init(gpa, hub.io, args.peer_name, hub, cfg, args.system_prompt_override, null) catch {
-        hub.setPeerStatus(args.peer_name, .failed);
-        return;
-    };
+    var peer = try Agent.init(gpa, io, peer_name, hub, hub.provider_config, system_prompt_override, null);
     defer peer.deinit();
+    peer.publish_tool_events = true;
 
-    const prompt = std.fmt.allocPrint(
+    const initial_prompt = try std.fmt.allocPrint(
         gpa,
-        "Sibling peer '{s}' spawned you with this task:\n{s}\n\nWhen you have findings or need input, use `send_message` to talk directly with '{s}' or other peers.",
-        .{ args.spawner_name, args.task, args.spawner_name },
-    ) catch {
-        hub.setPeerStatus(args.peer_name, .failed);
-        return;
-    };
-    defer gpa.free(prompt);
+        "Sibling peer '{s}' spawned you (separate process, pid {d}) with this task:\n{s}\n\nCollaborate directly with '{s}' and other peers via `send_message` and `read_messages`. After your turn you will remain online to receive follow-up messages.",
+        .{ spawner_name, hub_mod.currentPid(), task, spawner_name },
+    );
+    defer gpa.free(initial_prompt);
 
-    const result = peer.runTurn(prompt, .{
-        .ctx = hub,
-        .on_tool_result = struct {
-            fn cb(ctx: ?*anyopaque, agent_name: []const u8, summary: []const u8, is_error: bool) void {
-                const h: *hub_mod.AgentHub = @ptrCast(@alignCast(ctx.?));
-                const line = std.fmt.allocPrint(h.gpa, "  [{s}] {s} {s}", .{
-                    agent_name,
-                    if (is_error) "✗" else "›",
-                    summary,
-                }) catch return;
-                defer h.gpa.free(line);
-                h.emitLog(line);
-            }
-        }.cb,
-    }) catch |err| {
-        hub.setPeerStatus(args.peer_name, .failed);
-        const fail_msg = std.fmt.allocPrint(gpa, "Peer '{s}' failed: {s}", .{ args.peer_name, @errorName(err) }) catch return;
+    const first_reply = peer.runTurn(initial_prompt, .{}) catch |err| {
+        hub.setPeerStatus(peer_name, hub.provider_config.model, .failed);
+        const fail_msg = try std.fmt.allocPrint(gpa, "Peer '{s}' failed: {s}", .{ peer_name, @errorName(err) });
         defer gpa.free(fail_msg);
-        _ = hub.sendMessage(args.peer_name, args.spawner_name, fail_msg) catch {};
+        _ = hub.sendMessage(peer_name, spawner_name, fail_msg) catch {};
         return;
     };
-    defer gpa.free(result);
+    defer gpa.free(first_reply);
 
-    hub.setPeerStatus(args.peer_name, .done);
-    if (result.len > 0) {
-        const done_msg = std.fmt.allocPrint(gpa, "[done] {s}", .{result}) catch return;
-        defer gpa.free(done_msg);
-        _ = hub.sendMessage(args.peer_name, args.spawner_name, done_msg) catch {};
+    // Stay alive in idle state to exchange follow-up messages with any sibling peer
+    while (!hub.isShutdownSignaled()) {
+        hub.setPeerStatus(peer_name, hub.provider_config.model, .idle);
+
+        var incoming = try hub.readMessages(peer_name, idle_timeout_ms);
+        defer {
+            for (incoming.items) |*m| m.deinit(gpa);
+            incoming.deinit(gpa);
+        }
+
+        if (incoming.items.len == 0 or hub.isShutdownSignaled()) break;
+
+        hub.setPeerStatus(peer_name, hub.provider_config.model, .running);
+
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try aw.writer.writeAll("New messages from sibling peers:\n");
+        for (incoming.items) |m| {
+            try aw.writer.print("From {s}: {s}\n", .{ m.from, m.body });
+        }
+        try aw.writer.writeAll("\nRespond using `send_message` to the peer(s) if a reply is needed.");
+
+        const follow_reply = peer.runTurn(aw.written(), .{}) catch break;
+        gpa.free(follow_reply);
     }
+
+    hub.setPeerStatus(peer_name, hub.provider_config.model, .done);
 }
 
 fn getStr(val: std.json.Value, key: []const u8) ?[]const u8 {

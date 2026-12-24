@@ -7,6 +7,7 @@ const VERSION = "0.1.0";
 const Mode = enum {
     interactive,
     ask,
+    peer,
     sessions,
     help,
     version,
@@ -22,6 +23,12 @@ const ParsedArgs = struct {
     continue_latest: bool = false,
     resume_id: ?[]const u8 = null,
     json_output: bool = false,
+    // Multi-process peer flags
+    bus_dir: ?[]const u8 = null,
+    peer_name: ?[]const u8 = null,
+    spawner_name: ?[]const u8 = null,
+    task: ?[]const u8 = null,
+    system_prompt: ?[]const u8 = null,
 };
 
 fn parseArgs(args: []const []const u8) !ParsedArgs {
@@ -39,6 +46,10 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
         }
         if (std.mem.eql(u8, arg, "ask") and out.mode == .interactive and out.prompt == null) {
             out.mode = .ask;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "peer") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .peer;
             continue;
         }
         if (std.mem.eql(u8, arg, "sessions") and out.mode == .interactive and out.prompt == null) {
@@ -83,6 +94,36 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
             out.model = args[i];
             continue;
         }
+        if (std.mem.eql(u8, arg, "--bus")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.bus_dir = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--name")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.peer_name = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--spawner")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.spawner_name = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--task")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.task = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--system-prompt")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.system_prompt = args[i];
+            continue;
+        }
         if (out.prompt == null) {
             out.prompt = arg;
         }
@@ -92,11 +133,13 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
 
 fn printHelp(io: Io) void {
     const text =
-        \\zagent — native Zig coding agent with sibling peers, MCP, hooks, and plugins
+        \\zagent — native Zig coding agent with multi-process sibling peers, MCP, hooks, and plugins
         \\
         \\Usage:
         \\  zagent [options] ["<prompt>"]          Start interactive native-scrollback session
         \\  zagent ask [options] "<prompt>"        Run one non-interactive request
+        \\  zagent peer --bus <dir> --name <n> --task <t>
+        \\                                         Join an IPC bus as a separate sibling peer process
         \\  zagent sessions [--json]               List saved sessions in this workspace
         \\
         \\Options:
@@ -104,6 +147,8 @@ fn printHelp(io: Io) void {
         \\  --base-url <url>      Any OpenAI-compatible API base URL
         \\  --model, -m <id>      Model ID (default: preset default or ZAGENT_MODEL)
         \\  --api-key <key>       API key (or OPENROUTER_API_KEY / OPENAI_API_KEY / ZAGENT_API_KEY)
+        \\  --bus <dir>           Join or share an IPC peer bus directory
+        \\  --name <name>         Peer name on the bus (default: main)
         \\  -c, --continue        Continue the latest saved session in this workspace
         \\  -r, --resume <id>     Resume a specific session by ID
         \\  --json                Structured JSON output (for `ask` and `sessions`)
@@ -173,10 +218,9 @@ pub fn main(init: std.process.Init) !void {
             }
             return;
         },
-        .interactive, .ask => {},
+        .interactive, .ask, .peer => {},
     }
 
-    // Resolve provider configuration (flags > env > preset defaults)
     const preset: zagent.types.ProviderPreset = parsed.provider_preset orelse blk: {
         if (env.get("ZAGENT_PROVIDER")) |p| {
             if (zagent.types.ProviderPreset.fromString(p)) |pr| break :blk pr;
@@ -208,7 +252,6 @@ pub fn main(init: std.process.Init) !void {
         .model = model,
     };
 
-    // Initialize hooks, MCP manager, and plugins
     var hook_reg = zagent.hooks.HookRegistry.init(gpa, io);
     defer hook_reg.deinit();
 
@@ -220,7 +263,25 @@ pub fn main(init: std.process.Init) !void {
 
     try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, env.get("HOME"));
 
-    // Resolve or create session ID
+    const self_exe = if (args.len > 0) args[0] else "zagent";
+
+    // Standalone sibling peer process mode (`zagent peer ...`)
+    if (parsed.mode == .peer) {
+        const bus_dir = parsed.bus_dir orelse {
+            std.debug.print("Error: `zagent peer` requires --bus <dir>.\n", .{});
+            std.process.exit(2);
+        };
+        const peer_name = parsed.peer_name orelse "peer";
+        const spawner_name = parsed.spawner_name orelse "main";
+        const task = parsed.task orelse "Check unread messages and collaborate with your peers.";
+
+        var hub = try zagent.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+        defer hub.deinit();
+
+        try zagent.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, parsed.system_prompt, 25_000);
+        return;
+    }
+
     const session_id: []u8 = blk: {
         if (parsed.resume_id) |rid| break :blk try gpa.dupe(u8, rid);
         if (parsed.continue_latest) {
@@ -230,12 +291,19 @@ pub fn main(init: std.process.Init) !void {
     };
     defer gpa.free(session_id);
 
-    // Initialize shared peer hub & register root peer "main"
-    var hub = zagent.hub.AgentHub.init(gpa, io, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
-    defer hub.deinit();
-    _ = try hub.registerPeer("main", model, .running);
+    const own_bus_dir: ?[]u8 = if (parsed.bus_dir == null)
+        try std.fmt.allocPrint(gpa, ".zagent/bus/{s}", .{session_id})
+    else
+        null;
+    defer if (own_bus_dir) |d| gpa.free(d);
+    const bus_dir = parsed.bus_dir orelse own_bus_dir.?;
+    const my_name = parsed.peer_name orelse "main";
 
-    var main_agent = try zagent.agent.Agent.init(gpa, io, "main", &hub, provider_cfg, null, session_id);
+    var hub = try zagent.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+    defer hub.deinit();
+    try hub.registerPeer(my_name, model, .running);
+
+    var main_agent = try zagent.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, null, session_id);
     defer main_agent.deinit();
 
     if (parsed.continue_latest or parsed.resume_id != null) {
@@ -244,25 +312,18 @@ pub fn main(init: std.process.Init) !void {
         try main_agent.loadSavedMessages(&saved);
     }
 
-    // Lifecycle hook: session_start
-    var start_dec: zagent.hooks.Decision = hook_reg.dispatch(.{ .event = .session_start, .agent_name = "main" }) catch .{ .allow = true };
+    var start_dec: zagent.hooks.Decision = hook_reg.dispatch(.{ .event = .session_start, .agent_name = my_name }) catch .{ .allow = true };
     start_dec.deinit(gpa);
 
     defer {
-        var end_dec: zagent.hooks.Decision = hook_reg.dispatch(.{ .event = .session_end, .agent_name = "main" }) catch .{ .allow = true };
+        var end_dec: zagent.hooks.Decision = hook_reg.dispatch(.{ .event = .session_end, .agent_name = my_name }) catch .{ .allow = true };
         end_dec.deinit(gpa);
     }
 
     const is_tty = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
 
-    var cli_ctx: zagent.cli.CliContext = .{
-        .gpa = gpa,
-        .io = io,
-        .agent = &main_agent,
-        .hub = &hub,
-        .is_tty = is_tty,
-        .json_mode = parsed.json_output,
-    };
+    var cli_ctx = zagent.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
+    defer cli_ctx.deinit();
 
     switch (parsed.mode) {
         .ask => {
@@ -279,7 +340,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-test "parseArgs handles ask, provider, model, and json flags" {
+test "parseArgs handles ask, peer, provider, model, and json flags" {
     const argv: []const []const u8 = &.{ "zagent", "ask", "--provider", "ollama", "--model", "qwen2.5", "--json", "hello" };
     const p = try parseArgs(argv);
     try std.testing.expectEqual(Mode.ask, p.mode);
@@ -287,4 +348,11 @@ test "parseArgs handles ask, provider, model, and json flags" {
     try std.testing.expectEqualStrings("qwen2.5", p.model.?);
     try std.testing.expect(p.json_output);
     try std.testing.expectEqualStrings("hello", p.prompt.?);
+
+    const peer_argv: []const []const u8 = &.{ "zagent", "peer", "--bus", "/tmp/b", "--name", "reviewer", "--task", "check" };
+    const p2 = try parseArgs(peer_argv);
+    try std.testing.expectEqual(Mode.peer, p2.mode);
+    try std.testing.expectEqualStrings("/tmp/b", p2.bus_dir.?);
+    try std.testing.expectEqualStrings("reviewer", p2.peer_name.?);
+    try std.testing.expectEqualStrings("check", p2.task.?);
 }

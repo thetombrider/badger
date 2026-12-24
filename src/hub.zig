@@ -19,6 +19,13 @@ pub const PeerStatus = enum {
             .failed => "failed",
         };
     }
+
+    pub fn fromString(s: []const u8) PeerStatus {
+        if (std.mem.eql(u8, s, "running")) return .running;
+        if (std.mem.eql(u8, s, "idle")) return .idle;
+        if (std.mem.eql(u8, s, "done")) return .done;
+        return .failed;
+    }
 };
 
 pub const PeerMessage = struct {
@@ -33,35 +40,41 @@ pub const PeerMessage = struct {
     }
 };
 
-pub const PeerEntry = struct {
+pub const PeerInfo = struct {
     name: []u8,
+    pid: i64,
     model: []u8,
     status: PeerStatus,
-    inbox: std.ArrayList(PeerMessage) = .empty,
-    thread: ?std.Thread = null,
+    unread: usize,
 
-    pub fn deinit(self: *PeerEntry, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *PeerInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         gpa.free(self.model);
-        for (self.inbox.items) |*m| m.deinit(gpa);
-        self.inbox.deinit(gpa);
     }
 };
 
-pub const SpawnFn = *const fn (
-    hub: *AgentHub,
-    spawner_name: []const u8,
-    peer_name: []const u8,
-    task: []const u8,
-    model_override: ?[]const u8,
-    system_prompt_override: ?[]const u8,
-) anyerror!void;
+pub const BusEvent = struct {
+    kind: []u8, // "spawn" | "tool" | "msg" | "status"
+    agent: []u8,
+    target: []u8,
+    text: []u8,
+    is_error: bool = false,
 
-pub const EventLogFn = *const fn (ctx: ?*anyopaque, line: []const u8) void;
+    pub fn deinit(self: *BusEvent, gpa: std.mem.Allocator) void {
+        gpa.free(self.kind);
+        gpa.free(self.agent);
+        gpa.free(self.target);
+        gpa.free(self.text);
+    }
+};
+
+pub const EventCallback = *const fn (ctx: ?*anyopaque, ev: BusEvent) void;
 
 pub const AgentHub = struct {
     gpa: std.mem.Allocator,
     io: Io,
+    bus_dir: []u8,
+    self_exe: []u8,
     provider_config: types.ProviderConfig,
     hook_reg: *hooks.HookRegistry,
     mcp_mgr: *mcp.McpManager,
@@ -69,25 +82,42 @@ pub const AgentHub = struct {
     max_peers: usize = 8,
 
     mutex: Io.Mutex = .init,
-    cond: Io.Condition = .init,
-    peers: std.ArrayList(*PeerEntry) = .empty,
+    seq: std.atomic.Value(u64) = .init(1),
+    children: std.ArrayList(std.process.Child) = .empty,
     traces: std.ArrayList(types.ToolTrace) = .empty,
 
-    spawn_fn: ?SpawnFn = null,
-    log_ctx: ?*anyopaque = null,
-    log_fn: ?EventLogFn = null,
+    // Event watcher for live cross-process UI display
+    seen_events: std.StringHashMapUnmanaged(void) = .empty,
+    watcher_stop: std.atomic.Value(bool) = .init(false),
+    watcher_thread: ?std.Thread = null,
+    event_ctx: ?*anyopaque = null,
+    event_cb: ?EventCallback = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
         io: Io,
+        bus_dir: []const u8,
+        self_exe: []const u8,
         provider_config: types.ProviderConfig,
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
         plugin_mgr: *plugins.PluginManager,
-    ) AgentHub {
+    ) !AgentHub {
+        const dir_dup = try gpa.dupe(u8, bus_dir);
+        errdefer gpa.free(dir_dup);
+        const exe_dup = try gpa.dupe(u8, self_exe);
+        errdefer gpa.free(exe_dup);
+
+        // Ensure IPC directory layout exists: peers/, inbox/, events/
+        try ensureSubdir(gpa, io, dir_dup, "peers");
+        try ensureSubdir(gpa, io, dir_dup, "inbox");
+        try ensureSubdir(gpa, io, dir_dup, "events");
+
         return .{
             .gpa = gpa,
             .io = io,
+            .bus_dir = dir_dup,
+            .self_exe = exe_dup,
             .provider_config = provider_config,
             .hook_reg = hook_reg,
             .mcp_mgr = mcp_mgr,
@@ -96,35 +126,184 @@ pub const AgentHub = struct {
     }
 
     pub fn deinit(self: *AgentHub) void {
-        self.joinAllPeers();
-        for (self.peers.items) |p| {
-            p.deinit(self.gpa);
-            self.gpa.destroy(p);
-        }
-        self.peers.deinit(self.gpa);
+        self.stopEventWatcher();
+        self.shutdownChildren();
+
+        var it = self.seen_events.keyIterator();
+        while (it.next()) |k| self.gpa.free(k.*);
+        self.seen_events.deinit(self.gpa);
 
         for (self.traces.items) |*t| t.deinit(self.gpa);
         self.traces.deinit(self.gpa);
+
+        self.gpa.free(self.bus_dir);
+        self.gpa.free(self.self_exe);
     }
 
-    pub fn joinAllPeers(self: *AgentHub) void {
-        var threads: std.ArrayList(std.Thread) = .empty;
-        defer threads.deinit(self.gpa);
+    pub fn signalShutdown(self: *AgentHub) void {
+        const path = std.fmt.allocPrint(self.gpa, "{s}/shutdown", .{self.bus_dir}) catch return;
+        defer self.gpa.free(path);
+        Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = "1\n" }) catch {};
+    }
+
+    pub fn isShutdownSignaled(self: *AgentHub) bool {
+        const path = std.fmt.allocPrint(self.gpa, "{s}/shutdown", .{self.bus_dir}) catch return false;
+        defer self.gpa.free(path);
+        const f = Io.Dir.cwd().openFile(self.io, path, .{}) catch return false;
+        f.close(self.io);
+        return true;
+    }
+
+    pub fn shutdownChildren(self: *AgentHub) void {
+        self.signalShutdown();
+        self.mutex.lockUncancelable(self.io);
+        const count = self.children.items.len;
+        self.mutex.unlock(self.io);
+        if (count == 0) return;
+
+        // Give peer processes a brief moment to see the shutdown sentinel and exit cleanly
+        Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(200), .clock = .awake }, self.io) catch {};
 
         self.mutex.lockUncancelable(self.io);
-        for (self.peers.items) |p| {
-            if (p.thread) |th| {
-                threads.append(self.gpa, th) catch {};
-                p.thread = null;
-            }
+        defer self.mutex.unlock(self.io);
+        for (self.children.items) |*c| {
+            c.kill(self.io);
         }
-        self.mutex.unlock(self.io);
-
-        for (threads.items) |th| th.join();
+        self.children.deinit(self.gpa);
+        self.children = .empty;
     }
 
-    pub fn emitLog(self: *AgentHub, line: []const u8) void {
-        if (self.log_fn) |f| f(self.log_ctx, line);
+    pub fn startEventWatcher(self: *AgentHub, ctx: ?*anyopaque, cb: EventCallback) !void {
+        self.event_ctx = ctx;
+        self.event_cb = cb;
+        self.watcher_stop.store(false, .release);
+        self.watcher_thread = try std.Thread.spawn(.{}, watcherLoop, .{self});
+    }
+
+    pub fn stopEventWatcher(self: *AgentHub) void {
+        self.watcher_stop.store(true, .release);
+        if (self.watcher_thread) |th| {
+            th.join();
+            self.watcher_thread = null;
+        }
+    }
+
+    fn watcherLoop(self: *AgentHub) void {
+        while (!self.watcher_stop.load(.acquire)) {
+            self.pollEvents();
+            Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(80), .clock = .awake }, self.io) catch {};
+        }
+        self.pollEvents();
+    }
+
+    pub fn pollEvents(self: *AgentHub) void {
+        const events_dir = std.fmt.allocPrint(self.gpa, "{s}/events", .{self.bus_dir}) catch return;
+        defer self.gpa.free(events_dir);
+
+        var dir = Io.Dir.cwd().openDir(self.io, events_dir, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| self.gpa.free(n);
+            names.deinit(self.gpa);
+        }
+
+        var it = dir.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            if (self.seen_events.contains(entry.name)) continue;
+            names.append(self.gpa, self.gpa.dupe(u8, entry.name) catch continue) catch continue;
+        }
+
+        if (names.items.len == 0) return;
+
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+
+        for (names.items) |fname| {
+            const key_dup = self.gpa.dupe(u8, fname) catch continue;
+            self.seen_events.put(self.gpa, key_dup, {}) catch {
+                self.gpa.free(key_dup);
+                continue;
+            };
+
+            const fpath = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ events_dir, fname }) catch continue;
+            defer self.gpa.free(fpath);
+            const raw = Io.Dir.cwd().readFileAlloc(self.io, fpath, self.gpa, .limited(64 * 1024)) catch continue;
+            defer self.gpa.free(raw);
+
+            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+
+            const kind = getJsonStr(obj, "kind") orelse continue;
+            const agent = getJsonStr(obj, "agent") orelse continue;
+            const target = getJsonStr(obj, "target") orelse "";
+            const text = getJsonStr(obj, "text") orelse "";
+            const is_err = if (obj.get("is_error")) |v| (v == .bool and v.bool) else false;
+
+            // Record remote peer tool calls into traces so Ctrl+O shows them too
+            if (std.mem.eql(u8, kind, "tool") and !std.mem.eql(u8, agent, "main")) {
+                const full = getJsonStr(obj, "full_output") orelse text;
+                self.recordTrace(agent, target, text, full, is_err);
+            }
+
+            if (self.event_cb) |cb| {
+                var ev: BusEvent = .{
+                    .kind = self.gpa.dupe(u8, kind) catch continue,
+                    .agent = self.gpa.dupe(u8, agent) catch continue,
+                    .target = self.gpa.dupe(u8, target) catch continue,
+                    .text = self.gpa.dupe(u8, text) catch continue,
+                    .is_error = is_err,
+                };
+                defer ev.deinit(self.gpa);
+                cb(self.event_ctx, ev);
+            }
+        }
+    }
+
+    pub fn publishEvent(
+        self: *AgentHub,
+        kind: []const u8,
+        agent: []const u8,
+        target: []const u8,
+        text: []const u8,
+        full_output: ?[]const u8,
+        is_error: bool,
+    ) void {
+        var aw: Io.Writer.Allocating = .init(self.gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        jw.beginObject() catch return;
+        jw.objectField("kind") catch return;
+        jw.write(kind) catch return;
+        jw.objectField("agent") catch return;
+        jw.write(agent) catch return;
+        jw.objectField("target") catch return;
+        jw.write(target) catch return;
+        jw.objectField("text") catch return;
+        jw.write(text) catch return;
+        if (full_output) |fo| {
+            const clipped = if (fo.len > 16384) fo[0..16384] else fo;
+            jw.objectField("full_output") catch return;
+            jw.write(clipped) catch return;
+        }
+        jw.objectField("is_error") catch return;
+        jw.write(is_error) catch return;
+        jw.endObject() catch return;
+
+        const ts = Io.Clock.real.now(self.io).nanoseconds;
+        const n = self.seq.fetchAdd(1, .monotonic);
+        const pid = currentPid();
+        const path = std.fmt.allocPrint(self.gpa, "{s}/events/{d:0>20}-{d}-{d}.json", .{ self.bus_dir, ts, pid, n }) catch return;
+        defer self.gpa.free(path);
+        writeFileAtomic(self.gpa, self.io, path, aw.written()) catch {};
     }
 
     pub fn recordTrace(
@@ -151,51 +330,107 @@ pub const AgentHub = struct {
         };
     }
 
-    pub fn registerPeer(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus) !*PeerEntry {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+    pub fn registerPeer(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus) !void {
+        // Ensure peer's inbox directory exists
+        const inbox_dir = try std.fmt.allocPrint(self.gpa, "{s}/inbox/{s}", .{ self.bus_dir, name });
+        defer self.gpa.free(inbox_dir);
+        try Io.Dir.cwd().createDirPath(self.io, inbox_dir);
 
-        for (self.peers.items) |p| {
-            if (std.mem.eql(u8, p.name, name)) return error.PeerAlreadyExists;
-        }
-        if (self.peers.items.len >= self.max_peers) return error.MaxPeersReached;
-
-        const entry = try self.gpa.create(PeerEntry);
-        errdefer self.gpa.destroy(entry);
-        entry.* = .{
-            .name = try self.gpa.dupe(u8, name),
-            .model = try self.gpa.dupe(u8, model),
-            .status = status,
-        };
-        try self.peers.append(self.gpa, entry);
-        return entry;
+        try self.writePeerMeta(name, model, status);
     }
 
-    pub fn setPeerStatus(self: *AgentHub, name: []const u8, status: PeerStatus) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (self.peers.items) |p| {
-            if (std.mem.eql(u8, p.name, name)) {
-                p.status = status;
-                break;
-            }
-        }
-        self.cond.broadcast(self.io);
+    pub fn setPeerStatus(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus) void {
+        self.writePeerMeta(name, model, status) catch {};
     }
 
-    pub fn attachThread(self: *AgentHub, name: []const u8, thread: std.Thread) void {
+    fn writePeerMeta(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus) !void {
+        var aw: Io.Writer.Allocating = .init(self.gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(name);
+        try jw.objectField("pid");
+        try jw.write(currentPid());
+        try jw.objectField("model");
+        try jw.write(model);
+        try jw.objectField("status");
+        try jw.write(status.asString());
+        try jw.endObject();
+
+        const path = try std.fmt.allocPrint(self.gpa, "{s}/peers/{s}.json", .{ self.bus_dir, name });
+        defer self.gpa.free(path);
+        try writeFileAtomic(self.gpa, self.io, path, aw.written());
+    }
+
+    pub fn spawnPeerProcess(
+        self: *AgentHub,
+        spawner_name: []const u8,
+        peer_name: []const u8,
+        task: []const u8,
+        model_override: ?[]const u8,
+        system_prompt_override: ?[]const u8,
+    ) !void {
+        // Validate peer name (safe filename characters)
+        if (peer_name.len == 0 or peer_name.len > 48) return error.InvalidPeerName;
+        for (peer_name) |c| {
+            const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
+            if (!ok) return error.InvalidPeerName;
+        }
+
+        // Check peer count and uniqueness
+        var existing = try self.listPeers();
+        defer {
+            for (existing.items) |*p| p.deinit(self.gpa);
+            existing.deinit(self.gpa);
+        }
+        if (existing.items.len >= self.max_peers) return error.MaxPeersReached;
+        for (existing.items) |p| {
+            if (std.mem.eql(u8, p.name, peer_name)) return error.PeerAlreadyExists;
+        }
+
+        // Pre-create inbox & placeholder metadata so immediate send_message works before child finishes startup
+        const model = model_override orelse self.provider_config.model;
+        try self.registerPeer(peer_name, model, .running);
+
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.gpa);
+
+        try argv.appendSlice(self.gpa, &.{
+            self.self_exe,
+            "peer",
+            "--bus",
+            self.bus_dir,
+            "--name",
+            peer_name,
+            "--spawner",
+            spawner_name,
+            "--provider",
+            self.provider_config.preset.asString(),
+            "--base-url",
+            self.provider_config.base_url,
+            "--model",
+            model,
+            "--task",
+            task,
+        });
+        if (system_prompt_override) |sp| {
+            try argv.appendSlice(self.gpa, &.{ "--system-prompt", sp });
+        }
+
+        const child = try std.process.spawn(self.io, .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (self.peers.items) |p| {
-            if (std.mem.eql(u8, p.name, name)) {
-                p.thread = thread;
-                break;
-            }
-        }
+        try self.children.append(self.gpa, child);
     }
 
     pub fn sendMessage(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) !usize {
-        // Dispatch peer_message lifecycle hook
         var dec: hooks.Decision = self.hook_reg.dispatch(.{
             .event = .peer_message,
             .agent_name = from,
@@ -205,85 +440,263 @@ pub const AgentHub = struct {
         defer dec.deinit(self.gpa);
         if (!dec.allow) return error.BlockedByHook;
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        var peers = try self.listPeers();
+        defer {
+            for (peers.items) |*p| p.deinit(self.gpa);
+            peers.deinit(self.gpa);
+        }
 
-        var delivered: usize = 0;
         const is_broadcast = std.mem.eql(u8, to, "*");
+        var delivered: usize = 0;
 
-        for (self.peers.items) |p| {
+        for (peers.items) |p| {
             if (is_broadcast) {
                 if (std.mem.eql(u8, p.name, from)) continue;
             } else {
                 if (!std.mem.eql(u8, p.name, to)) continue;
             }
-            try p.inbox.append(self.gpa, .{
-                .from = try self.gpa.dupe(u8, from),
-                .to = try self.gpa.dupe(u8, p.name),
-                .body = try self.gpa.dupe(u8, body),
-            });
+
+            try self.deliverMessageFile(from, p.name, body);
             delivered += 1;
         }
 
-        if (delivered > 0) self.cond.broadcast(self.io);
+        if (delivered > 0) {
+            const preview = if (body.len > 140) body[0..140] else body;
+            self.publishEvent("msg", from, to, preview, body, false);
+        }
+
         return delivered;
     }
 
+    fn deliverMessageFile(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) !void {
+        const inbox_dir = try std.fmt.allocPrint(self.gpa, "{s}/inbox/{s}", .{ self.bus_dir, to });
+        defer self.gpa.free(inbox_dir);
+        try Io.Dir.cwd().createDirPath(self.io, inbox_dir);
+
+        var aw: Io.Writer.Allocating = .init(self.gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        try jw.beginObject();
+        try jw.objectField("from");
+        try jw.write(from);
+        try jw.objectField("to");
+        try jw.write(to);
+        try jw.objectField("body");
+        try jw.write(body);
+        try jw.endObject();
+
+        const ts = Io.Clock.real.now(self.io).nanoseconds;
+        const n = self.seq.fetchAdd(1, .monotonic);
+        const pid = currentPid();
+        const msg_path = try std.fmt.allocPrint(self.gpa, "{s}/{d:0>20}-{d}-{d}.json", .{ inbox_dir, ts, pid, n });
+        defer self.gpa.free(msg_path);
+
+        try writeFileAtomic(self.gpa, self.io, msg_path, aw.written());
+    }
+
     pub fn readMessages(self: *AgentHub, agent_name: []const u8, wait_ms: u32) !std.ArrayList(PeerMessage) {
+        const deadline_ms: i64 = blk: {
+            const now_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
+            break :blk now_ms + @as(i64, wait_ms);
+        };
+
+        while (true) {
+            var msgs = try self.drainInboxOnce(agent_name);
+            if (msgs.items.len > 0 or wait_ms == 0) return msgs;
+            msgs.deinit(self.gpa);
+
+            if (self.isShutdownSignaled()) return .empty;
+
+            const now_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
+            if (now_ms >= deadline_ms) return .empty;
+
+            Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(100), .clock = .awake }, self.io) catch {};
+        }
+    }
+
+    fn drainInboxOnce(self: *AgentHub, agent_name: []const u8) !std.ArrayList(PeerMessage) {
         var out: std.ArrayList(PeerMessage) = .empty;
         errdefer {
             for (out.items) |*m| m.deinit(self.gpa);
             out.deinit(self.gpa);
         }
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const inbox_dir = try std.fmt.allocPrint(self.gpa, "{s}/inbox/{s}", .{ self.bus_dir, agent_name });
+        defer self.gpa.free(inbox_dir);
 
-        const peer = self.findPeerLocked(agent_name) orelse return out;
+        var dir = Io.Dir.cwd().openDir(self.io, inbox_dir, .{ .iterate = true }) catch return out;
+        defer dir.close(self.io);
 
-        if (peer.inbox.items.len == 0 and wait_ms > 0) {
-            self.cond.waitTimeout(self.io, &self.mutex, .{
-                .duration = .{ .raw = .fromMilliseconds(@intCast(wait_ms)), .clock = .awake },
-            }) catch {};
+        var files: std.ArrayList([]u8) = .empty;
+        defer {
+            for (files.items) |f| self.gpa.free(f);
+            files.deinit(self.gpa);
         }
 
-        if (peer.inbox.items.len > 0) {
-            try out.appendSlice(self.gpa, peer.inbox.items);
-            peer.inbox.clearRetainingCapacity();
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            try files.append(self.gpa, try self.gpa.dupe(u8, entry.name));
         }
+
+        if (files.items.len == 0) return out;
+
+        std.mem.sort([]u8, files.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+
+        for (files.items) |fname| {
+            const fpath = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ inbox_dir, fname });
+            defer self.gpa.free(fpath);
+
+            const raw = Io.Dir.cwd().readFileAlloc(self.io, fpath, self.gpa, .limited(256 * 1024)) catch continue;
+            defer self.gpa.free(raw);
+            Io.Dir.cwd().deleteFile(self.io, fpath) catch {};
+
+            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+
+            const from = getJsonStr(obj, "from") orelse continue;
+            const to = getJsonStr(obj, "to") orelse agent_name;
+            const body = getJsonStr(obj, "body") orelse continue;
+
+            try out.append(self.gpa, .{
+                .from = try self.gpa.dupe(u8, from),
+                .to = try self.gpa.dupe(u8, to),
+                .body = try self.gpa.dupe(u8, body),
+            });
+        }
+
         return out;
     }
 
+    pub fn listPeers(self: *AgentHub) !std.ArrayList(PeerInfo) {
+        var out: std.ArrayList(PeerInfo) = .empty;
+        errdefer {
+            for (out.items) |*p| p.deinit(self.gpa);
+            out.deinit(self.gpa);
+        }
+
+        const peers_dir = try std.fmt.allocPrint(self.gpa, "{s}/peers", .{self.bus_dir});
+        defer self.gpa.free(peers_dir);
+
+        var dir = Io.Dir.cwd().openDir(self.io, peers_dir, .{ .iterate = true }) catch return out;
+        defer dir.close(self.io);
+
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+
+            const fpath = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ peers_dir, entry.name });
+            defer self.gpa.free(fpath);
+            const raw = Io.Dir.cwd().readFileAlloc(self.io, fpath, self.gpa, .limited(32 * 1024)) catch continue;
+            defer self.gpa.free(raw);
+
+            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+
+            const name = getJsonStr(obj, "name") orelse continue;
+            const model = getJsonStr(obj, "model") orelse "";
+            const status_s = getJsonStr(obj, "status") orelse "idle";
+            const pid: i64 = if (obj.get("pid")) |pv| (if (pv == .integer) pv.integer else 0) else 0;
+
+            const unread = self.countInbox(name);
+            try out.append(self.gpa, .{
+                .name = try self.gpa.dupe(u8, name),
+                .pid = pid,
+                .model = try self.gpa.dupe(u8, model),
+                .status = PeerStatus.fromString(status_s),
+                .unread = unread,
+            });
+        }
+
+        std.mem.sort(PeerInfo, out.items, {}, struct {
+            fn lt(_: void, a: PeerInfo, b: PeerInfo) bool {
+                if (std.mem.eql(u8, a.name, "main")) return true;
+                if (std.mem.eql(u8, b.name, "main")) return false;
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lt);
+
+        return out;
+    }
+
+    fn countInbox(self: *AgentHub, name: []const u8) usize {
+        const inbox_dir = std.fmt.allocPrint(self.gpa, "{s}/inbox/{s}", .{ self.bus_dir, name }) catch return 0;
+        defer self.gpa.free(inbox_dir);
+
+        var dir = Io.Dir.cwd().openDir(self.io, inbox_dir, .{ .iterate = true }) catch return 0;
+        defer dir.close(self.io);
+
+        var n: usize = 0;
+        var it = dir.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".json")) n += 1;
+        }
+        return n;
+    }
+
     pub fn listAgentsFormatted(self: *AgentHub, gpa: std.mem.Allocator) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        var peers = try self.listPeers();
+        defer {
+            for (peers.items) |*p| p.deinit(self.gpa);
+            peers.deinit(self.gpa);
+        }
 
         var aw: Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
 
-        for (self.peers.items) |p| {
-            try aw.writer.print("- {s} [{s}] model={s} unread={d}\n", .{
+        for (peers.items) |p| {
+            try aw.writer.print("- {s} (pid {d}) [{s}] model={s} unread={d}\n", .{
                 p.name,
+                p.pid,
                 p.status.asString(),
                 p.model,
-                p.inbox.items.len,
+                p.unread,
             });
         }
-        if (self.peers.items.len == 0) {
-            try aw.writer.writeAll("(no agents registered)\n");
+        if (peers.items.len == 0) {
+            try aw.writer.writeAll("(no peers registered)\n");
         }
         return aw.toOwnedSlice();
     }
-
-    fn findPeerLocked(self: *AgentHub, name: []const u8) ?*PeerEntry {
-        for (self.peers.items) |p| {
-            if (std.mem.eql(u8, p.name, name)) return p;
-        }
-        return null;
-    }
 };
 
-test "AgentHub sibling peers exchange direct and broadcast messages" {
+fn ensureSubdir(gpa: std.mem.Allocator, io: Io, base: []const u8, sub: []const u8) !void {
+    const p = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ base, sub });
+    defer gpa.free(p);
+    try Io.Dir.cwd().createDirPath(io, p);
+}
+
+fn writeFileAtomic(gpa: std.mem.Allocator, io: Io, path: []const u8, data: []const u8) !void {
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}", .{ path, currentPid() });
+    defer gpa.free(tmp);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data });
+    Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), path, io) catch {
+        // Fallback if rename fails across filesystems
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+        Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    };
+}
+
+fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+pub fn currentPid() i64 {
+    return @intCast(std.os.linux.getpid());
+}
+
+test "AgentHub IPC bus delivers direct and broadcast messages between peers" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var hr = hooks.HookRegistry.init(gpa, io);
@@ -293,12 +706,16 @@ test "AgentHub sibling peers exchange direct and broadcast messages" {
     var pm = plugins.PluginManager.init(gpa, io);
     defer pm.deinit();
 
-    var hub = AgentHub.init(gpa, io, .{}, &hr, &mm, &pm);
+    const test_bus = ".zig-cache/test-ipc-bus";
+    Io.Dir.cwd().deleteTree(io, test_bus) catch {};
+    defer Io.Dir.cwd().deleteTree(io, test_bus) catch {};
+
+    var hub = try AgentHub.init(gpa, io, test_bus, "zagent", .{}, &hr, &mm, &pm);
     defer hub.deinit();
 
-    _ = try hub.registerPeer("main", "test-model", .running);
-    _ = try hub.registerPeer("reviewer", "test-model", .running);
-    _ = try hub.registerPeer("tester", "test-model", .running);
+    try hub.registerPeer("main", "test-model", .running);
+    try hub.registerPeer("reviewer", "test-model", .running);
+    try hub.registerPeer("tester", "test-model", .idle);
 
     const n1 = try hub.sendMessage("main", "reviewer", "please check src/main.zig");
     try std.testing.expectEqual(@as(usize, 1), n1);

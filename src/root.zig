@@ -7,6 +7,7 @@ pub const plugins = @import("plugins.zig");
 pub const session = @import("session.zig");
 pub const hub = @import("hub.zig");
 pub const agent = @import("agent.zig");
+pub const markdown = @import("markdown.zig");
 pub const cli = @import("cli.zig");
 
 test {
@@ -19,5 +20,6 @@ test {
     _ = session;
     _ = hub;
     _ = agent;
+    _ = markdown;
     _ = cli;
 }

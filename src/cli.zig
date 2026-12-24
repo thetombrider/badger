@@ -3,15 +3,7 @@ const Io = std.Io;
 const types = @import("types.zig");
 const agent_mod = @import("agent.zig");
 const hub_mod = @import("hub.zig");
-const session = @import("session.zig");
-
-const ANSI_RESET = "\x1b[0m";
-const ANSI_DIM = "\x1b[2m";
-const ANSI_BOLD = "\x1b[1m";
-const ANSI_CYAN = "\x1b[36m";
-const ANSI_GREEN = "\x1b[32m";
-const ANSI_RED = "\x1b[31m";
-const ANSI_YELLOW = "\x1b[33m";
+const md = @import("markdown.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -22,7 +14,30 @@ pub const CliContext = struct {
     stream_to_stdout: bool = true,
     json_mode: bool = false,
     out_mutex: Io.Mutex = .init,
-    streamed_any_text: bool = false,
+    renderer: md.StreamRenderer,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        io: Io,
+        agent: *agent_mod.Agent,
+        hub: *hub_mod.AgentHub,
+        is_tty: bool,
+        json_mode: bool,
+    ) CliContext {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .agent = agent,
+            .hub = hub,
+            .is_tty = is_tty,
+            .json_mode = json_mode,
+            .renderer = md.StreamRenderer.init(gpa, is_tty and !json_mode),
+        };
+    }
+
+    pub fn deinit(self: *CliContext) void {
+        self.renderer.deinit();
+    }
 
     pub fn writeStdout(self: *CliContext, bytes: []const u8) void {
         self.out_mutex.lockUncancelable(self.io);
@@ -47,47 +62,138 @@ pub const CliContext = struct {
         defer self.gpa.free(s);
         self.writeStderr(s);
     }
+
+    fn writeStdoutUnlocked(bytes: []const u8, io: Io) void {
+        Io.File.stdout().writeStreamingAll(io, bytes) catch {};
+    }
+
+    fn flushMarkdownLocked(self: *CliContext) void {
+        const cb = struct {
+            fn w(p: ?*anyopaque, bytes: []const u8) void {
+                const c: *CliContext = @ptrCast(@alignCast(p.?));
+                writeStdoutUnlocked(bytes, c.io);
+            }
+        }.w;
+        self.renderer.flush(self, cb);
+    }
 };
 
 fn onTextDelta(ctx_ptr: ?*anyopaque, chunk: []const u8) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (cli.json_mode or !cli.stream_to_stdout) return;
-    cli.streamed_any_text = true;
-    cli.writeStdout(chunk);
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+
+    const cb = struct {
+        fn w(p: ?*anyopaque, bytes: []const u8) void {
+            const c: *CliContext = @ptrCast(@alignCast(p.?));
+            CliContext.writeStdoutUnlocked(bytes, c.io);
+        }
+    }.w;
+    cli.renderer.feed(chunk, cli, cb);
 }
 
-fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, summary: []const u8, is_error: bool) void {
+fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, is_error: bool) void {
+    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    if (cli.json_mode) return;
+    _ = tool_name;
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    cli.flushMarkdownLocked();
+
+    const dot_color = if (is_error) md.FG_RED else md.FG_DIM;
+    const dot = if (is_error) "✗" else "●";
+    const a_color = md.agentColor(agent_name);
+
+    const line = if (cli.is_tty)
+        std.fmt.allocPrint(
+            cli.gpa,
+            "  {s}{s}{s} {s}{s}{s} {s}{s}{s}\n",
+            .{ dot_color, dot, md.RESET, a_color, agent_name, md.RESET, md.FG_SECONDARY, summary, md.RESET },
+        ) catch return
+    else
+        std.fmt.allocPrint(cli.gpa, "  {s} [{s}] {s}\n", .{ dot, agent_name, summary }) catch return;
+    defer cli.gpa.free(line);
+
+    Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
+}
+
+fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (cli.json_mode) return;
 
-    const icon = if (is_error) "✗" else "›";
-    const color = if (is_error) ANSI_RED else ANSI_DIM;
-    const prefix_nl = if (cli.streamed_any_text) "\n" else "";
-    cli.streamed_any_text = false;
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    cli.flushMarkdownLocked();
 
-    if (cli.is_tty) {
-        cli.printStderr("{s}{s}  {s} [{s}] {s}{s}\n", .{ prefix_nl, color, icon, agent_name, summary, ANSI_RESET });
-    } else {
-        cli.printStderr("{s}  {s} [{s}] {s}\n", .{ prefix_nl, icon, agent_name, summary });
+    const a_color = md.agentColor(ev.agent);
+    const t_color = if (std.mem.eql(u8, ev.target, "*")) md.FG_WARN else md.agentColor(ev.target);
+
+    if (std.mem.eql(u8, ev.kind, "spawn")) {
+        const line = if (cli.is_tty)
+            std.fmt.allocPrint(
+                cli.gpa,
+                "  {s}◇{s} {s}{s}{s} {s}{s}{s}\n",
+                .{ md.FG_ACCENT, md.RESET, a_color, ev.agent, md.RESET, md.FG_DIM, ev.text, md.RESET },
+            ) catch return
+        else
+            std.fmt.allocPrint(cli.gpa, "  [peer] {s} {s}\n", .{ ev.agent, ev.text }) catch return;
+        defer cli.gpa.free(line);
+        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
+        return;
     }
-}
 
-fn onHubLog(ctx_ptr: ?*anyopaque, line: []const u8) void {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
-    if (cli.json_mode) return;
-    if (cli.is_tty) {
-        cli.printStderr("{s}{s}{s}\n", .{ ANSI_DIM, line, ANSI_RESET });
-    } else {
-        cli.printStderr("{s}\n", .{line});
+    if (std.mem.eql(u8, ev.kind, "msg")) {
+        // Show clean single-line preview of peer-to-peer chat
+        var clean: std.ArrayList(u8) = .empty;
+        defer clean.deinit(cli.gpa);
+        for (ev.text) |c| {
+            if (clean.items.len >= 96) break;
+            if (c == '\n' or c == '\r') {
+                clean.append(cli.gpa, ' ') catch break;
+            } else {
+                clean.append(cli.gpa, c) catch break;
+            }
+        }
+        const ellipsis = if (ev.text.len > 96) "…" else "";
+
+        const line = if (cli.is_tty)
+            std.fmt.allocPrint(
+                cli.gpa,
+                "  {s}◆{s} {s}{s}{s} {s}→{s} {s}{s}{s}  {s}\"{s}{s}\"{s}\n",
+                .{ md.FG_WARN, md.RESET, a_color, ev.agent, md.RESET, md.FG_DIM, md.RESET, t_color, ev.target, md.RESET, md.FG_TEXT, clean.items, ellipsis, md.RESET },
+            ) catch return
+        else
+            std.fmt.allocPrint(cli.gpa, "  [chat] {s} -> {s}: {s}{s}\n", .{ ev.agent, ev.target, clean.items, ellipsis }) catch return;
+        defer cli.gpa.free(line);
+        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
+        return;
+    }
+
+    if (std.mem.eql(u8, ev.kind, "tool") and !std.mem.eql(u8, ev.agent, "main")) {
+        const dot_color = if (ev.is_error) md.FG_RED else md.FG_DIM;
+        const dot = if (ev.is_error) "✗" else "●";
+        const line = if (cli.is_tty)
+            std.fmt.allocPrint(
+                cli.gpa,
+                "  {s}{s}{s} {s}{s}{s} {s}{s}{s}\n",
+                .{ dot_color, dot, md.RESET, a_color, ev.agent, md.RESET, md.FG_SECONDARY, ev.text, md.RESET },
+            ) catch return
+        else
+            std.fmt.allocPrint(cli.gpa, "  {s} [{s}] {s}\n", .{ dot, ev.agent, ev.text }) catch return;
+        defer cli.gpa.free(line);
+        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
     }
 }
 
 pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
-    cli.hub.log_ctx = cli;
-    cli.hub.log_fn = onHubLog;
+    try cli.hub.startEventWatcher(cli, onBusEvent);
+    defer cli.hub.stopEventWatcher();
 
     const start_traces = cli.hub.traces.items.len;
-    cli.streamed_any_text = false;
+    cli.renderer.reset();
 
     const reply = try cli.agent.runTurn(prompt, .{
         .ctx = cli,
@@ -96,7 +202,12 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     });
     defer cli.gpa.free(reply);
 
-    cli.hub.joinAllPeers();
+    cli.out_mutex.lockUncancelable(cli.io);
+    cli.flushMarkdownLocked();
+    cli.out_mutex.unlock(cli.io);
+
+    cli.hub.pollEvents();
+    cli.hub.shutdownChildren();
 
     if (cli.json_mode) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
@@ -140,29 +251,41 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
         try jw.endObject();
         try aw.writer.writeByte('\n');
         cli.writeStdout(aw.written());
-    } else if (cli.streamed_any_text) {
+    } else if (cli.renderer.has_output and !cli.is_tty) {
         cli.writeStdout("\n");
-    } else if (reply.len > 0) {
+    } else if (!cli.renderer.has_output and reply.len > 0) {
         cli.printStdout("{s}\n", .{reply});
     }
 }
 
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
-    cli.hub.log_ctx = cli;
-    cli.hub.log_fn = onHubLog;
+    try cli.hub.startEventWatcher(cli, onBusEvent);
+    defer {
+        cli.hub.stopEventWatcher();
+        cli.hub.shutdownChildren();
+    }
 
-    // Minimal fx.sh-style banner directly in native scrollback
+    // Minimal fx.sh-style header directly in native scrollback
     if (cli.is_tty) {
         cli.printStdout(
-            "{s}{s}zagent{s} {s}v0.1.0 · {s} · {s} · /help for commands{s}\n\n",
+            "\n  {s}{s}zagent{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s}  {s}·{s}  {s}Run /help for commands{s}\n  {s}────────────────────────────────────────────────────────────{s}\n\n",
             .{
-                ANSI_BOLD,
-                ANSI_CYAN,
-                ANSI_RESET,
-                ANSI_DIM,
-                cli.agent.provider_config.preset.asString(),
+                md.BOLD,
+                md.FG_HEADING,
+                md.RESET,
+                md.FG_DIM,
+                md.RESET,
+                md.FG_DIM,
+                md.RESET,
+                md.FG_SECONDARY,
                 cli.agent.provider_config.model,
-                ANSI_RESET,
+                md.RESET,
+                md.FG_DIM,
+                md.RESET,
+                md.FG_DIM,
+                md.RESET,
+                md.FG_DIM,
+                md.RESET,
             },
         );
     }
@@ -206,29 +329,27 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
             },
         }
     }
-
-    cli.hub.joinAllPeers();
 }
 
 fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
-    cli.streamed_any_text = false;
+    cli.renderer.reset();
+
     const reply = cli.agent.runTurn(prompt, .{
         .ctx = cli,
         .on_text_delta = onTextDelta,
         .on_tool_result = onToolResult,
     }) catch |err| {
-        cli.printStderr("{s}error: {s}{s}\n\n", .{ ANSI_RED, @errorName(err), ANSI_RESET });
+        cli.printStderr("\n  {s}✗ error: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
         return;
     };
     defer cli.gpa.free(reply);
 
-    if (cli.streamed_any_text) {
-        cli.writeStdout("\n\n");
-    } else if (reply.len > 0) {
-        cli.printStdout("{s}\n\n", .{reply});
-    } else {
-        cli.writeStdout("\n");
-    }
+    cli.out_mutex.lockUncancelable(cli.io);
+    cli.flushMarkdownLocked();
+    cli.out_mutex.unlock(cli.io);
+
+    cli.hub.pollEvents();
+    cli.writeStdout("\n");
 }
 
 fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
@@ -240,33 +361,43 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
     }
 
     if (std.mem.eql(u8, head, "/help")) {
-        cli.writeStdout(
-            \\Commands:
-            \\  /help                     Show this help
-            \\  /model [id]               Show or switch active model
-            \\  /provider [preset] [url]  Switch provider (openrouter|openai|ollama|custom)
-            \\  /agents                   List sibling peer agents on the hub
-            \\  /plugins                  List loaded plugins, hooks, MCP servers, profiles
-            \\  /detail                   Show full output of recent tool calls (or Ctrl+O)
-            \\  /status                   Show session, provider, usage, and tool count
-            \\  /compact                  Compact older conversation turns
-            \\  /clear                    Clear conversation history
-            \\  /quit                     Exit zagent
+        cli.printStdout(
+            \\  {s}Commands{s}
+            \\    {s}/model [id]{s}               Show or switch active model
+            \\    {s}/provider [preset] [url]{s}  Switch provider (openrouter|openai|ollama|custom)
+            \\    {s}/agents{s}                   List sibling peer processes on the bus
+            \\    {s}/plugins{s}                  List loaded plugins, hooks, MCP servers, profiles
+            \\    {s}/detail{s}                   Show full output of recent tool calls (or Ctrl+O)
+            \\    {s}/status{s}                   Show session, provider, usage, and bus path
+            \\    {s}/compact{s}                  Compact older conversation turns
+            \\    {s}/clear{s}                    Clear conversation history
+            \\    {s}/quit{s}                     Shut down peers and exit
             \\
             \\
-        );
+        , .{
+            md.BOLD ++ md.FG_HEADING, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+        });
         return true;
     }
 
     if (std.mem.eql(u8, head, "/clear")) {
         cli.agent.clearHistory();
-        cli.writeStdout("Conversation cleared.\n\n");
+        cli.printStdout("  {s}Conversation cleared.{s}\n\n", .{ md.FG_DIM, md.RESET });
         return true;
     }
 
     if (std.mem.eql(u8, head, "/compact")) {
         try cli.agent.compactHistory();
-        cli.writeStdout("Conversation compacted.\n\n");
+        cli.printStdout("  {s}Conversation compacted.{s}\n\n", .{ md.FG_DIM, md.RESET });
         return true;
     }
 
@@ -276,25 +407,58 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
     }
 
     if (std.mem.eql(u8, head, "/agents")) {
-        const listing = try cli.hub.listAgentsFormatted(cli.gpa);
-        defer cli.gpa.free(listing);
-        cli.printStdout("Sibling peers:\n{s}\n", .{listing});
+        var peers = try cli.hub.listPeers();
+        defer {
+            for (peers.items) |*p| p.deinit(cli.gpa);
+            peers.deinit(cli.gpa);
+        }
+        cli.printStdout("  {s}{s}Peer processes{s} {s}({s}){s}\n", .{ md.BOLD, md.FG_HEADING, md.RESET, md.FG_DIM, cli.hub.bus_dir, md.RESET });
+        for (peers.items) |p| {
+            const st_col = switch (p.status) {
+                .running => md.FG_ACCENT,
+                .idle => md.FG_WARN,
+                .done => md.FG_GREEN,
+                .failed => md.FG_RED,
+            };
+            cli.printStdout(
+                "    {s}●{s} {s}{s}{s}  {s}pid {d}{s}  {s}{s}{s}  {s}{s}{s}\n",
+                .{
+                    st_col,
+                    md.RESET,
+                    md.agentColor(p.name),
+                    p.name,
+                    md.RESET,
+                    md.FG_DIM,
+                    p.pid,
+                    md.RESET,
+                    st_col,
+                    p.status.asString(),
+                    md.RESET,
+                    md.FG_SECONDARY,
+                    p.model,
+                    md.RESET,
+                },
+            );
+        }
+        cli.writeStdout("\n");
         return true;
     }
 
     if (std.mem.eql(u8, head, "/plugins")) {
         cli.printStdout(
-            "Plugins: {d} · Shell hooks: {d} · MCP servers: {d} ({d} tools) · Peer profiles: {d}\n",
+            "  {s}Plugins:{s} {d}  {s}·{s}  {s}Hooks:{s} {d}  {s}·{s}  {s}MCP:{s} {d} servers ({d} tools)  {s}·{s}  {s}Profiles:{s} {d}\n",
             .{
-                cli.hub.plugin_mgr.plugins.items.len,
-                cli.hub.hook_reg.shell_hooks.items.len,
-                cli.hub.mcp_mgr.servers.items.len,
-                cli.hub.mcp_mgr.tools.items.len,
-                cli.hub.plugin_mgr.peer_profiles.items.len,
+                md.FG_SECONDARY, md.RESET, cli.hub.plugin_mgr.plugins.items.len,
+                md.FG_DIM, md.RESET,
+                md.FG_SECONDARY, md.RESET, cli.hub.hook_reg.shell_hooks.items.len,
+                md.FG_DIM, md.RESET,
+                md.FG_SECONDARY, md.RESET, cli.hub.mcp_mgr.servers.items.len, cli.hub.mcp_mgr.tools.items.len,
+                md.FG_DIM, md.RESET,
+                md.FG_SECONDARY, md.RESET, cli.hub.plugin_mgr.peer_profiles.items.len,
             },
         );
         for (cli.hub.plugin_mgr.plugins.items) |p| {
-            cli.printStdout("  - {s} ({s}): {s}\n", .{ p.name, p.version, p.description });
+            cli.printStdout("    {s}•{s} {s}{s}{s} {s}v{s} — {s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, p.name, md.RESET, md.FG_DIM, p.version, p.description, md.RESET });
         }
         cli.writeStdout("\n");
         return true;
@@ -305,9 +469,9 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             const dup = try cli.gpa.dupe(u8, new_model);
             cli.agent.provider_config.model = dup;
             cli.hub.provider_config.model = dup;
-            cli.printStdout("Model set to {s}\n\n", .{new_model});
+            cli.printStdout("  {s}Model set to{s} {s}{s}{s}\n\n", .{ md.FG_DIM, md.RESET, md.FG_HEADING, new_model, md.RESET });
         } else {
-            cli.printStdout("Current model: {s}\n\n", .{cli.agent.provider_config.model});
+            cli.printStdout("  {s}Model:{s} {s}{s}{s}\n\n", .{ md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.model, md.RESET });
         }
         return true;
     }
@@ -321,12 +485,14 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                 cli.agent.provider_config.base_url = url_dup;
                 cli.hub.provider_config.preset = preset;
                 cli.hub.provider_config.base_url = url_dup;
-                cli.printStdout("Provider set to {s} ({s})\n\n", .{ preset.asString(), url });
+                cli.printStdout("  {s}Provider:{s} {s}{s}{s} ({s})\n\n", .{ md.FG_DIM, md.RESET, md.FG_HEADING, preset.asString(), md.RESET, url });
             } else {
-                cli.writeStdout("Unknown preset. Use: openrouter | openai | ollama | custom\n\n");
+                cli.printStdout("  {s}Unknown preset. Use: openrouter | openai | ollama | custom{s}\n\n", .{ md.FG_RED, md.RESET });
             }
         } else {
-            cli.printStdout("Provider: {s} ({s})\n\n", .{
+            cli.printStdout("  {s}Provider:{s} {s} ({s})\n\n", .{
+                md.FG_DIM,
+                md.RESET,
                 cli.agent.provider_config.preset.asString(),
                 cli.agent.provider_config.base_url,
             });
@@ -336,23 +502,19 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     if (std.mem.eql(u8, head, "/status")) {
         cli.printStdout(
-            "Session: {s}\nProvider: {s} ({s})\nModel: {s}\nTokens: {d} (prompt {d}, completion {d})\nMessages: {d} · MCP tools: {d}\n\n",
+            "  {s}Session{s}   {s}\n  {s}Provider{s}  {s} ({s})\n  {s}Model{s}     {s}\n  {s}Tokens{s}    {d} (prompt {d}, completion {d})\n  {s}Bus{s}       {s}\n\n",
             .{
-                cli.agent.session_id orelse "(ephemeral)",
-                cli.agent.provider_config.preset.asString(),
-                cli.agent.provider_config.base_url,
-                cli.agent.provider_config.model,
-                cli.agent.usage.total_tokens,
-                cli.agent.usage.prompt_tokens,
-                cli.agent.usage.completion_tokens,
-                cli.agent.messages.items.len,
-                cli.hub.mcp_mgr.tools.items.len,
+                md.FG_DIM, md.RESET, cli.agent.session_id orelse "(ephemeral)",
+                md.FG_DIM, md.RESET, cli.agent.provider_config.preset.asString(), cli.agent.provider_config.base_url,
+                md.FG_DIM, md.RESET, cli.agent.provider_config.model,
+                md.FG_DIM, md.RESET, cli.agent.usage.total_tokens, cli.agent.usage.prompt_tokens, cli.agent.usage.completion_tokens,
+                md.FG_DIM, md.RESET, cli.hub.bus_dir,
             },
         );
         return true;
     }
 
-    cli.printStdout("Unknown command '{s}'. Run /help for commands.\n\n", .{head});
+    cli.printStdout("  {s}Unknown command '{s}'. Run /help for commands.{s}\n\n", .{ md.FG_DIM, head, md.RESET });
     return true;
 }
 
@@ -362,15 +524,28 @@ fn printRecentDetails(cli: *CliContext, count: usize) void {
 
     const total = cli.hub.traces.items.len;
     if (total == 0) {
-        cli.writeStdout("\n(no tool traces yet)\n\n");
+        cli.printStdout("\n  {s}(no tool traces yet){s}\n\n", .{ md.FG_DIM, md.RESET });
         return;
     }
 
     const start = if (total > count) total - count else 0;
-    cli.printStdout("\n{s}--- Full tool output (last {d}) ---{s}\n", .{ ANSI_CYAN, total - start, ANSI_RESET });
+    cli.printStdout("\n  {s}╭─ Full tool output (last {d}) ─────────────────────────────{s}\n", .{ md.FG_DIM, total - start, md.RESET });
     for (cli.hub.traces.items[start..]) |t| {
-        cli.printStdout("{s}[{s}] {s}{s}\n{s}\n\n", .{ ANSI_BOLD, t.agent_name, t.summary, ANSI_RESET, t.full_output });
+        const a_col = md.agentColor(t.agent_name);
+        cli.printStdout("  {s}│{s} {s}{s}{s} {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, a_col, t.agent_name, md.RESET, md.FG_HEADING, t.summary, md.RESET });
+        var lines = std.mem.splitScalar(u8, t.full_output, '\n');
+        var shown: usize = 0;
+        while (lines.next()) |l| {
+            if (shown >= 18) {
+                cli.printStdout("  {s}│   … (output trimmed in detail preview){s}\n", .{ md.FG_DIM, md.RESET });
+                break;
+            }
+            cli.printStdout("  {s}│{s}   {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, md.FG_SECONDARY, l, md.RESET });
+            shown += 1;
+        }
+        cli.printStdout("  {s}│{s}\n", .{ md.FG_DIM, md.RESET });
     }
+    cli.printStdout("  {s}╰───────────────────────────────────────────────────────────{s}\n\n", .{ md.FG_DIM, md.RESET });
 }
 
 const InputAction = union(enum) {
@@ -432,7 +607,7 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 clearInlinePromptAndPrintSubmitted(cli, buf.items);
                 return .{ .line = try buf.toOwnedSlice(cli.gpa) };
             },
-            3 => { // Ctrl+C
+            3 => {
                 if (buf.items.len > 0) {
                     buf.clearRetainingCapacity();
                     cursor = 0;
@@ -442,31 +617,31 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                     return .eof;
                 }
             },
-            4 => { // Ctrl+D
+            4 => {
                 if (buf.items.len == 0) {
                     clearInlinePrompt(cli);
                     return .eof;
                 }
             },
-            15 => { // Ctrl+O -> Full detail view (just like fx.sh!)
+            15 => { // Ctrl+O
                 clearInlinePrompt(cli);
                 buf.deinit(cli.gpa);
                 return .toggle_detail;
             },
-            1 => { // Ctrl+A (Home)
+            1 => {
                 cursor = 0;
                 renderInlinePrompt(cli, buf.items, cursor);
             },
-            5 => { // Ctrl+E (End)
+            5 => {
                 cursor = buf.items.len;
                 renderInlinePrompt(cli, buf.items, cursor);
             },
-            21 => { // Ctrl+U (kill line)
+            21 => {
                 buf.clearRetainingCapacity();
                 cursor = 0;
                 renderInlinePrompt(cli, buf.items, cursor);
             },
-            23 => { // Ctrl+W (kill previous word)
+            23 => {
                 while (cursor > 0 and buf.items[cursor - 1] == ' ') {
                     _ = buf.orderedRemove(cursor - 1);
                     cursor -= 1;
@@ -477,19 +652,19 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 }
                 renderInlinePrompt(cli, buf.items, cursor);
             },
-            127, 8 => { // Backspace
+            127, 8 => {
                 if (cursor > 0) {
                     _ = buf.orderedRemove(cursor - 1);
                     cursor -= 1;
                     renderInlinePrompt(cli, buf.items, cursor);
                 }
             },
-            27 => { // Escape sequence (arrows, Home/End)
+            27 => {
                 const b1 = r.interface.takeByte() catch continue;
                 if (b1 == '[') {
                     const b2 = r.interface.takeByte() catch continue;
                     switch (b2) {
-                        'A' => { // Up arrow
+                        'A' => {
                             if (hist_idx > 0) {
                                 hist_idx -= 1;
                                 buf.clearRetainingCapacity();
@@ -498,7 +673,7 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                                 renderInlinePrompt(cli, buf.items, cursor);
                             }
                         },
-                        'B' => { // Down arrow
+                        'B' => {
                             if (hist_idx < history.len) {
                                 hist_idx += 1;
                                 buf.clearRetainingCapacity();
@@ -509,13 +684,13 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                                 renderInlinePrompt(cli, buf.items, cursor);
                             }
                         },
-                        'C' => { // Right
+                        'C' => {
                             if (cursor < buf.items.len) {
                                 cursor += 1;
                                 renderInlinePrompt(cli, buf.items, cursor);
                             }
                         },
-                        'D' => { // Left
+                        'D' => {
                             if (cursor > 0) {
                                 cursor -= 1;
                                 renderInlinePrompt(cli, buf.items, cursor);
@@ -544,24 +719,38 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
     }
 }
 
-fn renderInlinePrompt(cli: *CliContext, text: []const u8, cursor: usize) void {
-    // Draw 2-line inline prompt + dim status footer in normal scrollback (no alt-screen)
-    const footer = std.fmt.allocPrint(
-        cli.gpa,
-        "{s} · {s} · {d} tok · Ctrl+O details · /help",
-        .{
-            cli.agent.provider_config.preset.asString(),
-            cli.agent.provider_config.model,
-            cli.agent.usage.total_tokens,
-        },
-    ) catch return;
-    defer cli.gpa.free(footer);
+fn formatTokens(gpa: std.mem.Allocator, tok: u64) []u8 {
+    if (tok >= 1000) {
+        const k = tok / 1000;
+        const tenths = (tok % 1000) / 100;
+        return std.fmt.allocPrint(gpa, "{d}.{d}k tok", .{ k, tenths }) catch return gpa.dupe(u8, "0 tok") catch unreachable;
+    }
+    return std.fmt.allocPrint(gpa, "{d} tok", .{tok}) catch return gpa.dupe(u8, "0 tok") catch unreachable;
+}
 
-    // Clear current line, print prompt, move down to footer line, clear it, print footer, move back up & position cursor
-    const col = 3 + cursor; // "┃ " is 2 display columns -> 1-based col 3
+fn renderInlinePrompt(cli: *CliContext, text: []const u8, cursor: usize) void {
+    const tok_str = formatTokens(cli.gpa, cli.agent.usage.total_tokens);
+    defer cli.gpa.free(tok_str);
+
+    // fx.sh-style 2-line inline composer + understated status footer
+    const col = 5 + cursor; // "  ┃ " = 4 display cols -> 1-based col 5
     cli.printStdout(
-        "\r\x1b[2K{s}┃{s} {s}\n\r\x1b[2K{s}{s}{s}\x1b[1A\r\x1b[{d}G",
-        .{ ANSI_CYAN, ANSI_RESET, text, ANSI_DIM, footer, ANSI_RESET, col },
+        "\r\x1b[2K  {s}┃{s} {s}{s}{s}\n\r\x1b[2K  {s}{s}{s} {s}· {s} · {s} · Ctrl+O details · /help{s}\x1b[1A\r\x1b[{d}G",
+        .{
+            md.FG_ACCENT,
+            md.RESET,
+            md.FG_HEADING,
+            text,
+            md.RESET,
+            md.FG_ACCENT,
+            cli.agent.provider_config.preset.asString(),
+            md.RESET,
+            md.FG_DIM,
+            cli.agent.provider_config.model,
+            tok_str,
+            md.RESET,
+            col,
+        },
     );
 }
 
@@ -570,6 +759,9 @@ fn clearInlinePrompt(cli: *CliContext) void {
 }
 
 fn clearInlinePromptAndPrintSubmitted(cli: *CliContext, text: []const u8) void {
-    // Erase the footer line so only the clean user message stays in scrollback
-    cli.printStdout("\r\x1b[2K{s}┃{s} {s}\n\r\x1b[2K\n", .{ ANSI_GREEN, ANSI_RESET, text });
+    // Preserve clean user message with subtle surface tint in scrollback and erase the footer
+    cli.printStdout(
+        "\r\x1b[2K  {s}┃{s}{s} {s}{s} {s}\n\r\x1b[2K\n",
+        .{ md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.FG_HEADING, text, md.RESET },
+    );
 }
