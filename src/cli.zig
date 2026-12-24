@@ -15,6 +15,11 @@ pub const CliContext = struct {
     json_mode: bool = false,
     out_mutex: Io.Mutex = .init,
     renderer: md.StreamRenderer,
+    // Inline prompt state (guarded by out_mutex) so background bus events never split the prompt
+    prompt_active: bool = false,
+    prompt_cursor_row: usize = 0,
+    prompt_text: []const u8 = "",
+    prompt_cursor: usize = 0,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -124,15 +129,15 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (cli.json_mode) return;
 
-    cli.out_mutex.lockUncancelable(cli.io);
-    defer cli.out_mutex.unlock(cli.io);
-    cli.flushMarkdownLocked();
-
     const a_color = md.agentColor(ev.agent);
     const t_color = if (std.mem.eql(u8, ev.target, "*")) md.FG_WARN else md.agentColor(ev.target);
 
+    var line_opt: ?[]u8 = null;
+    defer if (line_opt) |l| cli.gpa.free(l);
+
     if (std.mem.eql(u8, ev.kind, "spawn")) {
-        const line = if (cli.is_tty)
+        if (std.mem.eql(u8, ev.agent, cli.agent.name)) return;
+        line_opt = if (cli.is_tty)
             std.fmt.allocPrint(
                 cli.gpa,
                 "  {s}◇{s} {s}{s}{s} {s}{s}{s}\n",
@@ -140,13 +145,7 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
             ) catch return
         else
             std.fmt.allocPrint(cli.gpa, "  [peer] {s} {s}\n", .{ ev.agent, ev.text }) catch return;
-        defer cli.gpa.free(line);
-        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-        return;
-    }
-
-    if (std.mem.eql(u8, ev.kind, "msg")) {
-        // Show clean single-line preview of peer-to-peer chat
+    } else if (std.mem.eql(u8, ev.kind, "msg")) {
         var clean: std.ArrayList(u8) = .empty;
         defer clean.deinit(cli.gpa);
         for (ev.text) |c| {
@@ -159,7 +158,7 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
         }
         const ellipsis = if (ev.text.len > 96) "…" else "";
 
-        const line = if (cli.is_tty)
+        line_opt = if (cli.is_tty)
             std.fmt.allocPrint(
                 cli.gpa,
                 "  {s}◆{s} {s}{s}{s} {s}→{s} {s}{s}{s}  {s}\"{s}{s}\"{s}\n",
@@ -167,15 +166,10 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
             ) catch return
         else
             std.fmt.allocPrint(cli.gpa, "  [chat] {s} -> {s}: {s}{s}\n", .{ ev.agent, ev.target, clean.items, ellipsis }) catch return;
-        defer cli.gpa.free(line);
-        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-        return;
-    }
-
-    if (std.mem.eql(u8, ev.kind, "tool") and !std.mem.eql(u8, ev.agent, "main")) {
+    } else if (std.mem.eql(u8, ev.kind, "tool") and !std.mem.eql(u8, ev.agent, cli.agent.name)) {
         const dot_color = if (ev.is_error) md.FG_RED else md.FG_DIM;
         const dot = if (ev.is_error) "✗" else "●";
-        const line = if (cli.is_tty)
+        line_opt = if (cli.is_tty)
             std.fmt.allocPrint(
                 cli.gpa,
                 "  {s}{s}{s} {s}{s}{s} {s}{s}{s}\n",
@@ -183,7 +177,19 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
             ) catch return
         else
             std.fmt.allocPrint(cli.gpa, "  {s} [{s}] {s}\n", .{ dot, ev.agent, ev.text }) catch return;
-        defer cli.gpa.free(line);
+    }
+
+    const line = line_opt orelse return;
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    cli.flushMarkdownLocked();
+
+    if (cli.prompt_active) {
+        clearInlinePromptLocked(cli);
+        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
+        renderInlinePromptLocked(cli, cli.prompt_text, cli.prompt_cursor);
+    } else {
         Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
     }
 }
@@ -267,8 +273,9 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
 
     // Minimal fx.sh-style header directly in native scrollback
     if (cli.is_tty) {
+        const a_col = md.agentColor(cli.agent.name);
         cli.printStdout(
-            "\n  {s}{s}zagent{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s}  {s}·{s}  {s}Run /help for commands{s}\n  {s}────────────────────────────────────────────────────────────{s}\n\n",
+            "\n  {s}{s}zagent{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s} {s}(pid {d}){s}  {s}·{s}  {s}{s}{s}\n  {s}────────────────────────────────────────────────────────────{s}\n\n",
             .{
                 md.BOLD,
                 md.FG_HEADING,
@@ -277,12 +284,16 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                 md.RESET,
                 md.FG_DIM,
                 md.RESET,
+                a_col,
+                cli.agent.name,
+                md.RESET,
+                md.FG_DIM,
+                hub_mod.currentPid(),
+                md.RESET,
+                md.FG_DIM,
+                md.RESET,
                 md.FG_SECONDARY,
                 cli.agent.provider_config.model,
-                md.RESET,
-                md.FG_DIM,
-                md.RESET,
-                md.FG_DIM,
                 md.RESET,
                 md.FG_DIM,
                 md.RESET,
@@ -291,6 +302,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     }
 
     if (initial_prompt) |p| {
+        cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
         try executeInteractiveTurn(cli, p);
     }
 
@@ -301,6 +313,8 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     }
 
     while (true) {
+        cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .idle);
+
         const input_action = if (cli.is_tty)
             try readInlineInputTty(cli, history.items)
         else
@@ -310,6 +324,26 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
             .eof => break,
             .toggle_detail => {
                 printRecentDetails(cli, 5);
+                continue;
+            },
+            .peer_messages => {
+                var incoming = try cli.hub.readMessages(cli.agent.name, 0);
+                defer {
+                    for (incoming.items) |*m| m.deinit(cli.gpa);
+                    incoming.deinit(cli.gpa);
+                }
+                if (incoming.items.len == 0) continue;
+
+                var aw: Io.Writer.Allocating = .init(cli.gpa);
+                defer aw.deinit();
+                try aw.writer.writeAll("New messages from sibling peers:\n");
+                for (incoming.items) |m| {
+                    try aw.writer.print("From {s}: {s}\n", .{ m.from, m.body });
+                }
+                try aw.writer.writeAll("\nRespond using `send_message` if a reply is needed.");
+
+                cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
+                try executeInteractiveTurn(cli, aw.written());
                 continue;
             },
             .line => |raw| {
@@ -325,6 +359,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                     continue;
                 }
 
+                cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                 try executeInteractiveTurn(cli, trimmed);
             },
         }
@@ -551,6 +586,7 @@ fn printRecentDetails(cli: *CliContext, count: usize) void {
 const InputAction = union(enum) {
     eof,
     toggle_detail,
+    peer_messages,
     line: []u8,
 };
 
@@ -600,6 +636,26 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
     var r = Io.File.stdin().reader(cli.io, &byte_buf);
 
     while (true) {
+        var fds = [_]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, 100) catch 0;
+        if (ready == 0) {
+            if (cli.hub.isShutdownSignaled()) {
+                clearInlinePrompt(cli);
+                buf.deinit(cli.gpa);
+                return .eof;
+            }
+            if (buf.items.len == 0 and cli.hub.hasUnreadMessages(cli.agent.name)) {
+                clearInlinePrompt(cli);
+                buf.deinit(cli.gpa);
+                return .peer_messages;
+            }
+            continue;
+        }
+
         const b = r.interface.takeByte() catch return .eof;
 
         switch (b) {
@@ -728,40 +784,110 @@ fn formatTokens(gpa: std.mem.Allocator, tok: u64) []u8 {
     return std.fmt.allocPrint(gpa, "{d} tok", .{tok}) catch return gpa.dupe(u8, "0 tok") catch unreachable;
 }
 
+fn termCols() usize {
+    var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+    const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
+    if (rc == 0 and ws.col >= 20) return ws.col;
+    return 80;
+}
+
 fn renderInlinePrompt(cli: *CliContext, text: []const u8, cursor: usize) void {
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    renderInlinePromptLocked(cli, text, cursor);
+}
+
+fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) void {
+    clearInlinePromptLocked(cli);
+
+    const cols = termCols();
     const tok_str = formatTokens(cli.gpa, cli.agent.usage.total_tokens);
     defer cli.gpa.free(tok_str);
 
-    // fx.sh-style 2-line inline composer + understated status footer
-    const col = 5 + cursor; // "  ┃ " = 4 display cols -> 1-based col 5
-    cli.printStdout(
-        "\r\x1b[2K  {s}┃{s} {s}{s}{s}\n\r\x1b[2K  {s}{s}{s} {s}· {s} · {s} · Ctrl+O details · /help{s}\x1b[1A\r\x1b[{d}G",
+    // Build single-line footer and clip to terminal width so footer never wraps
+    const footer_raw = std.fmt.allocPrint(
+        cli.gpa,
+        "{s} · {s} · {s} · Ctrl+O details · /help",
+        .{ cli.agent.name, cli.agent.provider_config.model, tok_str },
+    ) catch return;
+    defer cli.gpa.free(footer_raw);
+    const max_footer = if (cols > 4) cols - 4 else 16;
+    const footer_txt = if (footer_raw.len > max_footer) footer_raw[0..max_footer] else footer_raw;
+
+    const a_col = md.agentColor(cli.agent.name);
+
+    // Prefix "  ┃ " occupies 4 display columns
+    const total_chars = 4 + text.len;
+    const last_text_row: usize = if (total_chars == 0) 0 else (total_chars - 1) / cols;
+    const cur_pos = 4 + cursor;
+    const cur_row: usize = if (cur_pos > 0 and cur_pos == total_chars and (cur_pos % cols) == 0)
+        last_text_row
+    else
+        @min(cur_pos / cols, last_text_row);
+    const cur_col: usize = if (cur_pos > 0 and cur_pos == total_chars and (cur_pos % cols) == 0)
+        cols
+    else
+        (cur_pos % cols) + 1; // 1-based ANSI column
+
+    // Print prompt + footer (on row last_text_row + 1), then move cursor back up to cur_row
+    const up_rows = (last_text_row + 1) - cur_row;
+    const out = std.fmt.allocPrint(
+        cli.gpa,
+        "  {s}┃{s} {s}{s}{s}\n  {s}{s}{s}\x1b[{d}A\r\x1b[{d}G",
         .{
-            md.FG_ACCENT,
+            a_col,
             md.RESET,
             md.FG_HEADING,
             text,
             md.RESET,
-            md.FG_ACCENT,
-            cli.agent.provider_config.preset.asString(),
-            md.RESET,
             md.FG_DIM,
-            cli.agent.provider_config.model,
-            tok_str,
+            footer_txt,
             md.RESET,
-            col,
+            up_rows,
+            cur_col,
         },
-    );
+    ) catch return;
+    defer cli.gpa.free(out);
+
+    CliContext.writeStdoutUnlocked(out, cli.io);
+    cli.prompt_active = true;
+    cli.prompt_cursor_row = cur_row;
+    cli.prompt_text = text;
+    cli.prompt_cursor = cursor;
 }
 
 fn clearInlinePrompt(cli: *CliContext) void {
-    cli.writeStdout("\r\x1b[2K\n\r\x1b[2K\x1b[1A\r");
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    clearInlinePromptLocked(cli);
+}
+
+fn clearInlinePromptLocked(cli: *CliContext) void {
+    if (!cli.prompt_active) return;
+    if (cli.prompt_cursor_row > 0) {
+        var buf: [32]u8 = undefined;
+        const seq = std.fmt.bufPrint(&buf, "\x1b[{d}A\r\x1b[J", .{cli.prompt_cursor_row}) catch "\r\x1b[J";
+        CliContext.writeStdoutUnlocked(seq, cli.io);
+    } else {
+        CliContext.writeStdoutUnlocked("\r\x1b[J", cli.io);
+    }
+    cli.prompt_active = false;
+    cli.prompt_cursor_row = 0;
+    cli.prompt_text = "";
+    cli.prompt_cursor = 0;
 }
 
 fn clearInlinePromptAndPrintSubmitted(cli: *CliContext, text: []const u8) void {
-    // Preserve clean user message with subtle surface tint in scrollback and erase the footer
-    cli.printStdout(
-        "\r\x1b[2K  {s}┃{s}{s} {s}{s} {s}\n\r\x1b[2K\n",
-        .{ md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.FG_HEADING, text, md.RESET },
-    );
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    clearInlinePromptLocked(cli);
+
+    const a_col = md.agentColor(cli.agent.name);
+    const out = std.fmt.allocPrint(
+        cli.gpa,
+        "  {s}┃{s}{s} {s}{s} {s}\n\n",
+        .{ a_col, md.RESET, md.BG_SURFACE, md.FG_HEADING, text, md.RESET },
+    ) catch return;
+    defer cli.gpa.free(out);
+    CliContext.writeStdoutUnlocked(out, cli.io);
 }

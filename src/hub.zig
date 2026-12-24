@@ -70,11 +70,26 @@ pub const BusEvent = struct {
 
 pub const EventCallback = *const fn (ctx: ?*anyopaque, ev: BusEvent) void;
 
+pub const SpawnMode = enum {
+    headless,
+    tmux,
+    konsole,
+    kitty,
+    ghostty,
+    wezterm,
+    alacritty,
+    gnome_terminal,
+    xterm,
+};
+
 pub const AgentHub = struct {
     gpa: std.mem.Allocator,
     io: Io,
     bus_dir: []u8,
     self_exe: []u8,
+    cwd: []u8 = &.{},
+    owns_bus: bool = true,
+    spawn_mode: SpawnMode = .headless,
     provider_config: types.ProviderConfig,
     hook_reg: *hooks.HookRegistry,
     mcp_mgr: *mcp.McpManager,
@@ -138,6 +153,16 @@ pub const AgentHub = struct {
 
         self.gpa.free(self.bus_dir);
         self.gpa.free(self.self_exe);
+        if (self.cwd.len > 0) self.gpa.free(self.cwd);
+    }
+
+    pub fn setCwd(self: *AgentHub, path: []const u8) !void {
+        if (self.cwd.len > 0) self.gpa.free(self.cwd);
+        self.cwd = try self.gpa.dupe(u8, path);
+    }
+
+    pub fn hasUnreadMessages(self: *AgentHub, agent_name: []const u8) bool {
+        return self.countInbox(agent_name) > 0;
     }
 
     pub fn signalShutdown(self: *AgentHub) void {
@@ -155,7 +180,9 @@ pub const AgentHub = struct {
     }
 
     pub fn shutdownChildren(self: *AgentHub) void {
-        self.signalShutdown();
+        if (self.owns_bus) {
+            self.signalShutdown();
+        }
         self.mutex.lockUncancelable(self.io);
         const count = self.children.items.len;
         self.mutex.unlock(self.io);
@@ -395,6 +422,76 @@ pub const AgentHub = struct {
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.gpa);
+
+        const initial_prompt = try std.fmt.allocPrint(
+            self.gpa,
+            "Sibling peer '{s}' spawned you with this task:\n{s}\n\nCollaborate with '{s}' and other sibling peers via `send_message` and `read_messages`. You are also a full interactive session — the user may type follow-up prompts directly into your terminal.",
+            .{ spawner_name, task, spawner_name },
+        );
+        defer self.gpa.free(initial_prompt);
+
+        const cwd_arg = if (self.cwd.len > 0) self.cwd else ".";
+
+        if (self.spawn_mode != .headless) {
+            switch (self.spawn_mode) {
+                .tmux => try argv.appendSlice(self.gpa, &.{ "tmux", "split-window", "-d", "-h", "-c", cwd_arg, "--" }),
+                .konsole => try argv.appendSlice(self.gpa, &.{ "konsole", "--workdir", cwd_arg, "-e" }),
+                .kitty => try argv.appendSlice(self.gpa, &.{ "kitty", "--directory", cwd_arg }),
+                .ghostty => try argv.appendSlice(self.gpa, &.{ "ghostty", "-e" }),
+                .wezterm => try argv.appendSlice(self.gpa, &.{ "wezterm", "start", "--cwd", cwd_arg, "--" }),
+                .alacritty => try argv.appendSlice(self.gpa, &.{ "alacritty", "--working-directory", cwd_arg, "-e" }),
+                .gnome_terminal => try argv.appendSlice(self.gpa, &.{ "gnome-terminal", "--" }),
+                .xterm => try argv.appendSlice(self.gpa, &.{ "xterm", "-e" }),
+                .headless => unreachable,
+            }
+
+            try argv.appendSlice(self.gpa, &.{
+                self.self_exe,
+                "--bus",
+                self.bus_dir,
+                "--name",
+                peer_name,
+                "--spawner",
+                spawner_name,
+                "--provider",
+                self.provider_config.preset.asString(),
+                "--base-url",
+                self.provider_config.base_url,
+                "--model",
+                model,
+            });
+            if (system_prompt_override) |sp| {
+                try argv.appendSlice(self.gpa, &.{ "--system-prompt", sp });
+            }
+            try argv.append(self.gpa, initial_prompt);
+
+            var child = try std.process.spawn(self.io, .{
+                .argv = argv.items,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+
+            if (self.spawn_mode == .tmux) {
+                // Wait briefly for tmux split-window to finish, then tile panes neatly
+                _ = child.wait(self.io) catch {};
+                var tile = std.process.spawn(self.io, .{
+                    .argv = &.{ "tmux", "select-layout", "tiled" },
+                    .stdin = .ignore,
+                    .stdout = .ignore,
+                    .stderr = .ignore,
+                }) catch null;
+                if (tile) |*t| {
+                    _ = t.wait(self.io) catch {};
+                }
+            } else {
+                // Separate GUI terminal window — let it run independently; shutdown sentinel closes zagent cleanly
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                try self.children.append(self.gpa, child);
+            }
+            return;
+        }
 
         try argv.appendSlice(self.gpa, &.{
             self.self_exe,

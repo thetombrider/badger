@@ -263,9 +263,15 @@ pub fn main(init: std.process.Init) !void {
 
     try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, env.get("HOME"));
 
-    const self_exe = if (args.len > 0) args[0] else "zagent";
+    const raw_exe = if (args.len > 0) args[0] else "zagent";
+    const abs_exe_owned: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io, raw_exe, gpa) catch null;
+    defer if (abs_exe_owned) |p| gpa.free(p);
+    const self_exe = abs_exe_owned orelse raw_exe;
 
-    // Standalone sibling peer process mode (`zagent peer ...`)
+    const cwd_owned: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
+    defer if (cwd_owned) |p| gpa.free(p);
+
+    // Standalone headless peer process mode (`zagent peer ...`)
     if (parsed.mode == .peer) {
         const bus_dir = parsed.bus_dir orelse {
             std.debug.print("Error: `zagent peer` requires --bus <dir>.\n", .{});
@@ -277,6 +283,8 @@ pub fn main(init: std.process.Init) !void {
 
         var hub = try zagent.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
         defer hub.deinit();
+        hub.owns_bus = false;
+        if (cwd_owned) |c| try hub.setCwd(c);
 
         try zagent.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, parsed.system_prompt, 25_000);
         return;
@@ -298,13 +306,28 @@ pub fn main(init: std.process.Init) !void {
     defer if (own_bus_dir) |d| gpa.free(d);
     const bus_dir = parsed.bus_dir orelse own_bus_dir.?;
     const my_name = parsed.peer_name orelse "main";
+    const is_tty = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
 
     var hub = try zagent.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
     defer hub.deinit();
-    try hub.registerPeer(my_name, model, .running);
+    hub.owns_bus = (parsed.bus_dir == null);
+    if (cwd_owned) |c| try hub.setCwd(c);
+    if (parsed.mode == .interactive and is_tty) {
+        hub.spawn_mode = detectSpawnMode(gpa, io, env);
+    }
 
-    var main_agent = try zagent.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, null, session_id);
+    try hub.registerPeer(my_name, model, .running);
+    defer hub.setPeerStatus(my_name, model, .done);
+
+    if (parsed.bus_dir != null) {
+        const join_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{zagent.hub.currentPid()});
+        defer gpa.free(join_note);
+        hub.publishEvent("spawn", my_name, parsed.spawner_name orelse "main", join_note, null, false);
+    }
+
+    var main_agent = try zagent.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, parsed.system_prompt, session_id);
     defer main_agent.deinit();
+    main_agent.publish_tool_events = true;
 
     if (parsed.continue_latest or parsed.resume_id != null) {
         var saved = try zagent.session.loadSession(gpa, io, session_id);
@@ -319,8 +342,6 @@ pub fn main(init: std.process.Init) !void {
         var end_dec: zagent.hooks.Decision = hook_reg.dispatch(.{ .event = .session_end, .agent_name = my_name }) catch .{ .allow = true };
         end_dec.deinit(gpa);
     }
-
-    const is_tty = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
 
     var cli_ctx = zagent.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
     defer cli_ctx.deinit();
@@ -338,6 +359,39 @@ pub fn main(init: std.process.Init) !void {
         },
         else => unreachable,
     }
+}
+
+fn detectSpawnMode(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) zagent.hub.SpawnMode {
+    if (env.get("TMUX") != null) return .tmux;
+    if (env.get("DISPLAY") != null or env.get("WAYLAND_DISPLAY") != null) {
+        const path_env = env.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin";
+        const candidates = [_]struct { bin: []const u8, mode: zagent.hub.SpawnMode }{
+            .{ .bin = "konsole", .mode = .konsole },
+            .{ .bin = "kitty", .mode = .kitty },
+            .{ .bin = "ghostty", .mode = .ghostty },
+            .{ .bin = "wezterm", .mode = .wezterm },
+            .{ .bin = "alacritty", .mode = .alacritty },
+            .{ .bin = "gnome-terminal", .mode = .gnome_terminal },
+            .{ .bin = "xterm", .mode = .xterm },
+        };
+        for (candidates) |c| {
+            if (existsInPath(gpa, io, path_env, c.bin)) return c.mode;
+        }
+    }
+    return .headless;
+}
+
+fn existsInPath(gpa: std.mem.Allocator, io: Io, path_env: []const u8, bin: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const full = std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, bin }) catch continue;
+        defer gpa.free(full);
+        const f = Io.Dir.cwd().openFile(io, full, .{}) catch continue;
+        f.close(io);
+        return true;
+    }
+    return false;
 }
 
 test "parseArgs handles ask, peer, provider, model, and json flags" {
