@@ -10,6 +10,7 @@ pub const AgentCallbacks = struct {
     ctx: ?*anyopaque = null,
     on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
     on_tool_result: ?*const fn (ctx: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, is_error: bool) void = null,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
 pub const Agent = struct {
@@ -133,6 +134,9 @@ pub const Agent = struct {
 
         var step: usize = 0;
         while (step < self.max_steps) : (step += 1) {
+            if (callbacks.cancel_flag) |cf| {
+                if (cf.load(.acquire)) return error.TurnCancelled;
+            }
             try self.injectUnreadPeerMessages();
 
             var comp = try provider.streamCompletion(
@@ -144,6 +148,7 @@ pub const Agent = struct {
                 .{
                     .ctx = callbacks.ctx,
                     .on_text_delta = callbacks.on_text_delta,
+                    .cancel_flag = callbacks.cancel_flag,
                 },
             );
             defer comp.deinit(self.gpa);

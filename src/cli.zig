@@ -6,6 +6,7 @@ const hub_mod = @import("hub.zig");
 const md = @import("markdown.zig");
 const session = @import("session.zig");
 const hooks = @import("hooks.zig");
+const config = @import("config.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -14,6 +15,10 @@ pub const CliContext = struct {
     hub: *hub_mod.AgentHub,
     env: ?*const std.process.Environ.Map = null,
     owned_cfg_strings: std.ArrayList([]u8) = .empty,
+    workspace_files: std.ArrayList([]u8) = .empty,
+    skills: std.ArrayList(config.SkillEntry) = .empty,
+    cancel_flag: std.atomic.Value(bool) = .init(false),
+    approval_active: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
     approvals_enabled: bool = true,
     stream_to_stdout: bool = true,
@@ -54,6 +59,10 @@ pub const CliContext = struct {
         self.pending_events.deinit(self.gpa);
         for (self.owned_cfg_strings.items) |s| self.gpa.free(s);
         self.owned_cfg_strings.deinit(self.gpa);
+        for (self.workspace_files.items) |f| self.gpa.free(f);
+        self.workspace_files.deinit(self.gpa);
+        for (self.skills.items) |*sk| sk.deinit(self.gpa);
+        self.skills.deinit(self.gpa);
         self.renderer.deinit();
     }
 
@@ -308,6 +317,15 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
         });
     }
 
+    // Scan workspace files for `@` autocomplete and skills for `$` autocomplete
+    if (config.scanWorkspaceFiles(cli.gpa, cli.io, 500)) |files| {
+        cli.workspace_files = files;
+    } else |_| {}
+    const home_dir = if (cli.env) |e| e.get("HOME") else null;
+    if (config.discoverSkills(cli.gpa, cli.io, home_dir)) |sk| {
+        cli.skills = sk;
+    } else |_| {}
+
     try cli.hub.startEventWatcher(cli, onBusEvent);
     defer {
         cli.hub.stopEventWatcher();
@@ -449,20 +467,40 @@ fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
         cli.printStdout("  {s}{s}@{s}{s}\n", .{ md.BOLD, a_col, cli.agent.name, md.RESET });
     }
 
+    cli.cancel_flag.store(false, .release);
     cli.out_mutex.lockUncancelable(cli.io);
     cli.turn_active = true;
     cli.out_mutex.unlock(cli.io);
 
-    const reply = cli.agent.runTurn(prompt, .{
+    var watcher_stop = std.atomic.Value(bool).init(false);
+    var watcher_thread: ?std.Thread = null;
+    if (cli.is_tty and !cli.json_mode) {
+        watcher_thread = std.Thread.spawn(.{}, turnCancelWatcher, .{ cli, &watcher_stop }) catch null;
+    }
+    defer {
+        watcher_stop.store(true, .release);
+        if (watcher_thread) |t| t.join();
+    }
+
+    const expanded = try expandFilesAndSkills(cli, prompt);
+    defer cli.gpa.free(expanded);
+
+    const reply = cli.agent.runTurn(expanded, .{
         .ctx = cli,
         .on_text_delta = onTextDelta,
         .on_tool_result = onToolResult,
+        .cancel_flag = &cli.cancel_flag,
     }) catch |err| {
         cli.out_mutex.lockUncancelable(cli.io);
+        cli.flushMarkdownLocked();
         cli.turn_active = false;
         cli.out_mutex.unlock(cli.io);
         cli.flushPendingEvents();
-        cli.printStderr("\n  {s}✗ error: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
+        if (err == error.TurnCancelled) {
+            cli.printStderr("\n  {s}✗ cancelled{s}\n\n", .{ md.FG_DIM, md.RESET });
+        } else {
+            cli.printStderr("\n  {s}✗ error: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
+        }
         return;
     };
     defer cli.gpa.free(reply);
@@ -503,11 +541,13 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/compact{s}                           Compact older conversation turns
             \\    {s}/clear{s}                             Clear conversation history
             \\    {s}/quit{s}                              Shut down peers and exit
+            \\    {s}@<file> / $<skill>{s}                 Attach workspace files or invoke SKILL.md skills
             \\    {s}@<peer> <msg> / @all <msg>{s}         Route a message to sibling peer(s) from any pane
             \\
             \\
         , .{
             md.BOLD ++ md.FG_HEADING, md.RESET,
+            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -528,8 +568,10 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         if (it.next()) |arg| {
             if (std.ascii.eqlIgnoreCase(arg, "on")) {
                 cli.approvals_enabled = true;
+                persistGlobalSettings(cli);
             } else if (std.ascii.eqlIgnoreCase(arg, "off")) {
                 cli.approvals_enabled = false;
+                persistGlobalSettings(cli);
             } else {
                 cli.printStdout("  {s}Usage: /approvals [on|off]{s}\n\n", .{ md.FG_DIM, md.RESET });
                 return true;
@@ -799,27 +841,41 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
 
         const b = r.interface.takeByte() catch return .eof;
 
-        var slash_matches_buf: [SLASH_COMMANDS.len]usize = undefined;
-        const slash_matches = matchingSlashCommands(buf.items, cli.slash_menu_dismissed, &slash_matches_buf);
+        var menu = buildComposerMenu(cli, buf.items, cursor, cli.slash_menu_dismissed);
+        defer menu.deinit(cli.gpa);
 
         switch (b) {
             '\r', '\n' => {
-                if (slash_matches.len > 0) {
-                    const sel = @min(cli.slash_menu_idx, slash_matches.len - 1);
-                    const chosen = SLASH_COMMANDS[slash_matches[sel]].name;
-                    buf.clearRetainingCapacity();
-                    try buf.appendSlice(cli.gpa, chosen);
+                if (menu.items.items.len > 0) {
+                    const sel = @min(cli.slash_menu_idx, menu.items.items.len - 1);
+                    const chosen = menu.items.items[sel].insert_text;
+                    if (menu.kind == .slash) {
+                        buf.clearRetainingCapacity();
+                        try buf.appendSlice(cli.gpa, chosen);
+                        clearInlinePromptAndPrintSubmitted(cli, buf.items);
+                        return .{ .line = try buf.toOwnedSlice(cli.gpa) };
+                    } else {
+                        try replaceTokenRange(cli.gpa, &buf, &cursor, menu.token_start, menu.token_end, chosen);
+                        cli.slash_menu_idx = 0;
+                        cli.slash_menu_dismissed = false;
+                        renderInlinePrompt(cli, buf.items, cursor);
+                        continue;
+                    }
                 }
                 clearInlinePromptAndPrintSubmitted(cli, buf.items);
                 return .{ .line = try buf.toOwnedSlice(cli.gpa) };
             },
             '\t' => {
-                if (slash_matches.len > 0) {
-                    const sel = @min(cli.slash_menu_idx, slash_matches.len - 1);
-                    const chosen = SLASH_COMMANDS[slash_matches[sel]].name;
-                    buf.clearRetainingCapacity();
-                    try buf.appendSlice(cli.gpa, chosen);
-                    cursor = buf.items.len;
+                if (menu.items.items.len > 0) {
+                    const sel = @min(cli.slash_menu_idx, menu.items.items.len - 1);
+                    const chosen = menu.items.items[sel].insert_text;
+                    if (menu.kind == .slash) {
+                        buf.clearRetainingCapacity();
+                        try buf.appendSlice(cli.gpa, chosen);
+                        cursor = buf.items.len;
+                    } else {
+                        try replaceTokenRange(cli.gpa, &buf, &cursor, menu.token_start, menu.token_end, chosen);
+                    }
                     cli.slash_menu_idx = 0;
                     renderInlinePrompt(cli, buf.items, cursor);
                 }
@@ -888,7 +944,7 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 var esc_fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
                 const has_more = (std.posix.poll(&esc_fds, 25) catch 0) > 0;
                 if (!has_more) {
-                    if (slash_matches.len > 0) {
+                    if (menu.items.items.len > 0) {
                         cli.slash_menu_dismissed = true;
                         renderInlinePrompt(cli, buf.items, cursor);
                     }
@@ -899,8 +955,8 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                     const b2 = r.interface.takeByte() catch continue;
                     switch (b2) {
                         'A' => {
-                            if (slash_matches.len > 0) {
-                                cli.slash_menu_idx = if (cli.slash_menu_idx == 0) slash_matches.len - 1 else cli.slash_menu_idx - 1;
+                            if (menu.items.items.len > 0) {
+                                cli.slash_menu_idx = if (cli.slash_menu_idx == 0) menu.items.items.len - 1 else cli.slash_menu_idx - 1;
                                 renderInlinePrompt(cli, buf.items, cursor);
                             } else if (hist_idx > 0) {
                                 hist_idx -= 1;
@@ -911,8 +967,8 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                             }
                         },
                         'B' => {
-                            if (slash_matches.len > 0) {
-                                cli.slash_menu_idx = (cli.slash_menu_idx + 1) % slash_matches.len;
+                            if (menu.items.items.len > 0) {
+                                cli.slash_menu_idx = (cli.slash_menu_idx + 1) % menu.items.items.len;
                                 renderInlinePrompt(cli, buf.items, cursor);
                             } else if (hist_idx < history.len) {
                                 hist_idx += 1;
@@ -1029,46 +1085,58 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
 
     const a_col = md.agentColor(cli.agent.name);
 
-    // Optional live slash-command autocomplete card rendered ABOVE the composer
-    var slash_matches_buf: [SLASH_COMMANDS.len]usize = undefined;
-    const slash_matches = matchingSlashCommands(text, cli.slash_menu_dismissed, &slash_matches_buf);
+    // Optional live autocomplete card (/, @ files, or $ skills) rendered ABOVE the composer
+    var menu = buildComposerMenu(cli, text, cursor, cli.slash_menu_dismissed);
+    defer menu.deinit(cli.gpa);
 
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
     var card_rows: usize = 0;
 
-    if (slash_matches.len > 0) {
-        const sel = @min(cli.slash_menu_idx, slash_matches.len - 1);
+    if (menu.items.items.len > 0) {
+        const sel = @min(cli.slash_menu_idx, menu.items.items.len - 1);
         const max_vis: usize = 7;
-        const vis_count: usize = @min(slash_matches.len, max_vis);
+        const vis_count: usize = @min(menu.items.items.len, max_vis);
         const win_start = if (sel >= vis_count) sel - vis_count + 1 else 0;
 
-        aw.writer.print("  {s}╭─ Commands ───────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
-        for (slash_matches[win_start .. win_start + vis_count], win_start..) |cmd_idx, match_i| {
-            const cmd = SLASH_COMMANDS[cmd_idx];
+        aw.writer.print("  {s}╭─ {s} ", .{ md.FG_ACCENT, menu.title }) catch {};
+        const title_used = menu.title.len + 4;
+        const rule_len = if (title_used < 58) 58 - title_used else 4;
+        var r_i: usize = 0;
+        while (r_i < rule_len) : (r_i += 1) aw.writer.writeAll("─") catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
+
+        for (menu.items.items[win_start .. win_start + vis_count], win_start..) |item, match_i| {
             const is_sel = (match_i == sel);
-            const pad_len = if (cmd.name.len < 12) 12 - cmd.name.len else 1;
+            const label_col: usize = if (menu.kind == .file) 28 else 14;
+            const pad_len = if (item.label.len < label_col) label_col - item.label.len else 1;
             if (is_sel) {
                 aw.writer.print("  {s}│{s} {s}{s}› {s}{s}", .{
-                    md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, cmd.name, md.RESET,
+                    md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, item.label, md.RESET,
                 }) catch {};
                 aw.writer.print("{s}", .{md.BG_SURFACE}) catch {};
                 var p: usize = 0;
                 while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
-                aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, cmd.desc, md.RESET }) catch {};
+                aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, item.desc, md.RESET }) catch {};
             } else {
-                aw.writer.print("  {s}│{s}   {s}{s}{s}", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, cmd.name, md.RESET }) catch {};
+                aw.writer.print("  {s}│{s}   {s}{s}{s}", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, item.label, md.RESET }) catch {};
                 var p: usize = 0;
                 while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
-                aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, cmd.desc, md.RESET }) catch {};
+                aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, item.desc, md.RESET }) catch {};
             }
         }
         aw.writer.print("  {s}╰──────────────────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
         card_rows = vis_count + 2;
     }
 
-    const active_footer = if (slash_matches.len > 0)
-        truncateUtf8Safe("↑/↓ navigate · Tab complete · Enter run · Esc close", max_footer)
+    const active_footer = if (menu.items.items.len > 0)
+        truncateUtf8Safe(
+            if (menu.kind == .slash)
+                "↑/↓ navigate · Tab complete · Enter run · Esc close"
+            else
+                "↑/↓ navigate · Tab/Enter insert · Esc close",
+            max_footer,
+        )
     else
         footer_txt;
 
@@ -1286,6 +1354,8 @@ fn renderApprovalCard(
 }
 
 fn promptApprovalCardTty(cli: *CliContext, tool_name: []const u8, tool_args: ?[]const u8, reason: ?[]const u8) bool {
+    cli.approval_active.store(true, .release);
+    defer cli.approval_active.store(false, .release);
     const fd = Io.File.stdin().handle;
     const orig_termios = std.posix.tcgetattr(fd) catch return true;
     var raw = orig_termios;
@@ -1400,11 +1470,17 @@ fn matchingSlashCommands(text: []const u8, dismissed: bool, out_buf: *[SLASH_COM
     return out_buf[0..n];
 }
 
+fn persistGlobalSettings(cli: *CliContext) void {
+    const home = if (cli.env) |e| e.get("HOME") else null;
+    config.saveGlobalConfig(cli.gpa, cli.io, home, cli.agent.provider_config, cli.approvals_enabled) catch {};
+}
+
 fn applyModelHotSwap(cli: *CliContext, new_model: []const u8) !void {
     const dup = try cli.dupeCfg(new_model);
     cli.agent.provider_config.model = dup;
     cli.hub.provider_config.model = dup;
     cli.hub.setPeerStatus(cli.agent.name, dup, .idle);
+    persistGlobalSettings(cli);
     cli.printStdout("  {s}Model hot-swapped to{s} {s}{s}{s} {s}({s}){s}\n\n", .{
         md.FG_DIM, md.RESET, md.FG_HEADING, dup, md.RESET, md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET,
     });
@@ -1447,6 +1523,7 @@ fn applyProviderHotSwap(
 
     cli.hub.provider_config = cli.agent.provider_config;
     cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+    persistGlobalSettings(cli);
 
     const key_note = if (key_dup.len > 0 or preset == .ollama) "key ok" else "no key — run /apikey <key>";
     cli.printStdout("  {s}Provider hot-swapped:{s} {s}{s}{s} · {s} · {s} {s}({s}){s}\n\n", .{
@@ -1720,4 +1797,232 @@ test "matchingSlashCommands filters prefix and respects dismissed flag" {
 
     const with_arg = matchingSlashCommands("/model gpt-4o", false, &buf);
     try std.testing.expectEqual(@as(usize, 0), with_arg.len);
+}
+
+const MenuKind = enum { none, slash, file, skill };
+
+const ComposerMenuItem = struct {
+    label: []const u8,
+    desc: []const u8,
+    insert_text: []const u8,
+    owned_insert: bool = false,
+};
+
+const ComposerMenu = struct {
+    kind: MenuKind = .none,
+    title: []const u8 = "",
+    token_start: usize = 0,
+    token_end: usize = 0,
+    items: std.ArrayList(ComposerMenuItem) = .empty,
+
+    fn deinit(self: *ComposerMenu, gpa: std.mem.Allocator) void {
+        for (self.items.items) |it| {
+            if (it.owned_insert) gpa.free(it.insert_text);
+        }
+        self.items.deinit(gpa);
+    }
+};
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismissed: bool) ComposerMenu {
+    var menu: ComposerMenu = .{};
+    if (dismissed or text.len == 0) return menu;
+
+    const cur = @min(cursor, text.len);
+
+    // 1. Leading `/` slash commands
+    if (text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null) {
+        var idx_buf: [SLASH_COMMANDS.len]usize = undefined;
+        const matches = matchingSlashCommands(text, false, &idx_buf);
+        if (matches.len > 0) {
+            menu.kind = .slash;
+            menu.title = "Commands";
+            menu.token_start = 0;
+            menu.token_end = text.len;
+            for (matches) |idx| {
+                const cmd = SLASH_COMMANDS[idx];
+                menu.items.append(cli.gpa, .{
+                    .label = cmd.name,
+                    .desc = cmd.desc,
+                    .insert_text = cmd.name,
+                }) catch break;
+            }
+        }
+        return menu;
+    }
+
+    // 2. Active token at cursor starting with `@` (files) or `$` (skills)
+    var tok_start = cur;
+    while (tok_start > 0 and text[tok_start - 1] != ' ' and text[tok_start - 1] != '\t') {
+        tok_start -= 1;
+    }
+    var tok_end = cur;
+    while (tok_end < text.len and text[tok_end] != ' ' and text[tok_end] != '\t') {
+        tok_end += 1;
+    }
+    if (tok_start >= cur) return menu;
+
+    const trigger = text[tok_start];
+    const query = text[tok_start + 1 .. cur];
+
+    if (trigger == '@') {
+        menu.kind = .file;
+        menu.title = "Files (@)";
+        menu.token_start = tok_start;
+        menu.token_end = tok_end;
+        for (cli.workspace_files.items) |fpath| {
+            if (menu.items.items.len >= 32) break;
+            if (!containsIgnoreCase(fpath, query)) continue;
+            const ins = std.fmt.allocPrint(cli.gpa, "@{s} ", .{fpath}) catch continue;
+            menu.items.append(cli.gpa, .{
+                .label = fpath,
+                .desc = "file",
+                .insert_text = ins,
+                .owned_insert = true,
+            }) catch {
+                cli.gpa.free(ins);
+                break;
+            };
+        }
+        return menu;
+    }
+
+    if (trigger == '$') {
+        menu.kind = .skill;
+        menu.title = "Skills ($)";
+        menu.token_start = tok_start;
+        menu.token_end = tok_end;
+        for (cli.skills.items) |sk| {
+            if (menu.items.items.len >= 32) break;
+            if (!containsIgnoreCase(sk.name, query) and !containsIgnoreCase(sk.description, query)) continue;
+            const ins = std.fmt.allocPrint(cli.gpa, "${s} ", .{sk.name}) catch continue;
+            menu.items.append(cli.gpa, .{
+                .label = sk.name,
+                .desc = sk.description,
+                .insert_text = ins,
+                .owned_insert = true,
+            }) catch {
+                cli.gpa.free(ins);
+                break;
+            };
+        }
+        return menu;
+    }
+
+    return menu;
+}
+
+fn replaceTokenRange(
+    gpa: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    cursor: *usize,
+    start: usize,
+    end: usize,
+    replacement: []const u8,
+) !void {
+    const s = @min(start, buf.items.len);
+    const e = @min(end, buf.items.len);
+    var next: std.ArrayList(u8) = .empty;
+    errdefer next.deinit(gpa);
+    try next.appendSlice(gpa, buf.items[0..s]);
+    try next.appendSlice(gpa, replacement);
+    if (e < buf.items.len) {
+        try next.appendSlice(gpa, buf.items[e..]);
+    }
+    buf.deinit(gpa);
+    buf.* = next;
+    cursor.* = s + replacement.len;
+}
+
+fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    errdefer aw.deinit();
+    try aw.writer.writeAll(prompt);
+
+    var attached_files: usize = 0;
+    var it = std.mem.tokenizeAny(u8, prompt, " \t\r\n");
+    while (it.next()) |raw_tok| {
+        const tok = std.mem.trimEnd(u8, raw_tok, ".,;:!?)\"'");
+        if (tok.len < 2) continue;
+
+        if (tok[0] == '@' and attached_files < 5) {
+            const path = tok[1..];
+            if (std.mem.eql(u8, path, "all")) continue;
+            if (config.readFileAlloc(cli.gpa, cli.io, path, 16 * 1024)) |content| {
+                defer cli.gpa.free(content);
+                try aw.writer.print("\n\n<attached_file path=\"{s}\">\n{s}\n</attached_file>", .{ path, content });
+                attached_files += 1;
+                if (cli.is_tty and !cli.json_mode) {
+                    cli.printStdout("  {s}● attached @{s}{s}\n", .{ md.FG_DIM, path, md.RESET });
+                }
+            } else |_| {}
+        } else if (tok[0] == '$') {
+            const sname = tok[1..];
+            for (cli.skills.items) |sk| {
+                if (std.ascii.eqlIgnoreCase(sk.name, sname)) {
+                    try aw.writer.print("\n\n<skill name=\"{s}\">\n{s}\n</skill>", .{ sk.name, sk.body });
+                    if (cli.is_tty and !cli.json_mode) {
+                        cli.printStdout("  {s}● loaded skill ${s}{s}\n", .{ md.FG_DIM, sk.name, md.RESET });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    return try aw.toOwnedSlice();
+}
+
+fn turnCancelWatcher(cli: *CliContext, stop_flag: *std.atomic.Value(bool)) void {
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 0;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+    std.posix.tcsetattr(fd, .NOW, raw) catch return;
+    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
+
+    while (!stop_flag.load(.acquire)) {
+        if (cli.approval_active.load(.acquire)) {
+            std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(40), .awake) catch {};
+            continue;
+        }
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, 40) catch 0;
+        if (ready > 0 and !cli.approval_active.load(.acquire)) {
+            var b: [1]u8 = undefined;
+            const n = std.posix.read(fd, &b) catch 0;
+            if (n == 1 and (b[0] == 27 or b[0] == 3)) {
+                cli.cancel_flag.store(true, .release);
+                return;
+            }
+        }
+    }
+}
+
+test "replaceTokenRange replaces @file and $skill tokens cleanly" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "check @src/m please");
+    var cursor: usize = 12;
+
+    try replaceTokenRange(gpa, &buf, &cursor, 6, 12, "@src/main.zig ");
+    try std.testing.expectEqualStrings("check @src/main.zig  please", buf.items);
+    try std.testing.expectEqual(@as(usize, 20), cursor);
+
+    try std.testing.expect(containsIgnoreCase("src/config.zig", "CONF"));
+    try std.testing.expect(!containsIgnoreCase("src/config.zig", "xyz"));
 }

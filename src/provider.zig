@@ -5,6 +5,7 @@ const types = @import("types.zig");
 pub const StreamCallbacks = struct {
     ctx: ?*anyopaque = null,
     on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
 pub const CompletionResult = struct {
@@ -480,6 +481,9 @@ pub fn streamCompletion(
     }
 
     while (true) {
+        if (callbacks.cancel_flag) |cf| {
+            if (cf.load(.acquire)) return error.TurnCancelled;
+        }
         const line_opt = reader.takeDelimiter('\n') catch |err| switch (err) {
             error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
             error.StreamTooLong => {

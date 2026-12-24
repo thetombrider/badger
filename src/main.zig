@@ -237,17 +237,30 @@ pub fn main(init: std.process.Init) !void {
         .interactive, .ask, .peer => {},
     }
 
+    const home_dir = env.get("HOME");
+    var user_cfg = badger.config.loadUserConfig(gpa, io, home_dir);
+    defer user_cfg.deinit(gpa);
+
     const preset: badger.types.ProviderPreset = parsed.provider_preset orelse blk: {
         if (env.get("BADGER_PROVIDER")) |p| {
+            if (badger.types.ProviderPreset.fromString(p)) |pr| break :blk pr;
+        }
+        if (user_cfg.provider) |p| {
             if (badger.types.ProviderPreset.fromString(p)) |pr| break :blk pr;
         }
         break :blk .openrouter;
     };
 
-    const base_url = parsed.base_url orelse preset.resolveBaseUrlFromEnv(env);
-    const model = parsed.model orelse env.get("BADGER_MODEL") orelse preset.resolveModelFromEnv(env);
+    const base_url = parsed.base_url orelse
+        (if (env.get("BADGER_BASE_URL")) |u| u else null) orelse
+        (if (user_cfg.provider != null and std.ascii.eqlIgnoreCase(user_cfg.provider.?, preset.asString())) user_cfg.base_url else null) orelse
+        preset.resolveBaseUrlFromEnv(env);
+    const model = parsed.model orelse
+        env.get("BADGER_MODEL") orelse
+        (if (user_cfg.provider != null and std.ascii.eqlIgnoreCase(user_cfg.provider.?, preset.asString())) user_cfg.model else null) orelse
+        preset.resolveModelFromEnv(env);
     const api_key = parsed.api_key orelse preset.resolveApiKeyFromEnv(env);
-    const api_version = parsed.api_version orelse env.get("AZURE_OPENAI_API_VERSION");
+    const api_version = parsed.api_version orelse env.get("AZURE_OPENAI_API_VERSION") orelse user_cfg.api_version;
 
     if (base_url.len == 0) {
         std.debug.print(
@@ -349,7 +362,25 @@ pub fn main(init: std.process.Init) !void {
         hub.publishEvent("spawn", my_name, parsed.spawner_name orelse "main", join_note, null, false);
     }
 
-    var main_agent = try badger.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, parsed.system_prompt, session_id);
+    const workspace_instructions = badger.config.loadWorkspaceInstructions(gpa, io, home_dir) catch null;
+    defer if (workspace_instructions) |wi| gpa.free(wi);
+
+    var combined_system_prompt: ?[]u8 = null;
+    defer if (combined_system_prompt) |csp| gpa.free(csp);
+    if (workspace_instructions) |wi| {
+        if (parsed.system_prompt) |sp| {
+            combined_system_prompt = try std.fmt.allocPrint(gpa, "{s}{s}", .{ sp, wi });
+        } else {
+            combined_system_prompt = try std.fmt.allocPrint(gpa,
+                \\You are badger, a concise, capable coding agent running in a terminal.
+                \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
+                \\You can collaborate with sibling peer agents (separate OS processes) using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Peers stay alive to exchange multiple rounds of messages.
+                \\Be direct and accurate. Prefer minimal edits and verify your work.{s}
+            , .{wi});
+        }
+    }
+
+    var main_agent = try badger.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, combined_system_prompt orelse parsed.system_prompt, session_id);
     defer main_agent.deinit();
     main_agent.publish_tool_events = true;
 
@@ -369,6 +400,7 @@ pub fn main(init: std.process.Init) !void {
 
     var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
     cli_ctx.env = env;
+    if (user_cfg.approvals) |ap| cli_ctx.approvals_enabled = ap;
     defer cli_ctx.deinit();
 
     switch (parsed.mode) {

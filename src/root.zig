@@ -1,4 +1,5 @@
 pub const types = @import("types.zig");
+pub const config = @import("config.zig");
 pub const provider = @import("provider.zig");
 pub const tools = @import("tools.zig");
 pub const hooks = @import("hooks.zig");
@@ -12,6 +13,7 @@ pub const cli = @import("cli.zig");
 
 test {
     _ = types;
+    _ = config;
     _ = provider;
     _ = tools;
     _ = hooks;

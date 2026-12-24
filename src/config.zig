@@ -1,0 +1,360 @@
+const std = @import("std");
+const Io = std.Io;
+const types = @import("types.zig");
+
+pub const UserConfig = struct {
+    provider: ?[]u8 = null,
+    base_url: ?[]u8 = null,
+    model: ?[]u8 = null,
+    api_version: ?[]u8 = null,
+    approvals: ?bool = null,
+
+    pub fn deinit(self: *UserConfig, gpa: std.mem.Allocator) void {
+        if (self.provider) |v| gpa.free(v);
+        if (self.base_url) |v| gpa.free(v);
+        if (self.model) |v| gpa.free(v);
+        if (self.api_version) |v| gpa.free(v);
+        self.* = .{};
+    }
+};
+
+pub const SkillEntry = struct {
+    name: []u8,
+    description: []u8,
+    path: []u8,
+    body: []u8,
+
+    pub fn deinit(self: *SkillEntry, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.description);
+        gpa.free(self.path);
+        gpa.free(self.body);
+    }
+};
+
+pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) UserConfig {
+    var cfg: UserConfig = .{};
+    if (home_dir) |home| {
+        const global_path = std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home}) catch null;
+        if (global_path) |gp| {
+            defer gpa.free(gp);
+            mergeConfigFile(gpa, io, gp, &cfg);
+        }
+    }
+    mergeConfigFile(gpa, io, ".badger/config.json", &cfg);
+    return cfg;
+}
+
+fn mergeConfigFile(gpa: std.mem.Allocator, io: Io, path: []const u8, cfg: *UserConfig) void {
+    const content = readFileAlloc(gpa, io, path, 256 * 1024) catch return;
+    defer gpa.free(content);
+    parseConfigJson(gpa, content, cfg) catch {};
+}
+
+pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *UserConfig) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const obj = parsed.value.object;
+
+    if (obj.get("provider")) |v| if (v == .string and v.string.len > 0) {
+        if (cfg.provider) |old| gpa.free(old);
+        cfg.provider = try gpa.dupe(u8, v.string);
+    };
+    if (obj.get("base_url")) |v| if (v == .string and v.string.len > 0) {
+        if (cfg.base_url) |old| gpa.free(old);
+        cfg.base_url = try gpa.dupe(u8, v.string);
+    };
+    if (obj.get("model")) |v| if (v == .string and v.string.len > 0) {
+        if (cfg.model) |old| gpa.free(old);
+        cfg.model = try gpa.dupe(u8, v.string);
+    };
+    if (obj.get("api_version")) |v| if (v == .string and v.string.len > 0) {
+        if (cfg.api_version) |old| gpa.free(old);
+        cfg.api_version = try gpa.dupe(u8, v.string);
+    };
+    if (obj.get("approvals")) |v| if (v == .bool) {
+        cfg.approvals = v.bool;
+    };
+}
+
+/// Persists non-secret runtime settings (provider, base_url, model, api_version, approvals)
+/// into `~/.badger/config.json` so hot-swaps survive restarts. Never writes API keys.
+pub fn saveGlobalConfig(
+    gpa: std.mem.Allocator,
+    io: Io,
+    home_dir: ?[]const u8,
+    provider_cfg: types.ProviderConfig,
+    approvals: bool,
+) !void {
+    const home = home_dir orelse return;
+    const dir_path = try std.fmt.allocPrint(gpa, "{s}/.badger", .{home});
+    defer gpa.free(dir_path);
+    try Io.Dir.cwd().createDirPath(io, dir_path);
+
+    const cfg_path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
+    defer gpa.free(cfg_path);
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+
+    var jw: std.json.Stringify = .{ .writer = &aw.writer, .options = .{ .whitespace = .indent_2 } };
+    try jw.beginObject();
+    try jw.objectField("provider");
+    try jw.write(provider_cfg.preset.asString());
+    if (provider_cfg.base_url.len > 0) {
+        try jw.objectField("base_url");
+        try jw.write(provider_cfg.base_url);
+    }
+    if (provider_cfg.model.len > 0) {
+        try jw.objectField("model");
+        try jw.write(provider_cfg.model);
+    }
+    if (provider_cfg.api_version) |av| {
+        if (av.len > 0) {
+            try jw.objectField("api_version");
+            try jw.write(av);
+        }
+    }
+    try jw.objectField("approvals");
+    try jw.write(approvals);
+    try jw.endObject();
+    try aw.writer.writeByte('\n');
+
+    var file = try Io.Dir.cwd().createFile(io, cfg_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, aw.written());
+}
+
+/// Auto-loads `~/.badger/AGENTS.md`, `AGENTS.md`, and `BADGER.md` into a combined prompt appendix.
+pub fn loadWorkspaceInstructions(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !?[]u8 {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var found_any = false;
+
+    if (home_dir) |home| {
+        const global_agents = try std.fmt.allocPrint(gpa, "{s}/.badger/AGENTS.md", .{home});
+        defer gpa.free(global_agents);
+        if (readFileAlloc(gpa, io, global_agents, 32 * 1024)) |txt| {
+            defer gpa.free(txt);
+            const trimmed = std.mem.trim(u8, txt, " \t\r\n");
+            if (trimmed.len > 0) {
+                try aw.writer.print("\n\n# Global Instructions (~/.badger/AGENTS.md)\n{s}", .{trimmed});
+                found_any = true;
+            }
+        } else |_| {}
+    }
+
+    const local_files = [_][]const u8{ "AGENTS.md", "BADGER.md" };
+    for (local_files) |fname| {
+        if (readFileAlloc(gpa, io, fname, 32 * 1024)) |txt| {
+            defer gpa.free(txt);
+            const trimmed = std.mem.trim(u8, txt, " \t\r\n");
+            if (trimmed.len > 0) {
+                try aw.writer.print("\n\n# Project Instructions ({s})\n{s}", .{ fname, trimmed });
+                found_any = true;
+            }
+        } else |_| {}
+    }
+
+    if (!found_any) return null;
+    return try aw.toOwnedSlice();
+}
+
+/// Discovers SKILL.md skills from `.badger/skills/`, `.agents/skills/`, and `~/.badger/skills/`.
+pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !std.ArrayList(SkillEntry) {
+    var skills: std.ArrayList(SkillEntry) = .empty;
+    errdefer {
+        for (skills.items) |*s| s.deinit(gpa);
+        skills.deinit(gpa);
+    }
+
+    scanSkillsDir(gpa, io, ".badger/skills", &skills) catch {};
+    scanSkillsDir(gpa, io, ".agents/skills", &skills) catch {};
+    if (home_dir) |home| {
+        const global_dir = try std.fmt.allocPrint(gpa, "{s}/.badger/skills", .{home});
+        defer gpa.free(global_dir);
+        scanSkillsDir(gpa, io, global_dir, &skills) catch {};
+    }
+
+    return skills;
+}
+
+fn scanSkillsDir(gpa: std.mem.Allocator, io: Io, root: []const u8, out: *std.ArrayList(SkillEntry)) !void {
+    var dir = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const skill_path = try std.fmt.allocPrint(gpa, "{s}/{s}/SKILL.md", .{ root, entry.name });
+        defer gpa.free(skill_path);
+
+        const content = readFileAlloc(gpa, io, skill_path, 64 * 1024) catch continue;
+        defer gpa.free(content);
+
+        var parsed = try parseSkillMarkdown(gpa, entry.name, skill_path, content);
+        // Deduplicate by skill name (project-local wins over global)
+        var exists = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing.name, parsed.name)) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) {
+            parsed.deinit(gpa);
+        } else {
+            try out.append(gpa, parsed);
+        }
+    }
+}
+
+pub fn parseSkillMarkdown(
+    gpa: std.mem.Allocator,
+    fallback_name: []const u8,
+    path: []const u8,
+    content: []const u8,
+) !SkillEntry {
+    var name: []const u8 = fallback_name;
+    var desc: []const u8 = "Workspace skill";
+    var body: []const u8 = std.mem.trim(u8, content, " \t\r\n");
+
+    if (std.mem.startsWith(u8, body, "---")) {
+        const after_first = body[3..];
+        if (std.mem.indexOf(u8, after_first, "\n---")) |end_idx| {
+            const fm = after_first[0..end_idx];
+            var lines = std.mem.splitScalar(u8, fm, '\n');
+            while (lines.next()) |raw_line| {
+                const line = std.mem.trim(u8, raw_line, " \t\r");
+                if (std.mem.startsWith(u8, line, "name:")) {
+                    const v = std.mem.trim(u8, line["name:".len..], " \t\"'");
+                    if (v.len > 0) name = v;
+                } else if (std.mem.startsWith(u8, line, "description:")) {
+                    const v = std.mem.trim(u8, line["description:".len..], " \t\"'");
+                    if (v.len > 0) desc = v;
+                }
+            }
+            const rest_start = end_idx + 4;
+            if (rest_start < after_first.len) {
+                body = std.mem.trim(u8, after_first[rest_start..], " \t\r\n");
+            }
+        }
+    }
+
+    return .{
+        .name = try gpa.dupe(u8, name),
+        .description = try gpa.dupe(u8, desc),
+        .path = try gpa.dupe(u8, path),
+        .body = try gpa.dupe(u8, body),
+    };
+}
+
+/// Recursively collects workspace-relative file paths for `@` autocomplete.
+pub fn scanWorkspaceFiles(gpa: std.mem.Allocator, io: Io, max_files: usize) !std.ArrayList([]u8) {
+    var files: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (files.items) |f| gpa.free(f);
+        files.deinit(gpa);
+    }
+    try walkWorkspaceDir(gpa, io, "", &files, max_files, 0);
+    std.mem.sort([]u8, files.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    return files;
+}
+
+fn shouldSkipDir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or
+        std.mem.eql(u8, name, ".zig-cache") or
+        std.mem.eql(u8, name, "zig-out") or
+        std.mem.eql(u8, name, "node_modules") or
+        std.mem.eql(u8, name, ".badger") or
+        std.mem.eql(u8, name, ".zagent") or
+        std.mem.eql(u8, name, "target") or
+        std.mem.eql(u8, name, "dist") or
+        std.mem.eql(u8, name, ".next");
+}
+
+fn walkWorkspaceDir(
+    gpa: std.mem.Allocator,
+    io: Io,
+    rel_dir: []const u8,
+    out: *std.ArrayList([]u8),
+    max_files: usize,
+    depth: usize,
+) !void {
+    if (out.items.len >= max_files or depth > 6) return;
+    const open_path = if (rel_dir.len == 0) "." else rel_dir;
+    var dir = Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (out.items.len >= max_files) break;
+        if (entry.kind == .directory) {
+            if (shouldSkipDir(entry.name)) continue;
+            const sub = if (rel_dir.len == 0)
+                try gpa.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel_dir, entry.name });
+            defer gpa.free(sub);
+            try walkWorkspaceDir(gpa, io, sub, out, max_files, depth + 1);
+        } else if (entry.kind == .file) {
+            const fp = if (rel_dir.len == 0)
+                try gpa.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel_dir, entry.name });
+            try out.append(gpa, fp);
+        }
+    }
+}
+
+pub fn readFileAlloc(gpa: std.mem.Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
+    var file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    var aw: Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    _ = try reader.interface.streamRemaining(&aw.writer);
+    if (aw.written().len > max_bytes) {
+        const sliced = try gpa.dupe(u8, aw.written()[0..max_bytes]);
+        aw.deinit();
+        return sliced;
+    }
+    return try aw.toOwnedSlice();
+}
+
+test "parseConfigJson parses provider, model, base_url, approvals" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+
+    try parseConfigJson(gpa,
+        \\{"provider":"opencode-go","model":"kimi-k2.5","base_url":"https://opencode.ai/inference/go/openai/v1","approvals":false}
+    , &cfg);
+
+    try std.testing.expectEqualStrings("opencode-go", cfg.provider.?);
+    try std.testing.expectEqualStrings("kimi-k2.5", cfg.model.?);
+    try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1", cfg.base_url.?);
+    try std.testing.expectEqual(false, cfg.approvals.?);
+}
+
+test "parseSkillMarkdown parses YAML frontmatter and body" {
+    const gpa = std.testing.allocator;
+    var s = try parseSkillMarkdown(gpa, "fallback", ".badger/skills/zig-review/SKILL.md",
+        \\---
+        \\name: zig-review
+        \\description: Audit Zig allocator lifetimes and error paths
+        \\---
+        \\Check every `errdefer` and `defer` pair carefully.
+    );
+    defer s.deinit(gpa);
+
+    try std.testing.expectEqualStrings("zig-review", s.name);
+    try std.testing.expectEqualStrings("Audit Zig allocator lifetimes and error paths", s.description);
+    try std.testing.expectEqualStrings("Check every `errdefer` and `defer` pair carefully.", s.body);
+}
