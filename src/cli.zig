@@ -5,6 +5,7 @@ const agent_mod = @import("agent.zig");
 const hub_mod = @import("hub.zig");
 const md = @import("markdown.zig");
 const session = @import("session.zig");
+const hooks = @import("hooks.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -14,6 +15,7 @@ pub const CliContext = struct {
     env: ?*const std.process.Environ.Map = null,
     owned_cfg_strings: std.ArrayList([]u8) = .empty,
     is_tty: bool,
+    approvals_enabled: bool = true,
     stream_to_stdout: bool = true,
     json_mode: bool = false,
     out_mutex: Io.Mutex = .init,
@@ -296,6 +298,14 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
 }
 
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
+    if (cli.is_tty) {
+        try cli.hub.hook_reg.addNative(.{
+            .event = .pre_tool,
+            .ctx = cli,
+            .callback = onPreToolApprovalHook,
+        });
+    }
+
     try cli.hub.startEventWatcher(cli, onBusEvent);
     defer {
         cli.hub.stopEventWatcher();
@@ -483,6 +493,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/model [id]{s}                        Hot-swap active model (or Azure deployment)
             \\    {s}/provider [preset] [url] [model]{s}   Hot-swap provider (openrouter|opencode-go|azure-foundry|openai|ollama|custom)
             \\    {s}/apikey <key>{s}                      Hot-swap API key at runtime
+            \\    {s}/approvals [on|off]{s}               Toggle interactive Accept/Deny tool approval cards
             \\    {s}/agents{s}                            List sibling peer processes on the bus
             \\    {s}/plugins{s}                           List loaded plugins, hooks, MCP servers, profiles
             \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
@@ -506,7 +517,24 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
         });
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/approvals")) {
+        if (it.next()) |arg| {
+            if (std.ascii.eqlIgnoreCase(arg, "on")) {
+                cli.approvals_enabled = true;
+            } else if (std.ascii.eqlIgnoreCase(arg, "off")) {
+                cli.approvals_enabled = false;
+            } else {
+                cli.printStdout("  {s}Usage: /approvals [on|off]{s}\n\n", .{ md.FG_DIM, md.RESET });
+                return true;
+            }
+        }
+        const st = if (cli.approvals_enabled) "on (prompts on bash, write_file, edit_file, or ask hooks)" else "off (auto-approve unless a hook blocks)";
+        cli.printStdout("  {s}Tool approvals:{s} {s}\n\n", .{ md.FG_DIM, md.RESET, st });
         return true;
     }
 
@@ -1076,4 +1104,212 @@ fn truncateUtf8Safe(s: []const u8, max_cols: usize) []const u8 {
         col += 1;
     }
     return s[0..i];
+}
+
+fn toolRequiresDefaultApproval(tool_name: []const u8) bool {
+    return std.mem.eql(u8, tool_name, "bash") or
+        std.mem.eql(u8, tool_name, "write_file") or
+        std.mem.eql(u8, tool_name, "edit_file");
+}
+
+fn formatApprovalDetail(gpa: std.mem.Allocator, tool_name: []const u8, tool_args: ?[]const u8) []u8 {
+    const raw = tool_args orelse return gpa.dupe(u8, "") catch return &.{};
+    if (std.json.parseFromSlice(std.json.Value, gpa, raw, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (std.mem.eql(u8, tool_name, "bash")) {
+                if (parsed.value.object.get("command")) |v| {
+                    if (v == .string) return singleLineClip(gpa, v.string, 54);
+                }
+            } else if (parsed.value.object.get("path")) |v| {
+                if (v == .string) return singleLineClip(gpa, v.string, 54);
+            }
+        }
+    } else |_| {}
+    return singleLineClip(gpa, raw, 54);
+}
+
+fn singleLineClip(gpa: std.mem.Allocator, s: []const u8, max_len: usize) []u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s) |c| {
+        if (out.items.len >= max_len) break;
+        if (c == '\n' or c == '\r' or c == '\t') {
+            out.append(gpa, ' ') catch break;
+        } else {
+            out.append(gpa, c) catch break;
+        }
+    }
+    if (s.len > max_len) {
+        out.appendSlice(gpa, "…") catch {};
+    }
+    return out.toOwnedSlice(gpa) catch return &.{};
+}
+
+fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
+    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    if (!cli.is_tty or cli.json_mode) return .{ .allow = true };
+
+    const tool_name = payload.tool_name orelse return .{ .allow = true };
+    const should_ask = payload.ask_requested or (cli.approvals_enabled and toolRequiresDefaultApproval(tool_name));
+    if (!should_ask) return .{ .allow = true };
+
+    const approved = promptApprovalCardTty(cli, tool_name, payload.tool_args, payload.ask_reason);
+    if (approved) {
+        return .{ .allow = true };
+    }
+    return .{
+        .allow = false,
+        .reason = gpa.dupe(u8, "denied by user") catch null,
+    };
+}
+
+fn renderApprovalCard(
+    cli: *CliContext,
+    tool_name: []const u8,
+    detail: []const u8,
+    reason: ?[]const u8,
+    selected: u8,
+    redraw: bool,
+) void {
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+
+    if (redraw) {
+        // Card (6 lines) + composer (1 line) + footer (1 line, no trailing \n) -> 7 rows up
+        CliContext.writeStdoutUnlocked("\x1b[7A\r\x1b[J", cli.io);
+    } else {
+        cli.flushMarkdownLocked();
+    }
+
+    const tok_str = formatTokens(cli.gpa, cli.agent.usage.total_tokens);
+    defer cli.gpa.free(tok_str);
+    const cols = termCols();
+    const max_footer = if (cols > 4) cols - 4 else 16;
+
+    const footer_raw = std.fmt.allocPrint(
+        cli.gpa,
+        "{s} · {s} · awaiting approval",
+        .{ cli.agent.name, tok_str },
+    ) catch return;
+    defer cli.gpa.free(footer_raw);
+    const footer_txt = truncateUtf8Safe(footer_raw, max_footer);
+
+    const accept_btn = if (selected == 0)
+        md.BG_SURFACE ++ md.BOLD ++ md.FG_ACCENT ++ " [ Accept ] " ++ md.RESET
+    else
+        md.FG_SECONDARY ++ "   Accept   " ++ md.RESET;
+
+    const deny_btn = if (selected == 1)
+        md.BG_SURFACE ++ md.BOLD ++ md.FG_RED ++ " [ Deny ] " ++ md.RESET
+    else
+        md.FG_SECONDARY ++ "   Deny   " ++ md.RESET;
+
+    const sub_line = if (detail.len > 0) detail else (reason orelse "Confirm tool execution");
+
+    const out = std.fmt.allocPrint(
+        cli.gpa,
+        "  {s}╭─ Approval required ──────────────────────────────────────{s}\n" ++
+            "  {s}│{s} {s}{s}{s}{s}\n" ++
+            "  {s}│{s} {s}{s}{s}\n" ++
+            "  {s}│{s}\n" ++
+            "  {s}│{s}  {s}    {s}\n" ++
+            "  {s}╰──────────────────────────────────────────────────────────{s}\n" ++
+            "  {s}┃{s} {s}←/→ or Tab to choose · Enter to confirm · y/n{s}\n" ++
+            "  {s}{s}{s}",
+        .{
+            md.FG_ACCENT, md.RESET,
+            md.FG_ACCENT, md.RESET, md.BOLD, md.FG_HEADING, tool_name, md.RESET,
+            md.FG_ACCENT, md.RESET, md.FG_SECONDARY, sub_line, md.RESET,
+            md.FG_ACCENT, md.RESET,
+            md.FG_ACCENT, md.RESET, accept_btn, deny_btn,
+            md.FG_ACCENT, md.RESET,
+            md.FG_ACCENT, md.RESET, md.FG_DIM, md.RESET,
+            md.FG_DIM, footer_txt, md.RESET,
+        },
+    ) catch return;
+    defer cli.gpa.free(out);
+
+    CliContext.writeStdoutUnlocked(out, cli.io);
+}
+
+fn promptApprovalCardTty(cli: *CliContext, tool_name: []const u8, tool_args: ?[]const u8, reason: ?[]const u8) bool {
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return true;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.iflag.ICRNL = false;
+    raw.iflag.IXON = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+    std.posix.tcsetattr(fd, .FLUSH, raw) catch return true;
+    defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
+
+    const detail = formatApprovalDetail(cli.gpa, tool_name, tool_args);
+    defer if (detail.len > 0) cli.gpa.free(detail);
+
+    var selected: u8 = 0; // 0 = Accept, 1 = Deny
+    renderApprovalCard(cli, tool_name, detail, reason, selected, false);
+
+    var byte_buf: [1]u8 = undefined;
+    var r = Io.File.stdin().reader(cli.io, &byte_buf);
+
+    var approved: bool = false;
+    while (true) {
+        const b = r.interface.takeByte() catch {
+            approved = false;
+            break;
+        };
+        switch (b) {
+            '\r', '\n', ' ' => {
+                approved = (selected == 0);
+                break;
+            },
+            'y', 'Y' => {
+                approved = true;
+                break;
+            },
+            'n', 'N', 3, 4 => {
+                approved = false;
+                break;
+            },
+            '\t', 'h', 'l', 'H', 'L' => {
+                selected = 1 - selected;
+                renderApprovalCard(cli, tool_name, detail, reason, selected, true);
+            },
+            27 => {
+                // Escape sequence (Left/Right arrow) or bare Esc to deny
+                var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                const has_more = (std.posix.poll(&fds, 30) catch 0) > 0;
+                if (!has_more) {
+                    approved = false;
+                    break;
+                }
+                const b1 = r.interface.takeByte() catch continue;
+                if (b1 == '[') {
+                    const b2 = r.interface.takeByte() catch continue;
+                    if (b2 == 'C' or b2 == 'D') {
+                        selected = 1 - selected;
+                        renderApprovalCard(cli, tool_name, detail, reason, selected, true);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Clear the approval card + composer and leave a crisp 1-line decision stamp
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    CliContext.writeStdoutUnlocked("\x1b[7A\r\x1b[J", cli.io);
+    const stamp = if (approved)
+        std.fmt.allocPrint(cli.gpa, "  {s}✓{s} {s}approved {s}{s}\n", .{ md.FG_GREEN, md.RESET, md.FG_DIM, tool_name, md.RESET }) catch return approved
+    else
+        std.fmt.allocPrint(cli.gpa, "  {s}✗{s} {s}denied {s}{s}\n", .{ md.FG_RED, md.RESET, md.FG_RED, tool_name, md.RESET }) catch return approved;
+    defer cli.gpa.free(stamp);
+    CliContext.writeStdoutUnlocked(stamp, cli.io);
+
+    return approved;
 }

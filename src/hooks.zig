@@ -39,6 +39,7 @@ pub const Event = enum {
 
 pub const Decision = struct {
     allow: bool = true,
+    ask: bool = false,
     reason: ?[]u8 = null,
 
     pub fn deinit(self: *Decision, gpa: std.mem.Allocator) void {
@@ -54,6 +55,8 @@ pub const HookPayload = struct {
     tool_output: ?[]const u8 = null,
     peer_name: ?[]const u8 = null,
     message: ?[]const u8 = null,
+    ask_requested: bool = false,
+    ask_reason: ?[]const u8 = null,
 };
 
 pub const NativeHook = struct {
@@ -111,28 +114,44 @@ pub const HookRegistry = struct {
     }
 
     pub fn dispatch(self: *HookRegistry, payload: HookPayload) !Decision {
-        // 1. Run native in-process hooks first
-        for (self.native_hooks.items) |hook| {
-            if (hook.event != payload.event) continue;
-            var d = hook.callback(hook.ctx, self.gpa, payload);
-            if (!d.allow) return d;
-            d.deinit(self.gpa);
+        var ask_requested = payload.ask_requested;
+        var ask_reason_owned: ?[]u8 = null;
+        defer if (ask_reason_owned) |r| self.gpa.free(r);
+
+        // 1. Run matching shell hooks first so shell/plugin hooks can block or request approval (`action: "ask"`)
+        if (self.shell_hooks.items.len > 0) {
+            const payload_json = try encodePayloadJson(self.gpa, payload);
+            defer self.gpa.free(payload_json);
+
+            for (self.shell_hooks.items) |hook| {
+                if (hook.event != payload.event) continue;
+                if (hook.matcher) |m| {
+                    const target = payload.tool_name orelse payload.peer_name orelse "";
+                    if (std.mem.indexOf(u8, target, m) == null) continue;
+                }
+
+                var d: Decision = self.runShellHook(hook.command, payload_json) catch .{ .allow = true };
+                if (!d.allow) return d;
+                if (d.ask) {
+                    ask_requested = true;
+                    if (d.reason) |r| {
+                        if (ask_reason_owned) |old| self.gpa.free(old);
+                        ask_reason_owned = r;
+                        d.reason = null;
+                    }
+                }
+                d.deinit(self.gpa);
+            }
         }
 
-        // 2. Run matching shell hooks
-        if (self.shell_hooks.items.len == 0) return .{ .allow = true };
+        // 2. Run native in-process hooks (including interactive approval cards)
+        var effective_payload = payload;
+        effective_payload.ask_requested = ask_requested;
+        effective_payload.ask_reason = ask_reason_owned orelse payload.ask_reason;
 
-        const payload_json = try encodePayloadJson(self.gpa, payload);
-        defer self.gpa.free(payload_json);
-
-        for (self.shell_hooks.items) |hook| {
+        for (self.native_hooks.items) |hook| {
             if (hook.event != payload.event) continue;
-            if (hook.matcher) |m| {
-                const target = payload.tool_name orelse payload.peer_name orelse "";
-                if (std.mem.indexOf(u8, target, m) == null) continue;
-            }
-
-            var d: Decision = self.runShellHook(hook.command, payload_json) catch .{ .allow = true };
+            var d = hook.callback(hook.ctx, self.gpa, effective_payload);
             if (!d.allow) return d;
             d.deinit(self.gpa);
         }
@@ -192,6 +211,15 @@ pub const HookRegistry = struct {
                             break :blk try self.gpa.dupe(u8, "blocked by lifecycle hook");
                         };
                         return .{ .allow = false, .reason = reason };
+                    }
+                    if (act == .string and std.mem.eql(u8, act.string, "ask")) {
+                        const reason = blk: {
+                            if (parsed.value.object.get("reason")) |rv| {
+                                if (rv == .string) break :blk try self.gpa.dupe(u8, rv.string);
+                            }
+                            break :blk null;
+                        };
+                        return .{ .allow = true, .ask = true, .reason = reason };
                     }
                 }
             }
@@ -270,4 +298,31 @@ test "HookRegistry native hook blocks pre_tool" {
     defer d2.deinit(gpa);
     try std.testing.expect(!d2.allow);
     try std.testing.expectEqualStrings("bash blocked", d2.reason.?);
+}
+
+test "HookRegistry shell action=ask propagates ask_requested to native pre_tool hook" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var reg = HookRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    try reg.addShell(.pre_tool, "echo '{\"action\":\"ask\",\"reason\":\"confirm deploy\"}'", "deploy", "test");
+
+    const handler = struct {
+        fn cb(_: ?*anyopaque, alloc: std.mem.Allocator, payload: HookPayload) Decision {
+            if (payload.ask_requested) {
+                return .{
+                    .allow = false,
+                    .reason = alloc.dupe(u8, payload.ask_reason orelse "denied") catch null,
+                };
+            }
+            return .{ .allow = true };
+        }
+    }.cb;
+    try reg.addNative(.{ .event = .pre_tool, .callback = handler });
+
+    var d = try reg.dispatch(.{ .event = .pre_tool, .agent_name = "main", .tool_name = "mcp__prod__deploy" });
+    defer d.deinit(gpa);
+    try std.testing.expect(!d.allow);
+    try std.testing.expectEqualStrings("confirm deploy", d.reason.?);
 }
