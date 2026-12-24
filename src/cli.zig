@@ -24,6 +24,7 @@ pub const CliContext = struct {
     approvals_enabled: bool = true,
     stream_to_stdout: bool = true,
     json_mode: bool = false,
+    stream_json: bool = false,
     out_mutex: Io.Mutex = .init,
     renderer: md.StreamRenderer,
     // Inline prompt & streaming state (guarded by out_mutex)
@@ -126,6 +127,20 @@ pub const CliContext = struct {
 
 fn onTextDelta(ctx_ptr: ?*anyopaque, chunk: []const u8) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    if (cli.stream_json) {
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        jw.beginObject() catch return;
+        jw.objectField("type") catch return;
+        jw.write("delta") catch return;
+        jw.objectField("text") catch return;
+        jw.write(chunk) catch return;
+        jw.endObject() catch return;
+        aw.writer.writeByte('\n') catch return;
+        cli.writeStdout(aw.written());
+        return;
+    }
     if (cli.json_mode or !cli.stream_to_stdout) return;
 
     cli.out_mutex.lockUncancelable(cli.io);
@@ -142,8 +157,27 @@ fn onTextDelta(ctx_ptr: ?*anyopaque, chunk: []const u8) void {
 
 fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, is_error: bool) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    if (cli.stream_json) {
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        jw.beginObject() catch return;
+        jw.objectField("type") catch return;
+        jw.write("tool") catch return;
+        jw.objectField("agent") catch return;
+        jw.write(agent_name) catch return;
+        jw.objectField("tool") catch return;
+        jw.write(tool_name) catch return;
+        jw.objectField("summary") catch return;
+        jw.write(summary) catch return;
+        jw.objectField("is_error") catch return;
+        jw.write(is_error) catch return;
+        jw.endObject() catch return;
+        aw.writer.writeByte('\n') catch return;
+        cli.writeStdout(aw.written());
+        return;
+    }
     if (cli.json_mode) return;
-    _ = tool_name;
 
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
@@ -260,7 +294,36 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     cli.hub.pollEvents();
     cli.hub.shutdownChildren();
 
-    if (cli.json_mode) {
+    if (cli.stream_json) {
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write("done");
+        try jw.objectField("response");
+        try jw.write(reply);
+        try jw.objectField("provider");
+        try jw.write(cli.agent.provider_config.preset.asString());
+        try jw.objectField("model");
+        try jw.write(cli.agent.provider_config.model);
+        if (cli.agent.session_id) |sid| {
+            try jw.objectField("session_id");
+            try jw.write(sid);
+        }
+        try jw.objectField("usage");
+        try jw.beginObject();
+        try jw.objectField("prompt_tokens");
+        try jw.write(cli.agent.usage.prompt_tokens);
+        try jw.objectField("completion_tokens");
+        try jw.write(cli.agent.usage.completion_tokens);
+        try jw.objectField("total_tokens");
+        try jw.write(cli.agent.usage.total_tokens);
+        try jw.endObject();
+        try jw.endObject();
+        try aw.writer.writeByte('\n');
+        cli.writeStdout(aw.written());
+    } else if (cli.json_mode) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
         defer aw.deinit();
         var jw: std.json.Stringify = .{ .writer = &aw.writer };

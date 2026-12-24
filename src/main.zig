@@ -10,6 +10,13 @@ const Mode = enum {
     ask,
     peer,
     sessions,
+    skills,
+    spawn,
+    send,
+    ls,
+    read,
+    wait,
+    stop,
     login,
     logout,
     help,
@@ -19,6 +26,7 @@ const Mode = enum {
 const ParsedArgs = struct {
     mode: Mode = .interactive,
     prompt: ?[]const u8 = null,
+    second_arg: ?[]const u8 = null,
     provider_preset: ?badger.types.ProviderPreset = null,
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
@@ -27,7 +35,17 @@ const ParsedArgs = struct {
     continue_latest: bool = false,
     resume_id: ?[]const u8 = null,
     json_output: bool = false,
+    stream_json: bool = false,
     headless: bool = false,
+    pane_mode: bool = false,
+    follow: bool = false,
+    wait_ms: u32 = 0,
+    timeout_ms: u32 = 30_000,
+    until_done: bool = false,
+    from_name: ?[]const u8 = null,
+    as_name: ?[]const u8 = null,
+    skills_buf: [16][]const u8 = undefined,
+    skills_len: usize = 0,
     // Multi-process peer flags
     bus_dir: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
@@ -35,6 +53,10 @@ const ParsedArgs = struct {
     spawner_name: ?[]const u8 = null,
     task: ?[]const u8 = null,
     system_prompt: ?[]const u8 = null,
+
+    fn skillsSlice(self: *const ParsedArgs) []const []const u8 {
+        return self.skills_buf[0..self.skills_len];
+    }
 };
 
 fn parseArgs(args: []const []const u8) !ParsedArgs {
@@ -62,6 +84,34 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
             out.mode = .sessions;
             continue;
         }
+        if (std.mem.eql(u8, arg, "skills") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .skills;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "spawn") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .spawn;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "send") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .send;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "ls") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .ls;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "read") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .read;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "wait") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .wait;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "stop") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .stop;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "login") and out.mode == .interactive and out.prompt == null) {
             out.mode = .login;
             continue;
@@ -72,6 +122,57 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
         }
         if (std.mem.eql(u8, arg, "--headless")) {
             out.headless = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--pane")) {
+            out.pane_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--follow") or std.mem.eql(u8, arg, "-f")) {
+            out.follow = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--stream-json")) {
+            out.stream_json = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--from")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.from_name = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--as")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.as_name = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--wait-ms")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.wait_ms = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--timeout-ms")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.timeout_ms = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--until")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.until_done = std.ascii.eqlIgnoreCase(args[i], "done");
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--skill")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            if (out.skills_len < out.skills_buf.len) {
+                out.skills_buf[out.skills_len] = args[i];
+                out.skills_len += 1;
+            }
             continue;
         }
         if (std.mem.eql(u8, arg, "--json")) {
@@ -156,6 +257,8 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
         }
         if (out.prompt == null) {
             out.prompt = arg;
+        } else if (out.second_arg == null) {
+            out.second_arg = arg;
         }
     }
     return out;
@@ -167,9 +270,14 @@ fn printHelp(io: Io) void {
         \\
         \\Usage:
         \\  badger [options] ["<prompt>"]          Start interactive native-scrollback session
-        \\  badger ask [options] "<prompt>"        Run one non-interactive request
-        \\  badger peer --bus <dir> --name <n> --task <t>
-        \\                                         Join an IPC bus as a separate sibling peer process
+        \\  badger ask [options] ["<prompt>"|-]    Run one non-interactive request (supports stdin, --json, --stream-json)
+        \\  badger spawn <name> [options]          Spawn a sibling peer worker (headless by default, --pane for terminal)
+        \\  badger send <peer|all> ["<msg>"|-]     Send a message to a running peer (or broadcast to all)
+        \\  badger read [--as <p>] [--follow]      Read room or peer inbox messages (--wait-ms, --json)
+        \\  badger ls [--json]                     List live peers, PIDs, statuses, and unread counts
+        \\  badger wait <peer|all> [--until done]  Block until peer(s) become idle/done (--timeout-ms)
+        \\  badger stop [peer|all]                 Gracefully stop a peer or shut down the swarm
+        \\  badger skills [--json]                 List discovered SKILL.md Agent Skills
         \\  badger sessions [--json]               List saved sessions in this workspace
         \\  badger login [provider] [--headless]   Authenticate via OAuth PKCE (OpenRouter) & save to keychain
         \\  badger logout [provider]               Remove saved credential from keychain / ~/.badger/auth.json
@@ -178,13 +286,16 @@ fn printHelp(io: Io) void {
         \\  --provider <preset>   openrouter (default) | opencode-go | azure-foundry | openai | ollama | custom
         \\  --base-url <url>      Any OpenAI-compatible API or Azure AI Foundry deployment URL
         \\  --model, -m <id>      Model ID or Azure deployment name
-        \\  --api-key <key>       API key (or provider env var / BADGER_API_KEY)
+        \\  --api-key <key>       API key (or OS keychain / ~/.badger/auth.json / env var)
         \\  --api-version <ver>   Optional Azure OpenAI api-version (e.g. 2024-10-21)
-        \\  --bus <dir>           Join or share an IPC peer bus directory
+        \\  --skill <name>        Inject a discovered SKILL.md skill into the agent (repeatable)
+        \\  --session <id>        Target session ID (or BADGER_SESSION env var)
+        \\  --bus <dir>           Target IPC peer bus directory (or BADGER_BUS env var)
         \\  --name <name>         Peer name on the bus (default: main)
         \\  -c, --continue        Continue the latest saved session in this workspace
         \\  -r, --resume <id>     Resume a specific session by ID
-        \\  --json                Structured JSON output (for `ask` and `sessions`)
+        \\  --json                Structured JSON output
+        \\  --stream-json         NDJSON streaming events for `ask` (delta, tool, done)
         \\  -v, --version         Print version
         \\  -h, --help            Show this help
         \\
@@ -299,7 +410,119 @@ pub fn main(init: std.process.Init) !void {
             Io.File.stdout().writeStreamingAll(io, ok_msg) catch {};
             return;
         },
-        .interactive, .ask, .peer => {},
+        .skills => {
+            var sk_list = try badger.config.discoverSkills(gpa, io, env.get("HOME"));
+            defer {
+                for (sk_list.items) |*s| s.deinit(gpa);
+                sk_list.deinit(gpa);
+            }
+            if (parsed.json_output) {
+                var aw: Io.Writer.Allocating = .init(gpa);
+                defer aw.deinit();
+                var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                try jw.beginArray();
+                for (sk_list.items) |s| {
+                    try jw.beginObject();
+                    try jw.objectField("name");
+                    try jw.write(s.name);
+                    try jw.objectField("description");
+                    try jw.write(s.description);
+                    try jw.objectField("path");
+                    try jw.write(s.path);
+                    try jw.endObject();
+                }
+                try jw.endArray();
+                try aw.writer.writeByte('\n');
+                Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
+            } else if (sk_list.items.len == 0) {
+                Io.File.stdout().writeStreamingAll(io, "No Agent Skills found in .badger/skills/, .agents/skills/, or ~/.badger/skills/.\n") catch {};
+            } else {
+                for (sk_list.items) |s| {
+                    const line = try std.fmt.allocPrint(gpa, "${s}\t{s}\t({s})\n", .{ s.name, s.description, s.path });
+                    defer gpa.free(line);
+                    Io.File.stdout().writeStreamingAll(io, line) catch {};
+                }
+            }
+            return;
+        },
+        .send, .ls, .read, .wait, .stop => {
+            var target = badger.swarm.resolveTarget(gpa, io, env, parsed.bus_dir, parsed.session_id, false) catch {
+                std.debug.print("No active badger session found. Pass --session <id> / --bus <dir> or run `badger spawn <name>` first.\n", .{});
+                std.process.exit(1);
+            };
+            defer target.deinit(gpa);
+
+            var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
+            defer hook_reg.deinit();
+            var mcp_mgr = badger.mcp.McpManager.init(gpa, io);
+            defer mcp_mgr.deinit();
+            var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
+            defer plugin_mgr.deinit();
+
+            const dummy_cfg: badger.types.ProviderConfig = .{
+                .preset = .openrouter,
+                .base_url = "",
+                .api_key = "",
+                .model = "",
+            };
+            var hub = try badger.hub.AgentHub.init(gpa, io, target.bus_dir, "badger", dummy_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+            defer hub.deinit();
+            hub.owns_bus = false;
+            if (target.session_id.len > 0) try hub.setSessionId(target.session_id);
+
+            switch (parsed.mode) {
+                .ls => try badger.swarm.cmdLs(gpa, io, &hub, parsed.json_output),
+                .send => {
+                    const to = parsed.prompt orelse {
+                        std.debug.print("Usage: badger send <peer|all> \"<message>\"\n", .{});
+                        std.process.exit(2);
+                    };
+                    var stdin_owned: ?[]u8 = null;
+                    defer if (stdin_owned) |s| gpa.free(s);
+                    const body: []const u8 = if (parsed.second_arg) |msg| blk: {
+                        if (std.mem.eql(u8, msg, "-")) {
+                            stdin_owned = try badger.swarm.readAllStdin(gpa, io);
+                            break :blk std.mem.trim(u8, stdin_owned.?, " \t\r\n");
+                        }
+                        break :blk msg;
+                    } else blk: {
+                        stdin_owned = try badger.swarm.readAllStdin(gpa, io);
+                        break :blk std.mem.trim(u8, stdin_owned.?, " \t\r\n");
+                    };
+                    if (body.len == 0) {
+                        std.debug.print("Error: message body is empty.\n", .{});
+                        std.process.exit(2);
+                    }
+                    try badger.swarm.cmdSend(gpa, io, &hub, parsed.from_name orelse "cli", to, body, parsed.json_output);
+                },
+                .read => {
+                    try badger.swarm.cmdRead(gpa, io, &hub, .{
+                        .as_peer = parsed.as_name,
+                        .wait_ms = parsed.wait_ms,
+                        .follow = parsed.follow,
+                        .json_output = parsed.json_output,
+                    });
+                },
+                .wait => {
+                    const ok = try badger.swarm.cmdWait(
+                        gpa,
+                        io,
+                        &hub,
+                        parsed.prompt orelse "all",
+                        if (parsed.until_done) .done else .idle,
+                        parsed.timeout_ms,
+                        parsed.json_output,
+                    );
+                    if (!ok) std.process.exit(124);
+                },
+                .stop => {
+                    try badger.swarm.cmdStop(gpa, io, &hub, parsed.prompt, parsed.json_output);
+                },
+                else => unreachable,
+            }
+            return;
+        },
+        .interactive, .ask, .peer, .spawn => {},
     }
 
     const home_dir = env.get("HOME");
@@ -387,6 +610,71 @@ pub fn main(init: std.process.Init) !void {
     const cwd_owned: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
     defer if (cwd_owned) |p| gpa.free(p);
 
+    // Build combined system prompt: base + AGENTS.md/BADGER.md + Agent Skills index & --skill bodies
+    const workspace_instructions = badger.config.loadWorkspaceInstructions(gpa, io, home_dir) catch null;
+    defer if (workspace_instructions) |wi| gpa.free(wi);
+
+    var discovered_skills = badger.config.discoverSkills(gpa, io, home_dir) catch std.ArrayList(badger.config.SkillEntry).empty;
+    defer {
+        for (discovered_skills.items) |*s| s.deinit(gpa);
+        discovered_skills.deinit(gpa);
+    }
+    const skills_prompt = badger.config.buildSkillsSystemPrompt(gpa, discovered_skills.items, parsed.skillsSlice()) catch null;
+    defer if (skills_prompt) |sp| gpa.free(sp);
+
+    var combined_system_prompt: ?[]u8 = null;
+    defer if (combined_system_prompt) |csp| gpa.free(csp);
+    if (workspace_instructions != null or skills_prompt != null) {
+        var sp_aw: Io.Writer.Allocating = .init(gpa);
+        defer sp_aw.deinit();
+        if (parsed.system_prompt) |sp| {
+            try sp_aw.writer.writeAll(sp);
+        } else {
+            try sp_aw.writer.writeAll(
+                \\You are badger, a concise, capable coding agent running in a terminal.
+                \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
+                \\You can collaborate with sibling peer agents (separate OS processes) using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Peers stay alive to exchange multiple rounds of messages.
+                \\Be direct and accurate. Prefer minimal edits and verify your work.
+            );
+        }
+        if (workspace_instructions) |wi| try sp_aw.writer.writeAll(wi);
+        if (skills_prompt) |skp| {
+            try sp_aw.writer.writeAll("\n\n");
+            try sp_aw.writer.writeAll(skp);
+        }
+        combined_system_prompt = try sp_aw.toOwnedSlice();
+    }
+
+    // Scriptable swarm spawn (`badger spawn <name> ...`)
+    if (parsed.mode == .spawn) {
+        const peer_name = parsed.prompt orelse parsed.peer_name orelse {
+            std.debug.print("Usage: badger spawn <name> [--task \"...\"] [--session <id>] [--model <m>] [--skill <s>] [--pane] [--json]\n", .{});
+            std.process.exit(2);
+        };
+        var target = try badger.swarm.resolveTarget(gpa, io, env, parsed.bus_dir, parsed.session_id, true);
+        defer target.deinit(gpa);
+
+        var hub = try badger.hub.AgentHub.init(gpa, io, target.bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+        defer hub.deinit();
+        hub.owns_bus = false;
+        if (target.session_id.len > 0) try hub.setSessionId(target.session_id);
+        if (cwd_owned) |c| try hub.setCwd(c);
+        if (parsed.pane_mode) {
+            hub.spawn_mode = detectSpawnMode(gpa, io, env);
+        }
+
+        try badger.swarm.cmdSpawn(gpa, io, &hub, .{
+            .name = peer_name,
+            .task = parsed.task,
+            .spawner = parsed.from_name orelse parsed.spawner_name orelse "cli",
+            .pane_mode = parsed.pane_mode,
+            .skills = parsed.skillsSlice(),
+            .system_prompt = parsed.system_prompt,
+            .json_output = parsed.json_output,
+        });
+        return;
+    }
+
     // Standalone headless peer process mode (`badger peer ...`)
     if (parsed.mode == .peer) {
         const bus_dir = parsed.bus_dir orelse {
@@ -395,14 +683,17 @@ pub fn main(init: std.process.Init) !void {
         };
         const peer_name = parsed.peer_name orelse "peer";
         const spawner_name = parsed.spawner_name orelse "main";
-        const task = parsed.task orelse "Check unread messages and collaborate with your peers.";
+        const task = parsed.task orelse "";
 
         var hub = try badger.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
         defer hub.deinit();
         hub.owns_bus = false;
+        if (parsed.session_id) |sid| try hub.setSessionId(sid);
         if (cwd_owned) |c| try hub.setCwd(c);
 
-        try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, parsed.system_prompt, 25_000);
+        // Swarm workers spawned with empty task stay alive until `badger stop` / shutdown sentinel
+        const idle_ms: u32 = if (task.len == 0 or std.mem.eql(u8, spawner_name, "cli")) 0 else 25_000;
+        try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, combined_system_prompt orelse parsed.system_prompt, idle_ms);
         return;
     }
 
@@ -444,24 +735,6 @@ pub fn main(init: std.process.Init) !void {
         hub.publishEvent("spawn", my_name, parsed.spawner_name orelse "main", join_note, null, false);
     }
 
-    const workspace_instructions = badger.config.loadWorkspaceInstructions(gpa, io, home_dir) catch null;
-    defer if (workspace_instructions) |wi| gpa.free(wi);
-
-    var combined_system_prompt: ?[]u8 = null;
-    defer if (combined_system_prompt) |csp| gpa.free(csp);
-    if (workspace_instructions) |wi| {
-        if (parsed.system_prompt) |sp| {
-            combined_system_prompt = try std.fmt.allocPrint(gpa, "{s}{s}", .{ sp, wi });
-        } else {
-            combined_system_prompt = try std.fmt.allocPrint(gpa,
-                \\You are badger, a concise, capable coding agent running in a terminal.
-                \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
-                \\You can collaborate with sibling peer agents (separate OS processes) using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Peers stay alive to exchange multiple rounds of messages.
-                \\Be direct and accurate. Prefer minimal edits and verify your work.{s}
-            , .{wi});
-        }
-    }
-
     var main_agent = try badger.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, combined_system_prompt orelse parsed.system_prompt, session_id);
     defer main_agent.deinit();
     main_agent.publish_tool_events = true;
@@ -481,16 +754,33 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
+    cli_ctx.stream_json = parsed.stream_json;
     cli_ctx.env = env;
     if (user_cfg.approvals) |ap| cli_ctx.approvals_enabled = ap;
     defer cli_ctx.deinit();
 
     switch (parsed.mode) {
         .ask => {
-            const prompt = parsed.prompt orelse {
-                std.debug.print("Error: `badger ask` requires a prompt.\n", .{});
+            var stdin_prompt: ?[]u8 = null;
+            defer if (stdin_prompt) |s| gpa.free(s);
+            const prompt: []const u8 = if (parsed.prompt) |p| blk: {
+                if (std.mem.eql(u8, p, "-")) {
+                    stdin_prompt = try badger.swarm.readAllStdin(gpa, io);
+                    break :blk std.mem.trim(u8, stdin_prompt.?, " \t\r\n");
+                }
+                break :blk p;
+            } else blk: {
+                if (!is_tty) {
+                    stdin_prompt = try badger.swarm.readAllStdin(gpa, io);
+                    break :blk std.mem.trim(u8, stdin_prompt.?, " \t\r\n");
+                }
+                std.debug.print("Error: `badger ask` requires a prompt or piped stdin.\n", .{});
                 std.process.exit(2);
             };
+            if (prompt.len == 0) {
+                std.debug.print("Error: empty prompt.\n", .{});
+                std.process.exit(2);
+            }
             try badger.cli.runAsk(&cli_ctx, prompt);
         },
         .interactive => {

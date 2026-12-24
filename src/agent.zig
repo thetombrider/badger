@@ -464,37 +464,47 @@ pub fn runPeerProcess(
     defer gpa.free(spawn_note);
     hub.publishEvent("spawn", peer_name, spawner_name, spawn_note, null, false);
 
-    var peer = try Agent.init(gpa, io, peer_name, hub, hub.provider_config, system_prompt_override, null);
+    var peer = try Agent.init(gpa, io, peer_name, hub, hub.provider_config, system_prompt_override, if (hub.session_id.len > 0) hub.session_id else null);
     defer peer.deinit();
     peer.publish_tool_events = true;
 
-    const initial_prompt = try std.fmt.allocPrint(
-        gpa,
-        "Sibling peer '{s}' spawned you (separate process, pid {d}) with this task:\n{s}\n\nCollaborate directly with '{s}' and other peers via `send_message` and `read_messages`. After your turn you will remain online to receive follow-up messages.",
-        .{ spawner_name, hub_mod.currentPid(), task, spawner_name },
-    );
-    defer gpa.free(initial_prompt);
+    if (task.len > 0) {
+        const initial_prompt = try std.fmt.allocPrint(
+            gpa,
+            "Sibling peer '{s}' spawned you (separate process, pid {d}) with this task:\n{s}\n\nCollaborate directly with '{s}' and other peers via `send_message` and `read_messages`. After your turn you will remain online to receive follow-up messages.",
+            .{ spawner_name, hub_mod.currentPid(), task, spawner_name },
+        );
+        defer gpa.free(initial_prompt);
 
-    const first_reply = peer.runTurn(initial_prompt, .{}) catch |err| {
-        hub.setPeerStatus(peer_name, hub.provider_config.model, .failed);
-        const fail_msg = try std.fmt.allocPrint(gpa, "Peer '{s}' failed: {s}", .{ peer_name, @errorName(err) });
-        defer gpa.free(fail_msg);
-        _ = hub.sendMessage(peer_name, spawner_name, fail_msg) catch {};
-        return;
-    };
-    defer gpa.free(first_reply);
+        const first_reply = peer.runTurn(initial_prompt, .{}) catch |err| {
+            hub.setPeerStatus(peer_name, hub.provider_config.model, .failed);
+            const fail_msg = try std.fmt.allocPrint(gpa, "Peer '{s}' failed: {s}", .{ peer_name, @errorName(err) });
+            defer gpa.free(fail_msg);
+            _ = hub.sendMessage(peer_name, spawner_name, fail_msg) catch {};
+            return;
+        };
+        defer gpa.free(first_reply);
+        if (hub.session_id.len > 0 and first_reply.len > 0) {
+            session.appendRoomMessage(gpa, io, hub.session_id, peer_name, spawner_name, first_reply) catch {};
+        }
+    }
 
-    // Stay alive in idle state to exchange follow-up messages with any sibling peer
+    // Stay alive in idle state to exchange follow-up messages with any sibling peer or `badger send`
     while (!hub.isShutdownSignaled()) {
         hub.setPeerStatus(peer_name, hub.provider_config.model, .idle);
 
-        var incoming = try hub.readMessages(peer_name, idle_timeout_ms);
+        const poll_ms: u32 = if (idle_timeout_ms == 0) 2000 else idle_timeout_ms;
+        var incoming = try hub.readMessages(peer_name, poll_ms);
         defer {
             for (incoming.items) |*m| m.deinit(gpa);
             incoming.deinit(gpa);
         }
 
-        if (incoming.items.len == 0 or hub.isShutdownSignaled()) break;
+        if (hub.isShutdownSignaled()) break;
+        if (incoming.items.len == 0) {
+            if (idle_timeout_ms == 0) continue;
+            break;
+        }
 
         hub.setPeerStatus(peer_name, hub.provider_config.model, .running);
 
@@ -507,7 +517,11 @@ pub fn runPeerProcess(
         try aw.writer.writeAll("\nRespond using `send_message` to the peer(s) if a reply is needed.");
 
         const follow_reply = peer.runTurn(aw.written(), .{}) catch break;
-        gpa.free(follow_reply);
+        defer gpa.free(follow_reply);
+        if (hub.session_id.len > 0 and follow_reply.len > 0) {
+            const reply_to = if (incoming.items.len > 0) incoming.items[0].from else spawner_name;
+            session.appendRoomMessage(gpa, io, hub.session_id, peer_name, reply_to, follow_reply) catch {};
+        }
     }
 
     hub.setPeerStatus(peer_name, hub.provider_config.model, .done);

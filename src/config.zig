@@ -328,6 +328,38 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, io: Io, path: []const u8, max_bytes
     return try aw.toOwnedSlice();
 }
 
+/// Builds a system prompt block listing discovered Agent Skills (progressive disclosure:
+/// name, description, and SKILL.md path) plus the full body of any skills explicitly requested via `--skill`.
+pub fn buildSkillsSystemPrompt(
+    gpa: std.mem.Allocator,
+    skills: []const SkillEntry,
+    requested_names: []const []const u8,
+) !?[]u8 {
+    if (skills.len == 0) return null;
+    var aw: Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+
+    try aw.writer.writeAll("# Available Agent Skills\nUse `read_file` on a skill's SKILL.md path when relevant:\n");
+    for (skills) |sk| {
+        if (sk.description.len > 0) {
+            try aw.writer.print("- `{s}` ({s}): {s}\n", .{ sk.name, sk.path, sk.description });
+        } else {
+            try aw.writer.print("- `{s}` ({s})\n", .{ sk.name, sk.path });
+        }
+    }
+
+    for (requested_names) |req| {
+        for (skills) |sk| {
+            if (std.ascii.eqlIgnoreCase(sk.name, req)) {
+                try aw.writer.print("\n<skill name=\"{s}\">\n{s}\n</skill>\n", .{ sk.name, sk.body });
+                break;
+            }
+        }
+    }
+
+    return try aw.toOwnedSlice();
+}
+
 test "parseConfigJson parses provider, model, base_url, approvals" {
     const gpa = std.testing.allocator;
     var cfg: UserConfig = .{};
