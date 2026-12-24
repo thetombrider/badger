@@ -315,11 +315,43 @@ pub fn buildRequestBody(
     return aw.toOwnedSlice();
 }
 
-pub fn chatCompletionsUrl(gpa: std.mem.Allocator, base_url: []const u8) ![]u8 {
-    const trimmed = std.mem.trimEnd(u8, base_url, "/");
-    if (std.mem.endsWith(u8, trimmed, "/chat/completions")) {
-        return gpa.dupe(u8, trimmed);
+pub fn chatCompletionsUrl(gpa: std.mem.Allocator, config: types.ProviderConfig) ![]u8 {
+    if (std.mem.indexOf(u8, config.base_url, "/chat/completions") != null) {
+        return gpa.dupe(u8, config.base_url);
     }
+
+    const is_azure = config.preset == .azure_foundry or
+        std.mem.indexOf(u8, config.base_url, ".azure.com") != null;
+
+    if (is_azure) {
+        const q_idx = std.mem.indexOfScalar(u8, config.base_url, '?');
+        const base_part = std.mem.trimEnd(u8, if (q_idx) |i| config.base_url[0..i] else config.base_url, "/");
+        const query_part: ?[]const u8 = if (q_idx) |i| config.base_url[i + 1 ..] else null;
+
+        if (std.mem.indexOf(u8, base_part, "/openai/deployments/") != null) {
+            if (query_part) |q| {
+                return std.fmt.allocPrint(gpa, "{s}/chat/completions?{s}", .{ base_part, q });
+            }
+            const ver = config.api_version orelse "2024-10-21";
+            return std.fmt.allocPrint(gpa, "{s}/chat/completions?api-version={s}", .{ base_part, ver });
+        }
+
+        if (std.mem.endsWith(u8, base_part, "/openai/v1") or std.mem.endsWith(u8, base_part, "/models")) {
+            if (query_part) |q| {
+                return std.fmt.allocPrint(gpa, "{s}/chat/completions?{s}", .{ base_part, q });
+            }
+            return std.fmt.allocPrint(gpa, "{s}/chat/completions", .{base_part});
+        }
+
+        if (config.api_version) |ver| {
+            return std.fmt.allocPrint(gpa, "{s}/openai/deployments/{s}/chat/completions?api-version={s}", .{ base_part, config.model, ver });
+        }
+
+        // Modern Azure AI Foundry OpenAI v1 route (deployment name passed in request body `model`)
+        return std.fmt.allocPrint(gpa, "{s}/openai/v1/chat/completions", .{base_part});
+    }
+
+    const trimmed = std.mem.trimEnd(u8, config.base_url, "/");
     return std.fmt.allocPrint(gpa, "{s}/chat/completions", .{trimmed});
 }
 
@@ -331,7 +363,7 @@ pub fn streamCompletion(
     tools: []const types.ToolDef,
     callbacks: StreamCallbacks,
 ) !CompletionResult {
-    const url = try chatCompletionsUrl(gpa, config.base_url);
+    const url = try chatCompletionsUrl(gpa, config);
     defer gpa.free(url);
 
     const payload = try buildRequestBody(gpa, config, messages, tools);
@@ -348,15 +380,36 @@ pub fn streamCompletion(
     var auth_header: ?[]u8 = null;
     defer if (auth_header) |a| gpa.free(a);
 
+    const is_azure = config.preset == .azure_foundry or
+        std.mem.indexOf(u8, config.base_url, ".azure.com") != null;
+    const is_opencode_go = config.preset == .opencode_go or
+        std.mem.indexOf(u8, config.base_url, "opencode.ai") != null;
+
     if (config.api_key.len > 0) {
-        auth_header = try std.fmt.allocPrint(gpa, "Bearer {s}", .{config.api_key});
-        try extra_headers.append(gpa, .{ .name = "authorization", .value = auth_header.? });
+        if (is_azure) {
+            try extra_headers.append(gpa, .{ .name = "api-key", .value = config.api_key });
+        } else {
+            auth_header = try std.fmt.allocPrint(gpa, "Bearer {s}", .{config.api_key});
+            try extra_headers.append(gpa, .{ .name = "authorization", .value = auth_header.? });
+        }
     }
     try extra_headers.append(gpa, .{ .name = "accept", .value = "text/event-stream" });
 
     if (config.preset == .openrouter or std.mem.indexOf(u8, config.base_url, "openrouter.ai") != null) {
-        try extra_headers.append(gpa, .{ .name = "http-referer", .value = "https://github.com/zagent" });
+        try extra_headers.append(gpa, .{ .name = "http-referer", .value = "https://github.com/thetombrider/zagent" });
         try extra_headers.append(gpa, .{ .name = "x-title", .value = "zagent" });
+    }
+
+    var opencode_ses: ?[]u8 = null;
+    defer if (opencode_ses) |s| gpa.free(s);
+    if (is_opencode_go) {
+        const sid = config.session_id orelse "zagent";
+        opencode_ses = if (std.mem.startsWith(u8, sid, "ses_"))
+            try gpa.dupe(u8, sid)
+        else
+            try std.fmt.allocPrint(gpa, "ses_{s}", .{sid});
+        try extra_headers.append(gpa, .{ .name = "x-opencode-session", .value = opencode_ses.? });
+        try extra_headers.append(gpa, .{ .name = "user-agent", .value = "zagent/0.1.0" });
     }
 
     for (config.extra_headers) |h| {
@@ -476,4 +529,41 @@ test "SseAccumulator parses streamed text and tool call deltas" {
     try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", res.tool_calls[0].arguments);
     try std.testing.expectEqual(@as(u64, 15), res.usage.total_tokens);
     try std.testing.expectEqualStrings("tool_calls", res.finish_reason);
+}
+
+test "chatCompletionsUrl handles OpenCode Go and Azure AI Foundry deployment URLs" {
+    const gpa = std.testing.allocator;
+
+    const url1 = try chatCompletionsUrl(gpa, .{
+        .preset = .opencode_go,
+        .base_url = "https://opencode.ai/inference/go/openai/v1",
+        .model = "kimi-k2.5",
+    });
+    defer gpa.free(url1);
+    try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/chat/completions", url1);
+
+    const url2 = try chatCompletionsUrl(gpa, .{
+        .preset = .azure_foundry,
+        .base_url = "https://my-foundry.openai.azure.com",
+        .model = "gpt-4o",
+    });
+    defer gpa.free(url2);
+    try std.testing.expectEqualStrings("https://my-foundry.openai.azure.com/openai/v1/chat/completions", url2);
+
+    const url3 = try chatCompletionsUrl(gpa, .{
+        .preset = .azure_foundry,
+        .base_url = "https://my-foundry.openai.azure.com/openai/deployments/my-dep",
+        .model = "my-dep",
+        .api_version = "2024-10-21",
+    });
+    defer gpa.free(url3);
+    try std.testing.expectEqualStrings("https://my-foundry.openai.azure.com/openai/deployments/my-dep/chat/completions?api-version=2024-10-21", url3);
+
+    const url4 = try chatCompletionsUrl(gpa, .{
+        .preset = .azure_foundry,
+        .base_url = "https://my-foundry.services.ai.azure.com/models",
+        .model = "deepseek-v3",
+    });
+    defer gpa.free(url4);
+    try std.testing.expectEqualStrings("https://my-foundry.services.ai.azure.com/models/chat/completions", url4);
 }

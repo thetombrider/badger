@@ -21,6 +21,7 @@ const ParsedArgs = struct {
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    api_version: ?[]const u8 = null,
     continue_latest: bool = false,
     resume_id: ?[]const u8 = null,
     json_output: bool = false,
@@ -96,6 +97,12 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
             out.model = args[i];
             continue;
         }
+        if (std.mem.eql(u8, arg, "--api-version")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.api_version = args[i];
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--bus")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -151,10 +158,11 @@ fn printHelp(io: Io) void {
         \\  zagent sessions [--json]               List saved sessions in this workspace
         \\
         \\Options:
-        \\  --provider <preset>   openrouter (default) | openai | ollama | custom
-        \\  --base-url <url>      Any OpenAI-compatible API base URL
-        \\  --model, -m <id>      Model ID (default: preset default or ZAGENT_MODEL)
-        \\  --api-key <key>       API key (or OPENROUTER_API_KEY / OPENAI_API_KEY / ZAGENT_API_KEY)
+        \\  --provider <preset>   openrouter (default) | opencode-go | azure-foundry | openai | ollama | custom
+        \\  --base-url <url>      Any OpenAI-compatible API or Azure AI Foundry deployment URL
+        \\  --model, -m <id>      Model ID or Azure deployment name
+        \\  --api-key <key>       API key (or provider env var / ZAGENT_API_KEY)
+        \\  --api-version <ver>   Optional Azure OpenAI api-version (e.g. 2024-10-21)
         \\  --bus <dir>           Join or share an IPC peer bus directory
         \\  --name <name>         Peer name on the bus (default: main)
         \\  -c, --continue        Continue the latest saved session in this workspace
@@ -236,14 +244,18 @@ pub fn main(init: std.process.Init) !void {
         break :blk .openrouter;
     };
 
-    const base_url = parsed.base_url orelse env.get("ZAGENT_BASE_URL") orelse preset.defaultBaseUrl();
-    const model = parsed.model orelse env.get("ZAGENT_MODEL") orelse preset.defaultModel();
-    const api_key = parsed.api_key orelse
-        env.get("ZAGENT_API_KEY") orelse
-        env.get(preset.defaultEnvKey()) orelse
-        env.get("OPENROUTER_API_KEY") orelse
-        env.get("OPENAI_API_KEY") orelse
-        "";
+    const base_url = parsed.base_url orelse preset.resolveBaseUrlFromEnv(env);
+    const model = parsed.model orelse env.get("ZAGENT_MODEL") orelse preset.resolveModelFromEnv(env);
+    const api_key = parsed.api_key orelse preset.resolveApiKeyFromEnv(env);
+    const api_version = parsed.api_version orelse env.get("AZURE_OPENAI_API_VERSION");
+
+    if (base_url.len == 0) {
+        std.debug.print(
+            "Missing endpoint URL for provider '{s}'. Set AZURE_AI_FOUNDRY_ENDPOINT (or pass --base-url <url>).\n",
+            .{preset.asString()},
+        );
+        std.process.exit(1);
+    }
 
     if (api_key.len == 0 and preset != .ollama) {
         std.debug.print(
@@ -253,11 +265,12 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 
-    const provider_cfg: zagent.types.ProviderConfig = .{
+    var provider_cfg: zagent.types.ProviderConfig = .{
         .preset = preset,
         .base_url = base_url,
         .api_key = api_key,
         .model = model,
+        .api_version = api_version,
     };
 
     var hook_reg = zagent.hooks.HookRegistry.init(gpa, io);
@@ -307,6 +320,7 @@ pub fn main(init: std.process.Init) !void {
         break :blk try zagent.session.generateSessionId(gpa, io);
     };
     defer gpa.free(session_id);
+    provider_cfg.session_id = session_id;
 
     const own_bus_dir: ?[]u8 = if (parsed.bus_dir == null)
         try zagent.session.sessionBusDirPath(gpa, session_id)
@@ -354,6 +368,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var cli_ctx = zagent.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
+    cli_ctx.env = env;
     defer cli_ctx.deinit();
 
     switch (parsed.mode) {

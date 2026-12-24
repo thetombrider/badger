@@ -462,6 +462,9 @@ pub const AgentHub = struct {
                 "--model",
                 model,
             });
+            if (self.provider_config.api_version) |av| {
+                try zagent_args.appendSlice(self.gpa, &.{ "--api-version", av });
+            }
             if (self.session_id.len > 0) {
                 try zagent_args.appendSlice(self.gpa, &.{ "--session", self.session_id });
             }

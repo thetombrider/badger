@@ -95,12 +95,21 @@ pub const Header = struct {
 
 pub const ProviderPreset = enum {
     openrouter,
+    opencode_go,
+    azure_foundry,
     openai,
     ollama,
     custom,
 
     pub fn fromString(s: []const u8) ?ProviderPreset {
         if (std.ascii.eqlIgnoreCase(s, "openrouter")) return .openrouter;
+        if (std.ascii.eqlIgnoreCase(s, "opencode-go") or
+            std.ascii.eqlIgnoreCase(s, "opencode_go") or
+            std.ascii.eqlIgnoreCase(s, "opencode")) return .opencode_go;
+        if (std.ascii.eqlIgnoreCase(s, "azure-foundry") or
+            std.ascii.eqlIgnoreCase(s, "azure_foundry") or
+            std.ascii.eqlIgnoreCase(s, "azure") or
+            std.ascii.eqlIgnoreCase(s, "foundry")) return .azure_foundry;
         if (std.ascii.eqlIgnoreCase(s, "openai")) return .openai;
         if (std.ascii.eqlIgnoreCase(s, "ollama")) return .ollama;
         if (std.ascii.eqlIgnoreCase(s, "custom")) return .custom;
@@ -110,6 +119,8 @@ pub const ProviderPreset = enum {
     pub fn defaultBaseUrl(self: ProviderPreset) []const u8 {
         return switch (self) {
             .openrouter => "https://openrouter.ai/api/v1",
+            .opencode_go => "https://opencode.ai/inference/go/openai/v1",
+            .azure_foundry => "",
             .openai => "https://api.openai.com/v1",
             .ollama => "http://127.0.0.1:11434/v1",
             .custom => "https://openrouter.ai/api/v1",
@@ -119,6 +130,8 @@ pub const ProviderPreset = enum {
     pub fn defaultModel(self: ProviderPreset) []const u8 {
         return switch (self) {
             .openrouter => "anthropic/claude-sonnet-4.5",
+            .opencode_go => "kimi-k2.5",
+            .azure_foundry => "gpt-4o",
             .openai => "gpt-4o",
             .ollama => "qwen2.5-coder:14b",
             .custom => "anthropic/claude-sonnet-4.5",
@@ -128,6 +141,8 @@ pub const ProviderPreset = enum {
     pub fn defaultEnvKey(self: ProviderPreset) []const u8 {
         return switch (self) {
             .openrouter => "OPENROUTER_API_KEY",
+            .opencode_go => "OPENCODE_API_KEY",
+            .azure_foundry => "AZURE_AI_FOUNDRY_API_KEY",
             .openai => "OPENAI_API_KEY",
             .ollama => "OLLAMA_API_KEY",
             .custom => "OPENAI_API_KEY",
@@ -137,9 +152,45 @@ pub const ProviderPreset = enum {
     pub fn asString(self: ProviderPreset) []const u8 {
         return switch (self) {
             .openrouter => "openrouter",
+            .opencode_go => "opencode-go",
+            .azure_foundry => "azure-foundry",
             .openai => "openai",
             .ollama => "ollama",
             .custom => "custom",
+        };
+    }
+
+    pub fn resolveApiKeyFromEnv(self: ProviderPreset, env: *const std.process.Environ.Map) []const u8 {
+        return switch (self) {
+            .openrouter => env.get("OPENROUTER_API_KEY") orelse env.get("ZAGENT_API_KEY") orelse "",
+            .opencode_go => env.get("OPENCODE_API_KEY") orelse env.get("OPENCODE_GO_API_KEY") orelse env.get("ZAGENT_API_KEY") orelse "",
+            .azure_foundry => env.get("AZURE_AI_FOUNDRY_API_KEY") orelse
+                env.get("AZURE_INFERENCE_CREDENTIAL") orelse
+                env.get("AZURE_OPENAI_API_KEY") orelse
+                env.get("ZAGENT_API_KEY") orelse "",
+            .openai => env.get("OPENAI_API_KEY") orelse env.get("ZAGENT_API_KEY") orelse "",
+            .ollama => env.get("OLLAMA_API_KEY") orelse "",
+            .custom => env.get("ZAGENT_API_KEY") orelse env.get("OPENAI_API_KEY") orelse env.get("OPENROUTER_API_KEY") orelse "",
+        };
+    }
+
+    pub fn resolveBaseUrlFromEnv(self: ProviderPreset, env: *const std.process.Environ.Map) []const u8 {
+        return switch (self) {
+            .azure_foundry => env.get("AZURE_AI_FOUNDRY_ENDPOINT") orelse
+                env.get("AZURE_INFERENCE_ENDPOINT") orelse
+                env.get("AZURE_OPENAI_ENDPOINT") orelse
+                env.get("ZAGENT_BASE_URL") orelse "",
+            .opencode_go => env.get("OPENCODE_GO_BASE_URL") orelse self.defaultBaseUrl(),
+            else => self.defaultBaseUrl(),
+        };
+    }
+
+    pub fn resolveModelFromEnv(self: ProviderPreset, env: *const std.process.Environ.Map) []const u8 {
+        return switch (self) {
+            .azure_foundry => env.get("AZURE_AI_FOUNDRY_DEPLOYMENT") orelse
+                env.get("AZURE_OPENAI_DEPLOYMENT") orelse
+                self.defaultModel(),
+            else => self.defaultModel(),
         };
     }
 };
@@ -149,6 +200,8 @@ pub const ProviderConfig = struct {
     base_url: []const u8 = "https://openrouter.ai/api/v1",
     api_key: []const u8 = "",
     model: []const u8 = "anthropic/claude-sonnet-4.5",
+    api_version: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
     extra_headers: []const Header = &.{},
     max_tokens: u32 = 8192,
 };

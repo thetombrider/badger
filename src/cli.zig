@@ -11,6 +11,8 @@ pub const CliContext = struct {
     io: Io,
     agent: *agent_mod.Agent,
     hub: *hub_mod.AgentHub,
+    env: ?*const std.process.Environ.Map = null,
+    owned_cfg_strings: std.ArrayList([]u8) = .empty,
     is_tty: bool,
     stream_to_stdout: bool = true,
     json_mode: bool = false,
@@ -46,7 +48,16 @@ pub const CliContext = struct {
     pub fn deinit(self: *CliContext) void {
         for (self.pending_events.items) |ev| self.gpa.free(ev);
         self.pending_events.deinit(self.gpa);
+        for (self.owned_cfg_strings.items) |s| self.gpa.free(s);
+        self.owned_cfg_strings.deinit(self.gpa);
         self.renderer.deinit();
+    }
+
+    fn dupeCfg(self: *CliContext, s: []const u8) ![]const u8 {
+        const d = try self.gpa.dupe(u8, s);
+        errdefer self.gpa.free(d);
+        try self.owned_cfg_strings.append(self.gpa, d);
+        return d;
     }
 
     pub fn flushPendingEvents(self: *CliContext) void {
@@ -469,19 +480,23 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
     if (std.mem.eql(u8, head, "/help")) {
         cli.printStdout(
             \\  {s}Commands{s}
-            \\    {s}/model [id]{s}               Show or switch active model
-            \\    {s}/provider [preset] [url]{s}  Switch provider (openrouter|openai|ollama|custom)
-            \\    {s}/agents{s}                   List sibling peer processes on the bus
-            \\    {s}/plugins{s}                  List loaded plugins, hooks, MCP servers, profiles
-            \\    {s}/detail{s}                   Show full output of recent tool calls (or Ctrl+O)
-            \\    {s}/status{s}                   Show session, provider, usage, and bus path
-            \\    {s}/compact{s}                  Compact older conversation turns
-            \\    {s}/clear{s}                    Clear conversation history
-            \\    {s}/quit{s}                     Shut down peers and exit
+            \\    {s}/model [id]{s}                        Hot-swap active model (or Azure deployment)
+            \\    {s}/provider [preset] [url] [model]{s}   Hot-swap provider (openrouter|opencode-go|azure-foundry|openai|ollama|custom)
+            \\    {s}/apikey <key>{s}                      Hot-swap API key at runtime
+            \\    {s}/agents{s}                            List sibling peer processes on the bus
+            \\    {s}/plugins{s}                           List loaded plugins, hooks, MCP servers, profiles
+            \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
+            \\    {s}/status{s}                            Show session, provider, usage, and bus path
+            \\    {s}/compact{s}                           Compact older conversation turns
+            \\    {s}/clear{s}                             Clear conversation history
+            \\    {s}/quit{s}                              Shut down peers and exit
+            \\    {s}@<peer> <msg> / @all <msg>{s}         Route a message to sibling peer(s) from any pane
             \\
             \\
         , .{
             md.BOLD ++ md.FG_HEADING, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -572,12 +587,34 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     if (std.mem.eql(u8, head, "/model")) {
         if (it.next()) |new_model| {
-            const dup = try cli.gpa.dupe(u8, new_model);
+            const dup = try cli.dupeCfg(new_model);
             cli.agent.provider_config.model = dup;
             cli.hub.provider_config.model = dup;
-            cli.printStdout("  {s}Model set to{s} {s}{s}{s}\n\n", .{ md.FG_DIM, md.RESET, md.FG_HEADING, new_model, md.RESET });
+            cli.hub.setPeerStatus(cli.agent.name, dup, .idle);
+            cli.printStdout("  {s}Model hot-swapped to{s} {s}{s}{s} {s}({s}){s}\n\n", .{
+                md.FG_DIM, md.RESET, md.FG_HEADING, dup, md.RESET, md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET,
+            });
         } else {
-            cli.printStdout("  {s}Model:{s} {s}{s}{s}\n\n", .{ md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.model, md.RESET });
+            cli.printStdout("  {s}Model:{s} {s}{s}{s} {s}({s}){s}\n\n", .{
+                md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.model, md.RESET, md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET,
+            });
+        }
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/apikey")) {
+        if (it.next()) |new_key| {
+            const key_dup = try cli.dupeCfg(new_key);
+            cli.agent.provider_config.api_key = key_dup;
+            cli.hub.provider_config.api_key = key_dup;
+            cli.printStdout("  {s}API key updated for{s} {s}{s}{s}\n\n", .{
+                md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.preset.asString(), md.RESET,
+            });
+        } else {
+            const status_s = if (cli.agent.provider_config.api_key.len > 0) "configured" else "not set";
+            cli.printStdout("  {s}API key ({s}):{s} {s}\n\n", .{
+                md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET, status_s,
+            });
         }
         return true;
     }
@@ -585,22 +622,60 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
     if (std.mem.eql(u8, head, "/provider")) {
         if (it.next()) |p_name| {
             if (types.ProviderPreset.fromString(p_name)) |preset| {
-                const url = it.next() orelse preset.defaultBaseUrl();
-                const url_dup = try cli.gpa.dupe(u8, url);
+                const url_arg = it.next();
+                const model_arg = it.next();
+                const key_arg = it.next();
+
+                const resolved_url = url_arg orelse (if (cli.env) |e| preset.resolveBaseUrlFromEnv(e) else preset.defaultBaseUrl());
+                if (resolved_url.len == 0) {
+                    cli.printStdout(
+                        "  {s}Endpoint URL required for {s}. Usage: /provider {s} <endpoint_url> [model/deployment] [api_key]{s}\n\n",
+                        .{ md.FG_RED, preset.asString(), preset.asString(), md.RESET },
+                    );
+                    return true;
+                }
+
+                const resolved_model = model_arg orelse (if (cli.env) |e| preset.resolveModelFromEnv(e) else preset.defaultModel());
+                const resolved_key = key_arg orelse (if (cli.env) |e| preset.resolveApiKeyFromEnv(e) else "");
+
+                const url_dup = try cli.dupeCfg(resolved_url);
+                const model_dup = try cli.dupeCfg(resolved_model);
+                const key_dup = try cli.dupeCfg(resolved_key);
+
                 cli.agent.provider_config.preset = preset;
                 cli.agent.provider_config.base_url = url_dup;
-                cli.hub.provider_config.preset = preset;
-                cli.hub.provider_config.base_url = url_dup;
-                cli.printStdout("  {s}Provider:{s} {s}{s}{s} ({s})\n\n", .{ md.FG_DIM, md.RESET, md.FG_HEADING, preset.asString(), md.RESET, url });
+                cli.agent.provider_config.model = model_dup;
+                cli.agent.provider_config.api_key = key_dup;
+                if (preset == .azure_foundry) {
+                    if (cli.env) |e| {
+                        cli.agent.provider_config.api_version = e.get("AZURE_OPENAI_API_VERSION");
+                    }
+                } else {
+                    cli.agent.provider_config.api_version = null;
+                }
+
+                cli.hub.provider_config = cli.agent.provider_config;
+                cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+
+                const key_note = if (key_dup.len > 0 or preset == .ollama) "key ok" else "no key — run /apikey <key>";
+                cli.printStdout("  {s}Provider hot-swapped:{s} {s}{s}{s} · {s} · {s} {s}({s}){s}\n\n", .{
+                    md.FG_DIM, md.RESET, md.FG_HEADING, preset.asString(), md.RESET, model_dup, url_dup, md.FG_DIM, key_note, md.RESET,
+                });
             } else {
-                cli.printStdout("  {s}Unknown preset. Use: openrouter | openai | ollama | custom{s}\n\n", .{ md.FG_RED, md.RESET });
+                cli.printStdout(
+                    "  {s}Unknown preset. Use: openrouter | opencode-go | azure-foundry | openai | ollama | custom{s}\n\n",
+                    .{ md.FG_RED, md.RESET },
+                );
             }
         } else {
-            cli.printStdout("  {s}Provider:{s} {s} ({s})\n\n", .{
+            cli.printStdout("  {s}Provider:{s} {s} ({s}) · {s}model:{s} {s}\n\n", .{
                 md.FG_DIM,
                 md.RESET,
                 cli.agent.provider_config.preset.asString(),
                 cli.agent.provider_config.base_url,
+                md.FG_DIM,
+                md.RESET,
+                cli.agent.provider_config.model,
             });
         }
         return true;
