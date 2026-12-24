@@ -10,6 +10,8 @@ const Mode = enum {
     ask,
     peer,
     sessions,
+    login,
+    logout,
     help,
     version,
 };
@@ -25,6 +27,7 @@ const ParsedArgs = struct {
     continue_latest: bool = false,
     resume_id: ?[]const u8 = null,
     json_output: bool = false,
+    headless: bool = false,
     // Multi-process peer flags
     bus_dir: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
@@ -57,6 +60,18 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
         }
         if (std.mem.eql(u8, arg, "sessions") and out.mode == .interactive and out.prompt == null) {
             out.mode = .sessions;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "login") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .login;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "logout") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .logout;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--headless")) {
+            out.headless = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--json")) {
@@ -156,6 +171,8 @@ fn printHelp(io: Io) void {
         \\  badger peer --bus <dir> --name <n> --task <t>
         \\                                         Join an IPC bus as a separate sibling peer process
         \\  badger sessions [--json]               List saved sessions in this workspace
+        \\  badger login [provider] [--headless]   Authenticate via OAuth PKCE (OpenRouter) & save to keychain
+        \\  badger logout [provider]               Remove saved credential from keychain / ~/.badger/auth.json
         \\
         \\Options:
         \\  --provider <preset>   openrouter (default) | opencode-go | azure-foundry | openai | ollama | custom
@@ -234,6 +251,54 @@ pub fn main(init: std.process.Init) !void {
             }
             return;
         },
+        .login => {
+            const home_dir = env.get("HOME");
+            const target_preset: badger.types.ProviderPreset = parsed.provider_preset orelse blk: {
+                if (parsed.prompt) |p| {
+                    if (badger.types.ProviderPreset.fromString(p)) |pr| break :blk pr;
+                }
+                break :blk .openrouter;
+            };
+            if (target_preset != .openrouter) {
+                std.debug.print(
+                    "Provider '{s}' does not currently expose a public OAuth PKCE flow.\nRun badger and use `/apikey <key>` (persists to OS keychain / ~/.badger/auth.json) or set {s}.\n",
+                    .{ target_preset.asString(), target_preset.defaultEnvKey() },
+                );
+                return;
+            }
+            const key = badger.auth.runOpenRouterPkceLogin(gpa, io, parsed.headless) catch |err| {
+                std.debug.print("OAuth login failed: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            defer gpa.free(key);
+            const backend = try badger.auth.saveApiKey(gpa, io, home_dir, target_preset.asString(), key);
+            const ok_msg = try std.fmt.allocPrint(
+                gpa,
+                "  ✓ Authenticated with {s} — saved to {s}.\n",
+                .{ target_preset.asString(), backend.label() },
+            );
+            defer gpa.free(ok_msg);
+            Io.File.stdout().writeStreamingAll(io, ok_msg) catch {};
+            return;
+        },
+        .logout => {
+            const home_dir = env.get("HOME");
+            const target_preset: badger.types.ProviderPreset = parsed.provider_preset orelse blk: {
+                if (parsed.prompt) |p| {
+                    if (badger.types.ProviderPreset.fromString(p)) |pr| break :blk pr;
+                }
+                break :blk .openrouter;
+            };
+            badger.auth.deleteApiKey(gpa, io, home_dir, target_preset.asString());
+            const ok_msg = try std.fmt.allocPrint(
+                gpa,
+                "  ✓ Removed saved credential for {s}.\n",
+                .{target_preset.asString()},
+            );
+            defer gpa.free(ok_msg);
+            Io.File.stdout().writeStreamingAll(io, ok_msg) catch {};
+            return;
+        },
         .interactive, .ask, .peer => {},
     }
 
@@ -259,7 +324,17 @@ pub fn main(init: std.process.Init) !void {
         env.get("BADGER_MODEL") orelse
         (if (user_cfg.provider != null and std.ascii.eqlIgnoreCase(user_cfg.provider.?, preset.asString())) user_cfg.model else null) orelse
         preset.resolveModelFromEnv(env);
-    const api_key = parsed.api_key orelse preset.resolveApiKeyFromEnv(env);
+    const env_key = preset.resolveApiKeyFromEnv(env);
+    var saved_cred: ?badger.auth.LoadedCredential = null;
+    defer if (saved_cred) |*sc| sc.deinit(gpa);
+    const api_key: []const u8 = parsed.api_key orelse blk: {
+        if (env_key.len > 0) break :blk env_key;
+        if (badger.auth.loadApiKey(gpa, io, home_dir, preset.asString())) |sc| {
+            saved_cred = sc;
+            break :blk saved_cred.?.key;
+        }
+        break :blk "";
+    };
     const api_version = parsed.api_version orelse env.get("AZURE_OPENAI_API_VERSION") orelse user_cfg.api_version;
 
     if (base_url.len == 0) {
@@ -271,10 +346,17 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (api_key.len == 0 and preset != .ollama) {
-        std.debug.print(
-            "Missing API key for provider '{s}'. Set {s} (or BADGER_API_KEY) or pass --api-key.\n",
-            .{ preset.asString(), preset.defaultEnvKey() },
-        );
+        if (preset == .openrouter) {
+            std.debug.print(
+                "Missing API key for provider 'openrouter'. Run `badger login` (OAuth PKCE), set OPENROUTER_API_KEY, or pass --api-key.\n",
+                .{},
+            );
+        } else {
+            std.debug.print(
+                "Missing API key for provider '{s}'. Set {s} (or BADGER_API_KEY), pass --api-key, or save via `/apikey <key>`.\n",
+                .{ preset.asString(), preset.defaultEnvKey() },
+            );
+        }
         std.process.exit(1);
     }
 

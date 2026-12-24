@@ -7,6 +7,7 @@ const md = @import("markdown.zig");
 const session = @import("session.zig");
 const hooks = @import("hooks.zig");
 const config = @import("config.zig");
+const auth = @import("auth.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -532,7 +533,8 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\  {s}Commands{s}
             \\    {s}/model [id]{s}                        Hot-swap active model (or Azure deployment)
             \\    {s}/provider [preset] [url] [model]{s}   Hot-swap provider (openrouter|opencode-go|azure-foundry|openai|ollama|custom)
-            \\    {s}/apikey <key>{s}                      Hot-swap API key at runtime
+            \\    {s}/apikey <key>{s}                      Hot-swap & persist API key (OS keychain / auth.json)
+            \\    {s}/login [provider] [headless]{s}       Authenticate via OAuth PKCE (OpenRouter) & save key
             \\    {s}/approvals [on|off]{s}               Toggle interactive Accept/Deny tool approval cards
             \\    {s}/agents{s}                            List sibling peer processes on the bus
             \\    {s}/plugins{s}                           List loaded plugins, hooks, MCP servers, profiles
@@ -547,6 +549,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\
         , .{
             md.BOLD ++ md.FG_HEADING, md.RESET,
+            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -675,15 +678,59 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             const key_dup = try cli.dupeCfg(new_key);
             cli.agent.provider_config.api_key = key_dup;
             cli.hub.provider_config.api_key = key_dup;
-            cli.printStdout("  {s}API key updated for{s} {s}{s}{s}\n\n", .{
-                md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.preset.asString(), md.RESET,
-            });
+            const home = if (cli.env) |e| e.get("HOME") else null;
+            if (auth.saveApiKey(cli.gpa, cli.io, home, cli.agent.provider_config.preset.asString(), key_dup)) |backend| {
+                cli.printStdout("  {s}API key updated for{s} {s}{s}{s} {s}(saved to {s}){s}\n\n", .{
+                    md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.preset.asString(), md.RESET, md.FG_DIM, backend.label(), md.RESET,
+                });
+            } else |_| {
+                cli.printStdout("  {s}API key updated in memory for{s} {s}{s}{s}\n\n", .{
+                    md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.preset.asString(), md.RESET,
+                });
+            }
         } else {
             const status_s = if (cli.agent.provider_config.api_key.len > 0) "configured" else "not set";
             cli.printStdout("  {s}API key ({s}):{s} {s}\n\n", .{
                 md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET, status_s,
             });
         }
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/login")) {
+        var target_preset = cli.agent.provider_config.preset;
+        var headless = false;
+        while (it.next()) |arg| {
+            if (std.ascii.eqlIgnoreCase(arg, "headless") or std.ascii.eqlIgnoreCase(arg, "--headless")) {
+                headless = true;
+            } else if (types.ProviderPreset.fromString(arg)) |pr| {
+                target_preset = pr;
+            }
+        }
+        if (target_preset != .openrouter) {
+            cli.printStdout(
+                "  {s}Provider '{s}' does not expose OAuth PKCE — save its key with /apikey <key> (stored in OS keychain / auth.json).{s}\n\n",
+                .{ md.FG_DIM, target_preset.asString(), md.RESET },
+            );
+            return true;
+        }
+        const key = auth.runOpenRouterPkceLogin(cli.gpa, cli.io, headless) catch |err| {
+            cli.printStdout("  {s}✗ OAuth PKCE login failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
+            return true;
+        };
+        defer cli.gpa.free(key);
+        const key_dup = try cli.dupeCfg(key);
+        cli.agent.provider_config.preset = .openrouter;
+        cli.agent.provider_config.base_url = types.ProviderPreset.openrouter.defaultBaseUrl();
+        cli.agent.provider_config.api_key = key_dup;
+        cli.hub.provider_config = cli.agent.provider_config;
+
+        const home = if (cli.env) |e| e.get("HOME") else null;
+        const backend = auth.saveApiKey(cli.gpa, cli.io, home, "openrouter", key_dup) catch .auth_file;
+        persistGlobalSettings(cli);
+        cli.printStdout("  {s}✓ Authenticated with openrouter{s} {s}(saved to {s}){s}\n\n", .{
+            md.FG_GREEN, md.RESET, md.FG_DIM, backend.label(), md.RESET,
+        });
         return true;
     }
 
@@ -1445,7 +1492,8 @@ const SlashCmd = struct {
 const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/provider", .desc = "Hot-swap provider preset & endpoint" },
     .{ .name = "/model", .desc = "Hot-swap active model or Azure deployment" },
-    .{ .name = "/apikey", .desc = "Hot-swap API key at runtime" },
+    .{ .name = "/apikey", .desc = "Hot-swap & persist API key (keychain/auth.json)" },
+    .{ .name = "/login", .desc = "Authenticate via OAuth PKCE (OpenRouter)" },
     .{ .name = "/approvals", .desc = "Toggle Accept/Deny tool approval cards" },
     .{ .name = "/agents", .desc = "List sibling peer processes on the bus" },
     .{ .name = "/plugins", .desc = "List loaded plugins, hooks & MCP servers" },
@@ -1502,12 +1550,26 @@ fn applyProviderHotSwap(
         return;
     }
 
+    const home = if (cli.env) |e| e.get("HOME") else null;
     const resolved_model = model_arg orelse (if (cli.env) |e| preset.resolveModelFromEnv(e) else preset.defaultModel());
-    const resolved_key = key_arg orelse (if (cli.env) |e| preset.resolveApiKeyFromEnv(e) else "");
+    const env_key = if (cli.env) |e| preset.resolveApiKeyFromEnv(e) else "";
+    var loaded_cred: ?auth.LoadedCredential = null;
+    defer if (loaded_cred) |*lc| lc.deinit(cli.gpa);
+    const resolved_key: []const u8 = key_arg orelse blk: {
+        if (env_key.len > 0) break :blk env_key;
+        if (auth.loadApiKey(cli.gpa, cli.io, home, preset.asString())) |lc| {
+            loaded_cred = lc;
+            break :blk loaded_cred.?.key;
+        }
+        break :blk "";
+    };
 
     const url_dup = try cli.dupeCfg(resolved_url);
     const model_dup = try cli.dupeCfg(resolved_model);
     const key_dup = try cli.dupeCfg(resolved_key);
+    if (key_arg != null and key_dup.len > 0) {
+        _ = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch {};
+    }
 
     cli.agent.provider_config.preset = preset;
     cli.agent.provider_config.base_url = url_dup;
