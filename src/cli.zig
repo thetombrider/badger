@@ -2495,7 +2495,13 @@ fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
                         if (cli.is_tty and !cli.json_mode) {
                             cli.printStdout("  {s}● attached @mcp:{s}:{s}{s}\n", .{ md.FG_DIM, srv_name, uri, md.RESET });
                         }
-                    } else |_| {}
+                    } else |err| {
+                        if (!cli.json_mode) {
+                            cli.printStderr("  {s}✗ failed to attach @mcp:{s}:{s}: {s}{s}\n", .{
+                                md.FG_RED, srv_name, uri, @errorName(err), md.RESET,
+                            });
+                        }
+                    }
                 }
                 continue;
             }
