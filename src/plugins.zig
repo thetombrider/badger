@@ -208,25 +208,27 @@ pub const RpcPluginProcess = struct {
     fn readUntilResponseUnlocked(self: *RpcPluginProcess, expected_id: u64) anyerror![]u8 {
         const c = self.child orelse return error.PluginNotRunning;
         const stdout_f = c.stdout orelse return error.PluginNotRunning;
+        const fd = stdout_f.handle;
 
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
 
-        var byte_buf: [1]u8 = undefined;
-        var freader = stdout_f.reader(self.io, &byte_buf);
-
+        const rpc_timeout_ms: i32 = 30_000;
         var attempts: usize = 0;
         while (attempts < 4096) : (attempts += 1) {
             line.clearRetainingCapacity();
             var saw_eof = false;
             while (true) {
-                const b = freader.interface.takeByte() catch |err| switch (err) {
-                    error.EndOfStream => {
-                        saw_eof = true;
-                        break;
-                    },
-                    else => return err,
-                };
+                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                const ready = std.posix.poll(&pfd, rpc_timeout_ms) catch return error.PluginTimeout;
+                if (ready == 0) return error.PluginTimeout;
+                var byte_buf: [1]u8 = undefined;
+                const n = std.posix.read(fd, &byte_buf) catch return error.PluginClosed;
+                if (n == 0) {
+                    saw_eof = true;
+                    break;
+                }
+                const b = byte_buf[0];
                 if (b == '\n') break;
                 if (b != '\r') try line.append(self.gpa, b);
             }
