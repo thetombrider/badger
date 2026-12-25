@@ -93,6 +93,45 @@ pub const Header = struct {
     value: []const u8,
 };
 
+// Chat models from https://opencode.ai/inference/go/v1/models (2026-12-25).
+// The first entry is the preset default.
+pub const opencode_go_models = [_][]const u8{
+    "kimi-k3",
+    "beam-contributor",
+    "claude-haiku-5-5",
+    "deepseek-v4-pro",
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-fast",
+    "gemini-4-argon",
+    "glm-5.3",
+    "glm-5.3-fast",
+    "glm-5.3-flash",
+    "glm-5.4",
+    "gpt-5.6-luna",
+    "gpt-6-luna",
+    "grok-4.7",
+    "hy4",
+    "hy4-flash",
+    "iceman-contributor-free",
+    "kimi-k3.1-pro",
+    "kimi-k3.1-pro-fast",
+    "kimi-k3.2-flash",
+    "longcat-2.5",
+    "mimo-v2.6-flash",
+    "mimo-v2.6-pro",
+    "minimax-m3",
+    "minimax-m3.1-flash",
+    "minimax-m4",
+    "muse-ember-1.1",
+    "qwen3.7-plus",
+    "qwen3.8-flash",
+    "qwen3.8-max",
+    "qwen4-max",
+    "step-5",
+    "subq-savant-1.4",
+    "subq-savant-1.5",
+};
+
 pub const ProviderPreset = enum {
     openrouter,
     opencode_go,
@@ -130,7 +169,7 @@ pub const ProviderPreset = enum {
     pub fn defaultModel(self: ProviderPreset) []const u8 {
         return switch (self) {
             .openrouter => "anthropic/claude-sonnet-4.5",
-            .opencode_go => "kimi-k2.5",
+            .opencode_go => opencode_go_models[0],
             .azure_foundry => "gpt-4o",
             .openai => "gpt-4o",
             .ollama => "qwen2.5-coder:14b",

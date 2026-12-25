@@ -540,8 +540,8 @@ test "chatCompletionsUrl handles OpenCode Go and Azure AI Foundry deployment URL
 
     const url1 = try chatCompletionsUrl(gpa, .{
         .preset = .opencode_go,
-        .base_url = "https://opencode.ai/inference/go/openai/v1",
-        .model = "kimi-k2.5",
+        .base_url = types.ProviderPreset.opencode_go.defaultBaseUrl(),
+        .model = types.ProviderPreset.opencode_go.defaultModel(),
     });
     defer gpa.free(url1);
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1/chat/completions", url1);

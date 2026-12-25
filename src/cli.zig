@@ -1549,8 +1549,6 @@ fn renderInlinePrompt(cli: *CliContext, text: []const u8, cursor: usize) void {
 }
 
 fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) void {
-    clearInlinePromptLocked(cli);
-
     const cols = termCols();
     const tok_str = formatTokens(cli.gpa, cli.agent.usage.total_tokens);
     defer cli.gpa.free(tok_str);
@@ -1609,6 +1607,11 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
 
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
+    // Send the erase with the replacement frame so the terminal isn't left blank while we build it.
+    if (cli.prompt_active) {
+        var erase_buf: [32]u8 = undefined;
+        aw.writer.writeAll(inlinePromptErase(&erase_buf, cli.prompt_cursor_row)) catch return;
+    }
     var card_rows: usize = 0;
 
     // Persistent plugin widgets (Tier 1) rendered above the composer when no autocomplete menu is open
@@ -1718,15 +1721,16 @@ fn clearInlinePrompt(cli: *CliContext) void {
     clearInlinePromptLocked(cli);
 }
 
+fn inlinePromptErase(buf: []u8, cursor_row: usize) []const u8 {
+    const erase = "\r\x1b[J";
+    if (cursor_row == 0) return erase;
+    return std.fmt.bufPrint(buf, "\x1b[{d}A" ++ erase, .{cursor_row}) catch erase;
+}
+
 fn clearInlinePromptLocked(cli: *CliContext) void {
     if (!cli.prompt_active) return;
-    if (cli.prompt_cursor_row > 0) {
-        var buf: [32]u8 = undefined;
-        const seq = std.fmt.bufPrint(&buf, "\x1b[{d}A\r\x1b[J", .{cli.prompt_cursor_row}) catch "\r\x1b[J";
-        CliContext.writeStdoutUnlocked(seq, cli.io);
-    } else {
-        CliContext.writeStdoutUnlocked("\r\x1b[J", cli.io);
-    }
+    var erase_buf: [32]u8 = undefined;
+    CliContext.writeStdoutUnlocked(inlinePromptErase(&erase_buf, cli.prompt_cursor_row), cli.io);
     cli.prompt_active = false;
     cli.prompt_cursor_row = 0;
     cli.prompt_text = "";
@@ -2090,12 +2094,21 @@ const PickerItem = struct {
     active: bool = false,
 };
 
+const picker_max_visible_rows = 10;
+
+fn pickerFirstVisible(item_count: usize, selected: usize) usize {
+    const visible_count = @min(item_count, picker_max_visible_rows);
+    return @min(selected -| (visible_count / 2), item_count - visible_count);
+}
+
 fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerItem, selected: usize, redraw: bool) void {
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
 
-    // Card (2 + items.len lines) + composer (1 line) + footer (1 line, no trailing \n) -> items.len + 3 rows up
-    const up_rows = items.len + 3;
+    const visible_count = @min(items.len, picker_max_visible_rows);
+    const first = pickerFirstVisible(items.len, selected);
+    // Header, card bottom, and instructions each add one row above the footer.
+    const up_rows = visible_count + 3;
     if (redraw) {
         var seq_buf: [32]u8 = undefined;
         const seq = std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{up_rows}) catch "\r\x1b[J";
@@ -2112,7 +2125,7 @@ fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerIt
     while (r_i < rule_len) : (r_i += 1) aw.writer.writeAll("─") catch {};
     aw.writer.print("{s}\n", .{md.RESET}) catch {};
 
-    for (items, 0..) |item, idx| {
+    for (items[first..][0..visible_count], first..) |item, idx| {
         const is_sel = (idx == selected);
         const dot = if (item.active) "●" else " ";
         const pad_len = if (item.label.len < 16) 16 - item.label.len else 1;
@@ -2138,13 +2151,15 @@ fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerIt
     aw.writer.print(
         "  {s}╰──────────────────────────────────────────────────────────{s}\n" ++
             "  {s}┃{s} {s}↑/↓ to choose · Enter to switch · Esc to cancel{s}\n" ++
-            "  {s}{s} · {s}{s}",
+            "  {s}{s} · {s}",
         .{
             md.FG_ACCENT, md.RESET,
             md.FG_ACCENT, md.RESET, md.FG_DIM, md.RESET,
-            md.FG_DIM, cli.agent.name, cli.agent.provider_config.preset.asString(), md.RESET,
+            md.FG_DIM, cli.agent.name, cli.agent.provider_config.preset.asString(),
         },
     ) catch return;
+    if (items.len > visible_count) aw.writer.print(" · {d}/{d}", .{ selected + 1, items.len }) catch return;
+    aw.writer.writeAll(md.RESET) catch return;
 
     CliContext.writeStdoutUnlocked(aw.written(), cli.io);
 }
@@ -2217,7 +2232,7 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
     // Clear the picker card + composer cleanly
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
-    const up_rows = items.len + 3;
+    const up_rows = @min(items.len, picker_max_visible_rows) + 3;
     var seq_buf: [32]u8 = undefined;
     const seq = std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{up_rows}) catch "\r\x1b[J";
     CliContext.writeStdoutUnlocked(seq, cli.io);
@@ -2272,12 +2287,7 @@ fn runModelPicker(cli: *CliContext) !void {
             "google/gemini-2.5-pro",
             "deepseek/deepseek-r1",
         },
-        .opencode_go => &.{
-            "kimi-k2.5",
-            "glm-5",
-            "minimax-m2.5",
-            "qwen3-coder",
-        },
+        .opencode_go => &types.opencode_go_models,
         .azure_foundry => &.{
             "gpt-4o",
             "gpt-4.1",
@@ -2333,6 +2343,17 @@ fn runModelPicker(cli: *CliContext) !void {
 
     if (promptPickerCardTty(cli, title, items_list.items, initial_idx)) |sel| {
         try applyModelHotSwap(cli, items_list.items[sel].label);
+    }
+}
+
+test "picker viewport keeps each selected item on screen" {
+    try std.testing.expectEqual(@as(usize, 0), pickerFirstVisible(5, 4));
+    const count = types.opencode_go_models.len;
+    try std.testing.expectEqual(@as(usize, 0), pickerFirstVisible(count, 0));
+    try std.testing.expectEqual(count - picker_max_visible_rows, pickerFirstVisible(count, count - 1));
+    for (0..count) |selected| {
+        const first = pickerFirstVisible(count, selected);
+        try std.testing.expect(first <= selected and selected < first + picker_max_visible_rows);
     }
 }
 
