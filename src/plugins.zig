@@ -691,8 +691,8 @@ pub const PluginManager = struct {
             });
         }
 
-        // Skip registering static manifest features if this plugin is disabled at load time
-        if (record_plugin and disabled) return;
+        // Skip registering static manifest features if this plugin is disabled or failed RPC initialization
+        if (record_plugin and (disabled or init_failed)) return;
 
         try self.registerManifestFeatures(root, name_str, hook_reg, mcp_mgr);
     }
