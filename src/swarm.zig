@@ -102,6 +102,7 @@ pub const SpawnOptions = struct {
     task: ?[]const u8 = null,
     spawner: []const u8 = "cli",
     pane_mode: bool = false,
+    use_worktree: bool = true,
     skills: []const []const u8 = &.{},
     system_prompt: ?[]const u8 = null,
     json_output: bool = false,
@@ -121,6 +122,9 @@ pub fn cmdSpawn(
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
 
+    var wt_info: ?hub_mod.WorktreeInfo = null;
+    defer if (wt_info) |*w| w.deinit(gpa);
+
     if (opts.pane_mode) {
         // Launch interactive pane/window via existing hub strategy
         try hub.spawnPeerProcess(
@@ -129,13 +133,29 @@ pub fn cmdSpawn(
             opts.task orelse "",
             hub.provider_config.model,
             opts.system_prompt,
+            opts.use_worktree,
         );
     } else {
+        const base_cwd = if (hub.cwd.len > 0) hub.cwd else ".";
+        if (opts.use_worktree) {
+            wt_info = hub_mod.createPeerWorktree(gpa, io, base_cwd, hub.session_id, opts.name);
+        }
+        if (wt_info) |w| {
+            try hub.setPeerWorktreeMeta(opts.name, hub.provider_config.model, .running, w.path, w.branch);
+        }
+
+        const abs_bus_owned: ?[]u8 = if (wt_info != null and hub.bus_dir.len > 0 and hub.bus_dir[0] != '/')
+            Io.Dir.cwd().realPathFileAlloc(io, hub.bus_dir, gpa) catch null
+        else
+            null;
+        defer if (abs_bus_owned) |ab| gpa.free(ab);
+        const bus_arg = abs_bus_owned orelse hub.bus_dir;
+
         // Detached headless swarm worker (`badger peer ...`)
         try argv.append(gpa, hub.self_exe);
         try argv.append(gpa, "peer");
         try argv.append(gpa, "--bus");
-        try argv.append(gpa, hub.bus_dir);
+        try argv.append(gpa, bus_arg);
         if (hub.session_id.len > 0) {
             try argv.append(gpa, "--session");
             try argv.append(gpa, hub.session_id);
@@ -171,6 +191,7 @@ pub fn cmdSpawn(
 
         _ = try std.process.spawn(io, .{
             .argv = argv.items,
+            .cwd = if (wt_info) |w| .{ .path = w.path } else .inherit,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -180,6 +201,10 @@ pub fn cmdSpawn(
     // Wait briefly (up to 1s) for the peer to register its PID in peers/<name>.json
     var peer_pid: i64 = 0;
     var peer_status: []const u8 = "starting";
+    var peer_wt: ?[]u8 = null;
+    defer if (peer_wt) |w| gpa.free(w);
+    var peer_br: ?[]u8 = null;
+    defer if (peer_br) |b| gpa.free(b);
     var attempts: usize = 0;
     while (attempts < 20) : (attempts += 1) {
         var peers = hub.listPeers() catch break;
@@ -189,9 +214,11 @@ pub fn cmdSpawn(
         }
         var found = false;
         for (peers.items) |p| {
-            if (std.mem.eql(u8, p.name, opts.name)) {
+            if (std.mem.eql(u8, p.name, opts.name) and p.pid > 0) {
                 peer_pid = p.pid;
                 peer_status = p.status.asString();
+                if (p.worktree) |w| peer_wt = gpa.dupe(u8, w) catch null;
+                if (p.branch) |b| peer_br = gpa.dupe(u8, b) catch null;
                 found = true;
                 break;
             }
@@ -199,6 +226,9 @@ pub fn cmdSpawn(
         if (found) break;
         Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(50), .clock = .awake }, io) catch {};
     }
+
+    const out_wt = peer_wt orelse (if (wt_info) |w| w.path else null);
+    const out_br = peer_br orelse (if (wt_info) |w| w.branch else null);
 
     if (opts.json_output) {
         var aw: Io.Writer.Allocating = .init(gpa);
@@ -217,15 +247,30 @@ pub fn cmdSpawn(
         try jw.write(peer_status);
         try jw.objectField("model");
         try jw.write(hub.provider_config.model);
+        if (out_wt) |w| {
+            try jw.objectField("worktree");
+            try jw.write(w);
+        }
+        if (out_br) |b| {
+            try jw.objectField("branch");
+            try jw.write(b);
+        }
         try jw.endObject();
         try aw.writer.writeByte('\n');
         Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
     } else {
-        const line = try std.fmt.allocPrint(
-            gpa,
-            "spawned {s} (pid {d}, status={s}, session={s})\n",
-            .{ opts.name, peer_pid, peer_status, hub.session_id },
-        );
+        const line = if (out_br) |b|
+            try std.fmt.allocPrint(
+                gpa,
+                "spawned {s} (pid {d}, status={s}, session={s}, branch={s})\n",
+                .{ opts.name, peer_pid, peer_status, hub.session_id, b },
+            )
+        else
+            try std.fmt.allocPrint(
+                gpa,
+                "spawned {s} (pid {d}, status={s}, session={s})\n",
+                .{ opts.name, peer_pid, peer_status, hub.session_id },
+            );
         defer gpa.free(line);
         Io.File.stdout().writeStreamingAll(io, line) catch {};
     }
@@ -307,6 +352,14 @@ pub fn cmdLs(
             try jw.write(p.model);
             try jw.objectField("unread");
             try jw.write(p.unread);
+            if (p.worktree) |w| {
+                try jw.objectField("worktree");
+                try jw.write(w);
+            }
+            if (p.branch) |b| {
+                try jw.objectField("branch");
+                try jw.write(b);
+            }
             try jw.endObject();
         }
         try jw.endArray();
@@ -320,11 +373,18 @@ pub fn cmdLs(
         }
         for (peers.items) |p| {
             const alive_s = if (isPidAlive(p.pid)) "alive" else "exited";
-            const line = try std.fmt.allocPrint(
-                gpa,
-                "{s}\tpid={d}\t{s}\t{s}\tunread={d}\t{s}\n",
-                .{ p.name, p.pid, p.status.asString(), alive_s, p.unread, p.model },
-            );
+            const line = if (p.branch) |b|
+                try std.fmt.allocPrint(
+                    gpa,
+                    "{s}\tpid={d}\t{s}\t{s}\tunread={d}\t{s}\tbranch={s}\n",
+                    .{ p.name, p.pid, p.status.asString(), alive_s, p.unread, p.model, b },
+                )
+            else
+                try std.fmt.allocPrint(
+                    gpa,
+                    "{s}\tpid={d}\t{s}\t{s}\tunread={d}\t{s}\n",
+                    .{ p.name, p.pid, p.status.asString(), alive_s, p.unread, p.model },
+                );
             defer gpa.free(line);
             Io.File.stdout().writeStreamingAll(io, line) catch {};
         }
@@ -489,10 +549,12 @@ pub fn cmdStop(
     io: Io,
     hub: *hub_mod.AgentHub,
     target: ?[]const u8,
+    clean_worktrees: bool,
     json_output: bool,
 ) !void {
     const stop_all = target == null or std.ascii.eqlIgnoreCase(target.?, "all") or std.mem.eql(u8, target.?, "*");
     var stopped: usize = 0;
+    var cleaned: usize = 0;
 
     if (stop_all) {
         hub.signalShutdown();
@@ -511,6 +573,12 @@ pub fn cmdStop(
             stopped += 1;
         }
         hub.setPeerStatus(p.name, p.model, .done);
+        if (clean_worktrees) {
+            if (p.worktree) |wt| {
+                hub_mod.removePeerWorktree(gpa, io, wt);
+                cleaned += 1;
+            }
+        }
     }
 
     if (json_output) {
@@ -524,14 +592,18 @@ pub fn cmdStop(
         try jw.write(if (stop_all) "all" else target.?);
         try jw.objectField("stopped");
         try jw.write(stopped);
+        if (clean_worktrees) {
+            try jw.objectField("cleaned_worktrees");
+            try jw.write(cleaned);
+        }
         try jw.endObject();
         try aw.writer.writeByte('\n');
         Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
     } else {
         const line = try std.fmt.allocPrint(
             gpa,
-            "stopped {d} peer process(es) ({s})\n",
-            .{ stopped, if (stop_all) "all" else target.? },
+            "stopped {d} peer process(es) ({s}){s}\n",
+            .{ stopped, if (stop_all) "all" else target.?, if (clean_worktrees) ", worktrees cleaned" else "" },
         );
         defer gpa.free(line);
         Io.File.stdout().writeStreamingAll(io, line) catch {};

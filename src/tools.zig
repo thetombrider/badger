@@ -63,7 +63,7 @@ pub const peer_tool_defs: []const types.ToolDef = &.{
         .name = "spawn_agent",
         .description = "Spawn a sibling peer agent that runs concurrently and can exchange messages with you and other peers.",
         .parameters_json =
-        \\{"type":"object","properties":{"name":{"type":"string","description":"Unique peer name (e.g. 'reviewer', 'tester')"},"task":{"type":"string","description":"Initial task or objective for the peer"},"model":{"type":"string","description":"Optional model override"},"profile":{"type":"string","description":"Optional plugin peer_profile name"},"system_prompt":{"type":"string","description":"Optional custom system prompt"}},"required":["name","task"]}
+        \\{"type":"object","properties":{"name":{"type":"string","description":"Unique peer name (e.g. 'reviewer', 'tester')"},"task":{"type":"string","description":"Initial task or objective for the peer"},"model":{"type":"string","description":"Optional model override"},"profile":{"type":"string","description":"Optional plugin peer_profile name"},"system_prompt":{"type":"string","description":"Optional custom system prompt"},"worktree":{"type":"boolean","description":"Optional: run peer in an isolated git worktree (default false)"}},"required":["name","task"]}
         ,
     },
     .{

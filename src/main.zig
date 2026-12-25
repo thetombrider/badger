@@ -38,6 +38,8 @@ const ParsedArgs = struct {
     stream_json: bool = false,
     headless: bool = false,
     pane_mode: bool = false,
+    shared_workspace: bool = false,
+    clean_worktrees: bool = false,
     follow: bool = false,
     wait_ms: u32 = 0,
     timeout_ms: u32 = 30_000,
@@ -126,6 +128,18 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
         }
         if (std.mem.eql(u8, arg, "--pane")) {
             out.pane_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--shared") or std.mem.eql(u8, arg, "--no-worktree")) {
+            out.shared_workspace = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--worktree")) {
+            out.shared_workspace = false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--clean")) {
+            out.clean_worktrees = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--follow") or std.mem.eql(u8, arg, "-f")) {
@@ -271,12 +285,12 @@ fn printHelp(io: Io) void {
         \\Usage:
         \\  badger [options] ["<prompt>"]          Start interactive native-scrollback session
         \\  badger ask [options] ["<prompt>"|-]    Run one non-interactive request (supports stdin, --json, --stream-json)
-        \\  badger spawn <name> [options]          Spawn a sibling peer worker (headless by default, --pane for terminal)
+        \\  badger spawn <name> [options]          Spawn a sibling peer (isolated git worktree by default; --shared to opt out)
         \\  badger send <peer|all> ["<msg>"|-]     Send a message to a running peer (or broadcast to all)
         \\  badger read [--as <p>] [--follow]      Read room or peer inbox messages (--wait-ms, --json)
-        \\  badger ls [--json]                     List live peers, PIDs, statuses, and unread counts
+        \\  badger ls [--json]                     List live peers, PIDs, statuses, worktrees, and unread counts
         \\  badger wait <peer|all> [--until done]  Block until peer(s) become idle/done (--timeout-ms)
-        \\  badger stop [peer|all]                 Gracefully stop a peer or shut down the swarm
+        \\  badger stop [peer|all] [--clean]       Stop peer(s) / swarm (--clean removes git worktrees)
         \\  badger skills [--json]                 List discovered SKILL.md Agent Skills
         \\  badger sessions [--json]               List saved sessions in this workspace
         \\  badger login [provider] [--headless]   Authenticate via OAuth PKCE (OpenRouter) & save to keychain
@@ -516,7 +530,7 @@ pub fn main(init: std.process.Init) !void {
                     if (!ok) std.process.exit(124);
                 },
                 .stop => {
-                    try badger.swarm.cmdStop(gpa, io, &hub, parsed.prompt, parsed.json_output);
+                    try badger.swarm.cmdStop(gpa, io, &hub, parsed.prompt, parsed.clean_worktrees, parsed.json_output);
                 },
                 else => unreachable,
             }
@@ -668,6 +682,7 @@ pub fn main(init: std.process.Init) !void {
             .task = parsed.task,
             .spawner = parsed.from_name orelse parsed.spawner_name orelse "cli",
             .pane_mode = parsed.pane_mode,
+            .use_worktree = !parsed.shared_workspace,
             .skills = parsed.skillsSlice(),
             .system_prompt = parsed.system_prompt,
             .json_output = parsed.json_output,

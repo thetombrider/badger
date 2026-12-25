@@ -47,12 +47,102 @@ pub const PeerInfo = struct {
     model: []u8,
     status: PeerStatus,
     unread: usize,
+    worktree: ?[]u8 = null,
+    branch: ?[]u8 = null,
 
     pub fn deinit(self: *PeerInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         gpa.free(self.model);
+        if (self.worktree) |w| gpa.free(w);
+        if (self.branch) |b| gpa.free(b);
     }
 };
+
+pub const WorktreeInfo = struct {
+    path: []u8,
+    branch: []u8,
+
+    pub fn deinit(self: *WorktreeInfo, gpa: std.mem.Allocator) void {
+        gpa.free(self.path);
+        gpa.free(self.branch);
+    }
+};
+
+/// Creates a dedicated git worktree for a sibling peer at
+/// `<repo>/.badger/sessions/<session_id>/worktrees/<peer_name>` on branch `badger/<session_id>/<peer_name>`.
+/// Returns `null` if the current directory is not a git repository or git worktree creation fails.
+pub fn createPeerWorktree(
+    gpa: std.mem.Allocator,
+    io: Io,
+    base_cwd: []const u8,
+    session_id: []const u8,
+    peer_name: []const u8,
+) ?WorktreeInfo {
+    const sid = if (session_id.len > 0) session_id else "swarm";
+    const wt_parent = std.fmt.allocPrint(gpa, "{s}/.badger/sessions/{s}/worktrees", .{ base_cwd, sid }) catch return null;
+    defer gpa.free(wt_parent);
+    Io.Dir.cwd().createDirPath(io, wt_parent) catch return null;
+
+    const wt_path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ wt_parent, peer_name }) catch return null;
+    errdefer gpa.free(wt_path);
+    const branch = std.fmt.allocPrint(gpa, "badger/{s}/{s}", .{ sid, peer_name }) catch return null;
+    errdefer gpa.free(branch);
+
+    // If worktree path already exists, reuse it
+    if (Io.Dir.cwd().openDir(io, wt_path, .{})) |d| {
+        d.close(io);
+        return .{ .path = wt_path, .branch = branch };
+    } else |_| {}
+
+    const res = std.process.run(gpa, io, .{
+        .argv = &.{ "git", "worktree", "add", "-b", branch, wt_path, "HEAD" },
+    }) catch {
+        gpa.free(wt_path);
+        gpa.free(branch);
+        return null;
+    };
+    defer {
+        gpa.free(res.stdout);
+        gpa.free(res.stderr);
+    }
+    const ok = switch (res.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) {
+        // Retry without `-b` in case branch already exists
+        const res2 = std.process.run(gpa, io, .{
+            .argv = &.{ "git", "worktree", "add", wt_path, branch },
+        }) catch {
+            gpa.free(wt_path);
+            gpa.free(branch);
+            return null;
+        };
+        defer {
+            gpa.free(res2.stdout);
+            gpa.free(res2.stderr);
+        }
+        const ok2 = switch (res2.term) {
+            .exited => |c| c == 0,
+            else => false,
+        };
+        if (!ok2) {
+            gpa.free(wt_path);
+            gpa.free(branch);
+            return null;
+        }
+    }
+    return .{ .path = wt_path, .branch = branch };
+}
+
+pub fn removePeerWorktree(gpa: std.mem.Allocator, io: Io, wt_path: []const u8) void {
+    if (std.process.run(gpa, io, .{
+        .argv = &.{ "git", "worktree", "remove", "--force", wt_path },
+    })) |res| {
+        gpa.free(res.stdout);
+        gpa.free(res.stderr);
+    } else |_| {}
+}
 
 pub const BusEvent = struct {
     kind: []u8, // "spawn" | "tool" | "msg" | "status"
@@ -382,6 +472,29 @@ pub const AgentHub = struct {
     }
 
     fn writePeerMeta(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus) !void {
+        const path = try std.fmt.allocPrint(self.gpa, "{s}/peers/{s}.json", .{ self.bus_dir, name });
+        defer self.gpa.free(path);
+
+        // Preserve any existing worktree/branch metadata recorded when the peer was spawned
+        var existing_wt: ?[]u8 = null;
+        defer if (existing_wt) |w| self.gpa.free(w);
+        var existing_br: ?[]u8 = null;
+        defer if (existing_br) |b| self.gpa.free(b);
+        if (Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(16 * 1024))) |raw| {
+            defer self.gpa.free(raw);
+            if (std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (getJsonStr(parsed.value.object, "worktree")) |w| {
+                        existing_wt = self.gpa.dupe(u8, w) catch null;
+                    }
+                    if (getJsonStr(parsed.value.object, "branch")) |b| {
+                        existing_br = self.gpa.dupe(u8, b) catch null;
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+
         var aw: Io.Writer.Allocating = .init(self.gpa);
         defer aw.deinit();
         var jw: std.json.Stringify = .{ .writer = &aw.writer };
@@ -394,6 +507,40 @@ pub const AgentHub = struct {
         try jw.write(model);
         try jw.objectField("status");
         try jw.write(status.asString());
+        if (existing_wt) |w| {
+            try jw.objectField("worktree");
+            try jw.write(w);
+        }
+        if (existing_br) |b| {
+            try jw.objectField("branch");
+            try jw.write(b);
+        }
+        try jw.endObject();
+
+        try writeFileAtomic(self.gpa, self.io, path, aw.written());
+    }
+
+    pub fn setPeerWorktreeMeta(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus, worktree: []const u8, branch: []const u8) !void {
+        const inbox_dir = try std.fmt.allocPrint(self.gpa, "{s}/inbox/{s}", .{ self.bus_dir, name });
+        defer self.gpa.free(inbox_dir);
+        try Io.Dir.cwd().createDirPath(self.io, inbox_dir);
+
+        var aw: Io.Writer.Allocating = .init(self.gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(name);
+        try jw.objectField("pid");
+        try jw.write(@as(i64, 0));
+        try jw.objectField("model");
+        try jw.write(model);
+        try jw.objectField("status");
+        try jw.write(status.asString());
+        try jw.objectField("worktree");
+        try jw.write(worktree);
+        try jw.objectField("branch");
+        try jw.write(branch);
         try jw.endObject();
 
         const path = try std.fmt.allocPrint(self.gpa, "{s}/peers/{s}.json", .{ self.bus_dir, name });
@@ -408,6 +555,7 @@ pub const AgentHub = struct {
         task: []const u8,
         model_override: ?[]const u8,
         system_prompt_override: ?[]const u8,
+        use_worktree: bool,
     ) !void {
         // Validate peer name (safe filename characters)
         if (peer_name.len == 0 or peer_name.len > 48) return error.InvalidPeerName;
@@ -427,9 +575,28 @@ pub const AgentHub = struct {
             if (std.mem.eql(u8, p.name, peer_name)) return error.PeerAlreadyExists;
         }
 
+        // Optional git worktree isolation
+        const base_cwd = if (self.cwd.len > 0) self.cwd else ".";
+        var wt_info: ?WorktreeInfo = if (use_worktree)
+            createPeerWorktree(self.gpa, self.io, base_cwd, self.session_id, peer_name)
+        else
+            null;
+        defer if (wt_info) |*w| w.deinit(self.gpa);
+
         // Pre-create inbox & placeholder metadata so immediate send_message works before child finishes startup
         const model = model_override orelse self.provider_config.model;
-        try self.registerPeer(peer_name, model, .running);
+        if (wt_info) |w| {
+            try self.setPeerWorktreeMeta(peer_name, model, .running, w.path, w.branch);
+        } else {
+            try self.registerPeer(peer_name, model, .running);
+        }
+
+        const abs_bus_owned: ?[]u8 = if (wt_info != null and self.bus_dir.len > 0 and self.bus_dir[0] != '/')
+            Io.Dir.cwd().realPathFileAlloc(self.io, self.bus_dir, self.gpa) catch null
+        else
+            null;
+        defer if (abs_bus_owned) |ab| self.gpa.free(ab);
+        const bus_arg = abs_bus_owned orelse self.bus_dir;
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.gpa);
@@ -441,7 +608,7 @@ pub const AgentHub = struct {
         );
         defer self.gpa.free(initial_prompt);
 
-        const cwd_arg = if (self.cwd.len > 0) self.cwd else ".";
+        const cwd_arg = if (wt_info) |w| w.path else base_cwd;
 
         if (self.spawn_mode != .headless) {
             var badger_args: std.ArrayList([]const u8) = .empty;
@@ -450,7 +617,7 @@ pub const AgentHub = struct {
             try badger_args.appendSlice(self.gpa, &.{
                 self.self_exe,
                 "--bus",
-                self.bus_dir,
+                bus_arg,
                 "--name",
                 peer_name,
                 "--spawner",
@@ -563,6 +730,7 @@ pub const AgentHub = struct {
 
         const child = try std.process.spawn(self.io, .{
             .argv = argv.items,
+            .cwd = if (wt_info) |w| .{ .path = w.path } else .inherit,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -754,12 +922,16 @@ pub const AgentHub = struct {
             const pid: i64 = if (obj.get("pid")) |pv| (if (pv == .integer) pv.integer else 0) else 0;
 
             const unread = self.countInbox(name);
+            const wt_s = getJsonStr(obj, "worktree");
+            const br_s = getJsonStr(obj, "branch");
             try out.append(self.gpa, .{
                 .name = try self.gpa.dupe(u8, name),
                 .pid = pid,
                 .model = try self.gpa.dupe(u8, model),
                 .status = PeerStatus.fromString(status_s),
                 .unread = unread,
+                .worktree = if (wt_s) |w| try self.gpa.dupe(u8, w) else null,
+                .branch = if (br_s) |b| try self.gpa.dupe(u8, b) else null,
             });
         }
 

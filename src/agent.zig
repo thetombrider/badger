@@ -427,7 +427,14 @@ pub const Agent = struct {
                 };
             }
 
-            self.hub.spawnPeerProcess(self.name, peer_name, task, model_ov, sp_ov) catch |err| {
+            const use_worktree = if (parsed.value == .object) blk: {
+                if (parsed.value.object.get("worktree")) |wv| {
+                    if (wv == .bool) break :blk wv.bool;
+                }
+                break :blk false;
+            } else false;
+
+            self.hub.spawnPeerProcess(self.name, peer_name, task, model_ov, sp_ov, use_worktree) catch |err| {
                 return .{
                     .summary = try std.fmt.allocPrint(self.gpa, "spawn_agent {s} ({s})", .{ peer_name, @errorName(err) }),
                     .output = try std.fmt.allocPrint(self.gpa, "Failed to spawn sibling peer process '{s}': {s}", .{ peer_name, @errorName(err) }),
@@ -485,7 +492,7 @@ pub fn runPeerProcess(
         };
         defer gpa.free(first_reply);
         if (hub.session_id.len > 0 and first_reply.len > 0) {
-            session.appendRoomMessage(gpa, io, hub.session_id, peer_name, spawner_name, first_reply) catch {};
+            appendRoomViaBus(gpa, io, hub.bus_dir, hub.session_id, peer_name, spawner_name, first_reply);
         }
     }
 
@@ -520,11 +527,48 @@ pub fn runPeerProcess(
         defer gpa.free(follow_reply);
         if (hub.session_id.len > 0 and follow_reply.len > 0) {
             const reply_to = if (incoming.items.len > 0) incoming.items[0].from else spawner_name;
-            session.appendRoomMessage(gpa, io, hub.session_id, peer_name, reply_to, follow_reply) catch {};
+            appendRoomViaBus(gpa, io, hub.bus_dir, hub.session_id, peer_name, reply_to, follow_reply);
         }
     }
 
     hub.setPeerStatus(peer_name, hub.provider_config.model, .done);
+}
+
+fn appendRoomViaBus(gpa: std.mem.Allocator, io: Io, bus_dir: []const u8, session_id: []const u8, from: []const u8, to: []const u8, body: []const u8) void {
+    // If bus_dir is an absolute path ending in `/bus` (e.g. peer running inside a git worktree),
+    // write directly to `<bus_dir>/../room.jsonl` so room messages land in the shared session folder.
+    if (std.mem.endsWith(u8, bus_dir, "/bus") and bus_dir.len > 4) {
+        const room_path = std.fmt.allocPrint(gpa, "{s}/room.jsonl", .{bus_dir[0 .. bus_dir.len - 4]}) catch return;
+        defer gpa.free(room_path);
+        const ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        jw.beginObject() catch return;
+        jw.objectField("ts") catch return;
+        jw.write(ts) catch return;
+        jw.objectField("from") catch return;
+        jw.write(from) catch return;
+        jw.objectField("to") catch return;
+        jw.write(to) catch return;
+        jw.objectField("body") catch return;
+        jw.write(body) catch return;
+        jw.endObject() catch return;
+        aw.writer.writeByte('\n') catch return;
+        if (Io.Dir.cwd().openFile(io, room_path, .{ .mode = .read_write })) |f| {
+            defer f.close(io);
+            const end = (f.stat(io) catch return).size;
+            f.writePositionalAll(io, aw.written(), end) catch {};
+            return;
+        } else |_| {
+            if (Io.Dir.cwd().createFile(io, room_path, .{ .truncate = false })) |f| {
+                defer f.close(io);
+                f.writeStreamingAll(io, aw.written()) catch {};
+                return;
+            } else |_| {}
+        }
+    }
+    session.appendRoomMessage(gpa, io, session_id, from, to, body) catch {};
 }
 
 fn getStr(val: std.json.Value, key: []const u8) ?[]const u8 {
