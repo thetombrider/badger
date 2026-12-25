@@ -774,6 +774,7 @@ pub fn main(init: std.process.Init) !void {
     var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
     cli_ctx.stream_json = parsed.stream_json;
     cli_ctx.env = env;
+    cli_ctx.requested_skills = parsed.skillsSlice();
     if (user_cfg.approvals) |ap| cli_ctx.approvals_enabled = ap;
     defer cli_ctx.deinit();
 

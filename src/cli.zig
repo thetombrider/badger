@@ -20,6 +20,7 @@ pub const CliContext = struct {
     owned_cfg_strings: std.ArrayList([]u8) = .empty,
     workspace_files: std.ArrayList([]u8) = .empty,
     skills: std.ArrayList(config.SkillEntry) = .empty,
+    requested_skills: []const []const u8 = &.{},
     cancel_flag: std.atomic.Value(bool) = .init(false),
     approval_active: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
@@ -390,6 +391,23 @@ fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
     for (cli.skills.items) |*sk| sk.deinit(cli.gpa);
     cli.skills.deinit(cli.gpa);
     cli.skills = next;
+
+    // Keep the agent's system prompt skill index & `--skill` bodies in sync
+    if (cli.agent.messages.items.len > 0 and cli.agent.messages.items[0].role == .system) {
+        const cur = cli.agent.messages.items[0].content;
+        const marker = "\n\n# Available Agent Skills\n";
+        const base = if (std.mem.indexOf(u8, cur, marker)) |idx| cur[0..idx] else cur;
+        const new_skills_prompt = config.buildSkillsSystemPrompt(cli.gpa, cli.skills.items, cli.requested_skills) catch null;
+        defer if (new_skills_prompt) |sp| cli.gpa.free(sp);
+
+        const updated = if (new_skills_prompt) |sp|
+            std.fmt.allocPrint(cli.gpa, "{s}\n\n{s}", .{ base, sp }) catch return
+        else
+            cli.gpa.dupe(u8, base) catch return;
+
+        cli.gpa.free(cli.agent.messages.items[0].content);
+        cli.agent.messages.items[0].content = updated;
+    }
 }
 
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
