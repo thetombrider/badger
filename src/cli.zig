@@ -21,6 +21,7 @@ pub const CliContext = struct {
     workspace_files: std.ArrayList([]u8) = .empty,
     skills: std.ArrayList(config.SkillEntry) = .empty,
     requested_skills: []const []const u8 = &.{},
+    base_system_prompt: ?[]const u8 = null,
     cancel_flag: std.atomic.Value(bool) = .init(false),
     approval_active: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
@@ -394,9 +395,11 @@ fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
 
     // Keep the agent's system prompt skill index & `--skill` bodies in sync
     if (cli.agent.messages.items.len > 0 and cli.agent.messages.items[0].role == .system) {
-        const cur = cli.agent.messages.items[0].content;
-        const marker = "\n\n# Available Agent Skills\n";
-        const base = if (std.mem.indexOf(u8, cur, marker)) |idx| cur[0..idx] else cur;
+        const base = cli.base_system_prompt orelse blk: {
+            const cur = cli.agent.messages.items[0].content;
+            const marker = "\n\n# Available Agent Skills\n";
+            break :blk if (std.mem.lastIndexOf(u8, cur, marker)) |idx| cur[0..idx] else cur;
+        };
         const new_skills_prompt = config.buildSkillsSystemPrompt(cli.gpa, cli.skills.items, cli.requested_skills) catch null;
         defer if (new_skills_prompt) |sp| cli.gpa.free(sp);
 

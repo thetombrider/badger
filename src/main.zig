@@ -639,6 +639,8 @@ pub fn main(init: std.process.Init) !void {
     const skills_prompt = badger.config.buildSkillsSystemPrompt(gpa, discovered_skills.items, parsed.skillsSlice()) catch null;
     defer if (skills_prompt) |sp| gpa.free(sp);
 
+    var base_system_prompt: ?[]u8 = null;
+    defer if (base_system_prompt) |bsp| gpa.free(bsp);
     var combined_system_prompt: ?[]u8 = null;
     defer if (combined_system_prompt) |csp| gpa.free(csp);
     if (workspace_instructions != null or skills_prompt != null) {
@@ -655,6 +657,7 @@ pub fn main(init: std.process.Init) !void {
             );
         }
         if (workspace_instructions) |wi| try sp_aw.writer.writeAll(wi);
+        base_system_prompt = try gpa.dupe(u8, sp_aw.written());
         if (skills_prompt) |skp| {
             try sp_aw.writer.writeAll("\n\n");
             try sp_aw.writer.writeAll(skp);
@@ -775,6 +778,7 @@ pub fn main(init: std.process.Init) !void {
     cli_ctx.stream_json = parsed.stream_json;
     cli_ctx.env = env;
     cli_ctx.requested_skills = parsed.skillsSlice();
+    cli_ctx.base_system_prompt = base_system_prompt orelse parsed.system_prompt;
     if (user_cfg.approvals) |ap| cli_ctx.approvals_enabled = ap;
     defer cli_ctx.deinit();
 
