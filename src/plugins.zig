@@ -573,23 +573,13 @@ pub const PluginManager = struct {
         self.applyDisabledConfig();
     }
 
-    /// Hot-reloads all plugins (shuts down RPC plugins, clears external hooks/widgets/statuses, rescans).
+    /// Hot-reloads all plugins (shuts down RPC plugins, clears external hooks/MCP/widgets/statuses, rescans).
     pub fn reload(
         self: *PluginManager,
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
         home_dir: ?[]const u8,
     ) !void {
-        // Remember user-toggled disabled plugin names across reload
-        var prev_disabled: std.ArrayList([]u8) = .empty;
-        defer {
-            for (prev_disabled.items) |n| self.gpa.free(n);
-            prev_disabled.deinit(self.gpa);
-        }
-        for (self.plugins.items) |p| {
-            if (!p.enabled) try prev_disabled.append(self.gpa, try self.gpa.dupe(u8, p.name));
-        }
-
         hook_reg.clearExternalHooks();
         mcp_mgr.clear();
         self.clearLoaded();
@@ -597,10 +587,6 @@ pub const PluginManager = struct {
         self.disabled_names.clearRetainingCapacity();
 
         try self.loadAll(hook_reg, mcp_mgr, home_dir);
-
-        for (prev_disabled.items) |name| {
-            _ = self.setPluginEnabled(name, false);
-        }
     }
 
     fn scanPluginsDir(
