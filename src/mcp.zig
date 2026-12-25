@@ -301,11 +301,11 @@ pub const McpServer = struct {
         };
         defer parsed.deinit();
 
-        if (parsed.value != .object) return self.gpa.dupe(u8, resp_json);
-        if (parsed.value.object.get("error")) |err_v| {
-            return std.json.Stringify.valueAlloc(self.gpa, err_v, .{});
+        if (parsed.value != .object) return error.McpRequestFailed;
+        if (parsed.value.object.get("error") != null) {
+            return error.McpRequestFailed;
         }
-        const result_v = parsed.value.object.get("result") orelse return self.gpa.dupe(u8, resp_json);
+        const result_v = parsed.value.object.get("result") orelse return error.McpRequestFailed;
         if (result_v == .object) {
             if (result_v.object.get("contents")) |contents_v| {
                 if (contents_v == .array) {
@@ -427,11 +427,11 @@ pub const McpServer = struct {
         };
         defer parsed.deinit();
 
-        if (parsed.value != .object) return self.gpa.dupe(u8, resp_json);
-        if (parsed.value.object.get("error")) |err_v| {
-            return std.json.Stringify.valueAlloc(self.gpa, err_v, .{});
+        if (parsed.value != .object) return error.McpRequestFailed;
+        if (parsed.value.object.get("error") != null) {
+            return error.McpRequestFailed;
         }
-        const result_v = parsed.value.object.get("result") orelse return self.gpa.dupe(u8, resp_json);
+        const result_v = parsed.value.object.get("result") orelse return error.McpRequestFailed;
         if (result_v == .object) {
             if (result_v.object.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
