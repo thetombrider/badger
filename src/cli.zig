@@ -764,22 +764,38 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         if (cli.hub.mcp_mgr.tools.items.len > 0) {
             cli.printStdout("  {s}Tools ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.tools.items.len, md.RESET });
             for (cli.hub.mcp_mgr.tools.items) |t| {
-                cli.printStdout("    {s}{s}{s} {s}— {s}{s}\n", .{ md.FG_HEADING, t.exposed_name, md.RESET, md.FG_DIM, t.description, md.RESET });
+                const tn = sanitizeTerminalAlloc(cli.gpa, t.exposed_name) catch continue;
+                defer cli.gpa.free(tn);
+                const td = sanitizeTerminalAlloc(cli.gpa, t.description) catch continue;
+                defer cli.gpa.free(td);
+                cli.printStdout("    {s}{s}{s} {s}— {s}{s}\n", .{ md.FG_HEADING, tn, md.RESET, md.FG_DIM, td, md.RESET });
             }
         }
         if (cli.hub.mcp_mgr.resources.items.len > 0) {
             cli.printStdout("  {s}Resources ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.resources.items.len, md.RESET });
             for (cli.hub.mcp_mgr.resources.items) |r| {
+                const rs = sanitizeTerminalAlloc(cli.gpa, r.server_name) catch continue;
+                defer cli.gpa.free(rs);
+                const ru = sanitizeTerminalAlloc(cli.gpa, r.uri) catch continue;
+                defer cli.gpa.free(ru);
+                const rd = sanitizeTerminalAlloc(cli.gpa, if (r.description.len > 0) r.description else r.name) catch continue;
+                defer cli.gpa.free(rd);
                 cli.printStdout("    {s}@mcp:{s}:{s}{s} {s}— {s}{s}\n", .{
-                    md.FG_LINK, r.server_name, r.uri, md.RESET, md.FG_DIM, if (r.description.len > 0) r.description else r.name, md.RESET,
+                    md.FG_LINK, rs, ru, md.RESET, md.FG_DIM, rd, md.RESET,
                 });
             }
         }
         if (cli.hub.mcp_mgr.prompts.items.len > 0) {
             cli.printStdout("  {s}Prompts ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.prompts.items.len, md.RESET });
             for (cli.hub.mcp_mgr.prompts.items) |p| {
+                const ps = sanitizeTerminalAlloc(cli.gpa, p.server_name) catch continue;
+                defer cli.gpa.free(ps);
+                const pn = sanitizeTerminalAlloc(cli.gpa, p.name) catch continue;
+                defer cli.gpa.free(pn);
+                const pd = sanitizeTerminalAlloc(cli.gpa, p.description) catch continue;
+                defer cli.gpa.free(pd);
                 cli.printStdout("    {s}/mcp:{s}:{s}{s} {s}— {s}{s}\n", .{
-                    md.FG_LINK, p.server_name, p.name, md.RESET, md.FG_DIM, p.description, md.RESET,
+                    md.FG_LINK, ps, pn, md.RESET, md.FG_DIM, pd, md.RESET,
                 });
             }
         }
@@ -2346,6 +2362,43 @@ fn replaceTokenRange(
     buf.deinit(gpa);
     buf.* = next;
     cursor.* = s + replacement.len;
+}
+
+fn sanitizeTerminalAlloc(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (c == 0x1b) {
+            i += 1;
+            if (i < input.len and input[i] == '[') {
+                i += 1;
+                while (i < input.len and !(input[i] >= 0x40 and input[i] <= 0x7e)) : (i += 1) {}
+                if (i < input.len) i += 1;
+            } else if (i < input.len and input[i] == ']') {
+                i += 1;
+                while (i < input.len) : (i += 1) {
+                    if (input[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (input[i] == 0x1b and i + 1 < input.len and input[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (c < 0x20 or c == 0x7f) {
+            try out.append(gpa, ' ');
+        } else {
+            try out.append(gpa, c);
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 fn buildMcpPromptArgsJson(cli: *CliContext, server_name: []const u8, prompt_name: []const u8, raw_args: []const u8) ![]u8 {
