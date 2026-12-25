@@ -241,46 +241,76 @@ pub const McpServer = struct {
     }
 
     pub fn listResources(self: *McpServer, server_index: usize, out: *std.ArrayList(DiscoveredResource)) !void {
-        const resp_json = try self.rpcRequest("resources/list", "{}");
-        defer self.gpa.free(resp_json);
+        var cursor: ?[]u8 = null;
+        defer if (cursor) |c| self.gpa.free(c);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch return;
-        defer parsed.deinit();
+        var pages: usize = 0;
+        while (pages < 64) : (pages += 1) {
+            const params_json = if (cursor) |c| blk: {
+                var aw: Io.Writer.Allocating = .init(self.gpa);
+                defer aw.deinit();
+                var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                try jw.beginObject();
+                try jw.objectField("cursor");
+                try jw.write(c);
+                try jw.endObject();
+                break :blk try aw.toOwnedSlice();
+            } else try self.gpa.dupe(u8, "{}");
+            defer self.gpa.free(params_json);
 
-        if (parsed.value != .object) return;
-        if (parsed.value.object.get("error") != null) return;
-        const result_v = parsed.value.object.get("result") orelse return;
-        if (result_v != .object) return;
-        const res_v = result_v.object.get("resources") orelse return;
-        if (res_v != .array) return;
+            const resp_json = try self.rpcRequest("resources/list", params_json);
+            defer self.gpa.free(resp_json);
 
-        for (res_v.array.items) |r| {
-            if (r != .object) continue;
-            const uri_v = r.object.get("uri") orelse continue;
-            if (uri_v != .string) continue;
-            const name_str = if (r.object.get("name")) |nv| (if (nv == .string) nv.string else uri_v.string) else uri_v.string;
-            const desc_str = if (r.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
-            const mime_str: ?[]const u8 = if (r.object.get("mimeType")) |mv| (if (mv == .string) mv.string else null) else null;
+            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch return;
+            defer parsed.deinit();
 
-            const sname = try self.gpa.dupe(u8, self.config.name);
-            errdefer self.gpa.free(sname);
-            const uri = try self.gpa.dupe(u8, uri_v.string);
-            errdefer self.gpa.free(uri);
-            const name = try self.gpa.dupe(u8, name_str);
-            errdefer self.gpa.free(name);
-            const desc = try self.gpa.dupe(u8, desc_str);
-            errdefer self.gpa.free(desc);
-            const mime = if (mime_str) |m| try self.gpa.dupe(u8, m) else null;
-            errdefer if (mime) |m| self.gpa.free(m);
+            if (parsed.value != .object) return;
+            if (parsed.value.object.get("error") != null) return;
+            const result_v = parsed.value.object.get("result") orelse return;
+            if (result_v != .object) return;
+            const res_v = result_v.object.get("resources") orelse return;
+            if (res_v != .array) return;
 
-            try out.append(self.gpa, .{
-                .server_index = server_index,
-                .server_name = sname,
-                .uri = uri,
-                .name = name,
-                .description = desc,
-                .mime_type = mime,
-            });
+            for (res_v.array.items) |r| {
+                if (r != .object) continue;
+                const uri_v = r.object.get("uri") orelse continue;
+                if (uri_v != .string) continue;
+                const name_str = if (r.object.get("name")) |nv| (if (nv == .string) nv.string else uri_v.string) else uri_v.string;
+                const desc_str = if (r.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
+                const mime_str: ?[]const u8 = if (r.object.get("mimeType")) |mv| (if (mv == .string) mv.string else null) else null;
+
+                const sname = try self.gpa.dupe(u8, self.config.name);
+                errdefer self.gpa.free(sname);
+                const uri = try self.gpa.dupe(u8, uri_v.string);
+                errdefer self.gpa.free(uri);
+                const name = try self.gpa.dupe(u8, name_str);
+                errdefer self.gpa.free(name);
+                const desc = try self.gpa.dupe(u8, desc_str);
+                errdefer self.gpa.free(desc);
+                const mime = if (mime_str) |m| try self.gpa.dupe(u8, m) else null;
+                errdefer if (mime) |m| self.gpa.free(m);
+
+                try out.append(self.gpa, .{
+                    .server_index = server_index,
+                    .server_name = sname,
+                    .uri = uri,
+                    .name = name,
+                    .description = desc,
+                    .mime_type = mime,
+                });
+            }
+
+            if (cursor) |old| {
+                self.gpa.free(old);
+                cursor = null;
+            }
+            if (result_v.object.get("nextCursor")) |nc| {
+                if (nc == .string and nc.string.len > 0) {
+                    cursor = try self.gpa.dupe(u8, nc.string);
+                    continue;
+                }
+            }
+            break;
         }
     }
 
@@ -341,66 +371,96 @@ pub const McpServer = struct {
     }
 
     pub fn listPrompts(self: *McpServer, server_index: usize, out: *std.ArrayList(DiscoveredPrompt)) !void {
-        const resp_json = try self.rpcRequest("prompts/list", "{}");
-        defer self.gpa.free(resp_json);
+        var cursor: ?[]u8 = null;
+        defer if (cursor) |c| self.gpa.free(c);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch return;
-        defer parsed.deinit();
+        var pages: usize = 0;
+        while (pages < 64) : (pages += 1) {
+            const params_json = if (cursor) |c| blk: {
+                var aw: Io.Writer.Allocating = .init(self.gpa);
+                defer aw.deinit();
+                var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                try jw.beginObject();
+                try jw.objectField("cursor");
+                try jw.write(c);
+                try jw.endObject();
+                break :blk try aw.toOwnedSlice();
+            } else try self.gpa.dupe(u8, "{}");
+            defer self.gpa.free(params_json);
 
-        if (parsed.value != .object) return;
-        if (parsed.value.object.get("error") != null) return;
-        const result_v = parsed.value.object.get("result") orelse return;
-        if (result_v != .object) return;
-        const prompts_v = result_v.object.get("prompts") orelse return;
-        if (prompts_v != .array) return;
+            const resp_json = try self.rpcRequest("prompts/list", params_json);
+            defer self.gpa.free(resp_json);
 
-        for (prompts_v.array.items) |p| {
-            if (p != .object) continue;
-            const name_v = p.object.get("name") orelse continue;
-            if (name_v != .string) continue;
-            const desc_str = if (p.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
+            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch return;
+            defer parsed.deinit();
 
-            var arg_list: std.ArrayList(DiscoveredPromptArg) = .empty;
-            errdefer {
-                for (arg_list.items) |*a| a.deinit(self.gpa);
-                arg_list.deinit(self.gpa);
-            }
-            if (p.object.get("arguments")) |args_v| {
-                if (args_v == .array) {
-                    for (args_v.array.items) |a| {
-                        if (a != .object) continue;
-                        const an = a.object.get("name") orelse continue;
-                        if (an != .string) continue;
-                        const ad = if (a.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
-                        const req = if (a.object.get("required")) |rv| (rv == .bool and rv.bool) else false;
-                        const an_dup = try self.gpa.dupe(u8, an.string);
-                        errdefer self.gpa.free(an_dup);
-                        const ad_dup = try self.gpa.dupe(u8, ad);
-                        errdefer self.gpa.free(ad_dup);
-                        try arg_list.append(self.gpa, .{
-                            .name = an_dup,
-                            .description = ad_dup,
-                            .required = req,
-                        });
+            if (parsed.value != .object) return;
+            if (parsed.value.object.get("error") != null) return;
+            const result_v = parsed.value.object.get("result") orelse return;
+            if (result_v != .object) return;
+            const prompts_v = result_v.object.get("prompts") orelse return;
+            if (prompts_v != .array) return;
+
+            for (prompts_v.array.items) |p| {
+                if (p != .object) continue;
+                const name_v = p.object.get("name") orelse continue;
+                if (name_v != .string) continue;
+                const desc_str = if (p.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
+
+                var arg_list: std.ArrayList(DiscoveredPromptArg) = .empty;
+                errdefer {
+                    for (arg_list.items) |*a| a.deinit(self.gpa);
+                    arg_list.deinit(self.gpa);
+                }
+                if (p.object.get("arguments")) |args_v| {
+                    if (args_v == .array) {
+                        for (args_v.array.items) |a| {
+                            if (a != .object) continue;
+                            const an = a.object.get("name") orelse continue;
+                            if (an != .string) continue;
+                            const ad = if (a.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
+                            const req = if (a.object.get("required")) |rv| (rv == .bool and rv.bool) else false;
+                            const an_dup = try self.gpa.dupe(u8, an.string);
+                            errdefer self.gpa.free(an_dup);
+                            const ad_dup = try self.gpa.dupe(u8, ad);
+                            errdefer self.gpa.free(ad_dup);
+                            try arg_list.append(self.gpa, .{
+                                .name = an_dup,
+                                .description = ad_dup,
+                                .required = req,
+                            });
+                        }
                     }
                 }
+
+                const sname = try self.gpa.dupe(u8, self.config.name);
+                errdefer self.gpa.free(sname);
+                const pname = try self.gpa.dupe(u8, name_v.string);
+                errdefer self.gpa.free(pname);
+                const pdesc = try self.gpa.dupe(u8, desc_str);
+                errdefer self.gpa.free(pdesc);
+                const owned_args = try arg_list.toOwnedSlice(self.gpa);
+
+                try out.append(self.gpa, .{
+                    .server_index = server_index,
+                    .server_name = sname,
+                    .name = pname,
+                    .description = pdesc,
+                    .arguments = owned_args,
+                });
             }
 
-            const sname = try self.gpa.dupe(u8, self.config.name);
-            errdefer self.gpa.free(sname);
-            const pname = try self.gpa.dupe(u8, name_v.string);
-            errdefer self.gpa.free(pname);
-            const pdesc = try self.gpa.dupe(u8, desc_str);
-            errdefer self.gpa.free(pdesc);
-            const owned_args = try arg_list.toOwnedSlice(self.gpa);
-
-            try out.append(self.gpa, .{
-                .server_index = server_index,
-                .server_name = sname,
-                .name = pname,
-                .description = pdesc,
-                .arguments = owned_args,
-            });
+            if (cursor) |old| {
+                self.gpa.free(old);
+                cursor = null;
+            }
+            if (result_v.object.get("nextCursor")) |nc| {
+                if (nc == .string and nc.string.len > 0) {
+                    cursor = try self.gpa.dupe(u8, nc.string);
+                    continue;
+                }
+            }
+            break;
         }
     }
 
