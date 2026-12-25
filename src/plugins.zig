@@ -23,6 +23,7 @@ pub const PluginKind = enum {
 pub const PeerProfile = struct {
     name: []u8,
     source: []u8,
+    from_rpc: bool = false,
     system_prompt: []u8,
     model: ?[]u8 = null,
 
@@ -721,7 +722,7 @@ pub const PluginManager = struct {
         // Register peer profiles
         if (root.get("peer_profiles")) |pp_v| {
             if (pp_v == .array) {
-                try self.appendPeerProfilesFromJson(pp_v.array.items, name_str);
+                try self.appendPeerProfilesFromJson(pp_v.array.items, name_str, false);
             }
         }
 
@@ -920,14 +921,14 @@ pub const PluginManager = struct {
         // Register peer profiles declared by plugin
         if (res.get("peer_profiles")) |pp_v| {
             if (pp_v == .array) {
-                try self.appendPeerProfilesFromJson(pp_v.array.items, plugin_name);
+                try self.appendPeerProfilesFromJson(pp_v.array.items, plugin_name, true);
             }
         }
 
         return rpc_index;
     }
 
-    fn appendPeerProfilesFromJson(self: *PluginManager, items: []const std.json.Value, source: []const u8) !void {
+    fn appendPeerProfilesFromJson(self: *PluginManager, items: []const std.json.Value, source: []const u8, from_rpc: bool) !void {
         for (items) |p_item| {
             if (p_item != .object) continue;
             const pname = getStr(p_item.object, "name") orelse continue;
@@ -936,6 +937,7 @@ pub const PluginManager = struct {
             try self.peer_profiles.append(self.gpa, .{
                 .name = try self.gpa.dupe(u8, pname),
                 .source = try self.gpa.dupe(u8, source),
+                .from_rpc = from_rpc,
                 .system_prompt = try self.gpa.dupe(u8, sp),
                 .model = if (model) |m| try self.gpa.dupe(u8, m) else null,
             });
@@ -1023,16 +1025,17 @@ pub const PluginManager = struct {
 
         hook_reg.removeShellHooksBySource(p.name);
         mcp_mgr.removeServersBySource(p.name);
-        self.removePeerProfilesBySource(p.name);
+        self.removeManifestPeerProfilesBySource(p.name);
         try self.registerManifestFeatures(root, p.name, hook_reg, mcp_mgr);
         self.plugins.items[idx].enabled = true;
         return true;
     }
 
-    fn removePeerProfilesBySource(self: *PluginManager, source: []const u8) void {
+    fn removeManifestPeerProfilesBySource(self: *PluginManager, source: []const u8) void {
         var i: usize = 0;
         while (i < self.peer_profiles.items.len) {
-            if (std.mem.eql(u8, self.peer_profiles.items[i].source, source)) {
+            const pp = self.peer_profiles.items[i];
+            if (!pp.from_rpc and std.mem.eql(u8, pp.source, source)) {
                 var rem = self.peer_profiles.orderedRemove(i);
                 rem.deinit(self.gpa);
             } else {
