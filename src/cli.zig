@@ -2661,7 +2661,18 @@ fn uiCustomCardTty(
         if (std.mem.eql(u8, key, "ctrl+c")) {
             break;
         }
-        var step = on_key(cb_ctx, gpa, key, card_width) catch break;
+        // Clear card and release out_mutex before calling plugin key handler so nested ui/notify calls cannot deadlock or corrupt cursor tracking
+        if (drawn_rows > 0) {
+            var cbuf: [32]u8 = undefined;
+            const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+            CliContext.writeStdoutUnlocked(clr, cli.io);
+            drawn_rows = 0;
+        }
+        cli.out_mutex.unlock(cli.io);
+        const step_res = on_key(cb_ctx, gpa, key, card_width);
+        cli.out_mutex.lockUncancelable(cli.io);
+
+        var step = step_res catch break;
         if (step.done) {
             final_result = step.result_json;
             step.result_json = null;
