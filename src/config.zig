@@ -163,6 +163,13 @@ pub fn loadWorkspaceInstructions(gpa: std.mem.Allocator, io: Io, home_dir: ?[]co
 
 const BUILTIN_BADGER_PLUGINS_SKILL = @embedFile("builtin_skills/badger-plugins/SKILL.md");
 
+pub fn readBuiltinSkill(path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, path, "builtin://skills/badger-plugins/SKILL.md")) {
+        return BUILTIN_BADGER_PLUGINS_SKILL;
+    }
+    return null;
+}
+
 /// Discovers SKILL.md skills from `.badger/skills/`, `.agents/skills/`, `~/.badger/skills/`,
 /// plus built-in default skills shipped with badger (overridable by local/global skills).
 pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !std.ArrayList(SkillEntry) {
