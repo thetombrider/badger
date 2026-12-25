@@ -5,11 +5,14 @@ const types = @import("types.zig");
 pub const ToolOutcome = struct {
     summary: []u8,
     output: []u8, // full output (also stored for Ctrl+O detail view)
+    render_lines: [][]u8 = &.{}, // optional Tier-2 custom transcript lines
     is_error: bool = false,
 
     pub fn deinit(self: *ToolOutcome, gpa: std.mem.Allocator) void {
         gpa.free(self.summary);
         gpa.free(self.output);
+        for (self.render_lines) |l| gpa.free(l);
+        if (self.render_lines.len > 0) gpa.free(self.render_lines);
     }
 };
 

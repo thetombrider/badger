@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const types = @import("types.zig");
 const agent_mod = @import("agent.zig");
@@ -8,6 +9,7 @@ const session = @import("session.zig");
 const hooks = @import("hooks.zig");
 const config = @import("config.zig");
 const auth = @import("auth.zig");
+const ui = @import("ui.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -155,7 +157,7 @@ fn onTextDelta(ctx_ptr: ?*anyopaque, chunk: []const u8) void {
     cli.renderer.feed(chunk, cli, cb);
 }
 
-fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, is_error: bool) void {
+fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, render_lines: []const []const u8, is_error: bool) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (cli.stream_json) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
@@ -198,6 +200,16 @@ fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, tool_name: []const
     defer cli.gpa.free(line);
 
     Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
+
+    // Tier-2 custom tool rendering lines supplied by plugin
+    for (render_lines) |rl| {
+        const rline = if (cli.is_tty)
+            std.fmt.allocPrint(cli.gpa, "    {s}│{s} {s}{s}\n", .{ md.FG_DIM, md.RESET, rl, md.RESET }) catch continue
+        else
+            std.fmt.allocPrint(cli.gpa, "    | {s}\n", .{rl}) catch continue;
+        defer cli.gpa.free(rline);
+        Io.File.stderr().writeStreamingAll(cli.io, rline) catch {};
+    }
 }
 
 fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
@@ -373,9 +385,29 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
 }
 
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
+    if (cli.is_tty and !cli.json_mode) {
+        cli.hub.plugin_mgr.ui_host.setBackend(.{
+            .ctx = cli,
+            .has_ui = true,
+            .confirm_fn = uiConfirmTty,
+            .select_fn = uiSelectTty,
+            .input_fn = uiInputTty,
+            .notify_fn = uiNotify,
+            .custom_fn = uiCustomCardTty,
+        });
+    } else if (!cli.json_mode) {
+        cli.hub.plugin_mgr.ui_host.setBackend(.{
+            .ctx = cli,
+            .has_ui = false,
+            .notify_fn = uiNotify,
+        });
+    }
+    defer cli.hub.plugin_mgr.ui_host.setBackend(.{});
+
     if (cli.is_tty) {
         try cli.hub.hook_reg.addNative(.{
             .event = .pre_tool,
+            .source = "approvals",
             .ctx = cli,
             .callback = onPreToolApprovalHook,
         });
@@ -600,7 +632,8 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/login [provider] [headless]{s}       Authenticate via OAuth PKCE (OpenRouter) & save key
             \\    {s}/approvals [on|off]{s}               Toggle interactive Accept/Deny tool approval cards
             \\    {s}/agents{s}                            List sibling peer processes on the bus
-            \\    {s}/plugins{s}                           List loaded plugins, hooks, MCP servers, profiles
+            \\    {s}/plugins [enable|disable <name>]{s}   List or toggle built-in and external plugins
+            \\    {s}/reload{s}                            Hot-reload plugins and skills without restarting
             \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
             \\    {s}/status{s}                            Show session, provider, usage, and bus path
             \\    {s}/compact{s}                           Compact older conversation turns
@@ -612,6 +645,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\
         , .{
             md.BOLD ++ md.FG_HEADING, md.RESET,
+            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -704,22 +738,76 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
     }
 
     if (std.mem.eql(u8, head, "/plugins")) {
+        if (it.next()) |sub| {
+            if (std.ascii.eqlIgnoreCase(sub, "enable") or std.ascii.eqlIgnoreCase(sub, "disable")) {
+                const target_name = it.next() orelse {
+                    cli.printStdout("  {s}Usage: /plugins {s} <plugin-name>{s}\n\n", .{ md.FG_DIM, sub, md.RESET });
+                    return true;
+                };
+                const enable = std.ascii.eqlIgnoreCase(sub, "enable");
+                if (cli.hub.plugin_mgr.setPluginEnabled(target_name, enable)) {
+                    cli.printStdout("  {s}Plugin '{s}' {s}.{s}\n\n", .{
+                        md.FG_DIM, target_name, if (enable) "enabled" else "disabled", md.RESET,
+                    });
+                } else {
+                    cli.printStdout("  {s}Plugin '{s}' not found.{s}\n\n", .{ md.FG_RED, target_name, md.RESET });
+                }
+                return true;
+            }
+        }
         cli.printStdout(
-            "  {s}Plugins:{s} {d}  {s}·{s}  {s}Hooks:{s} {d}  {s}·{s}  {s}MCP:{s} {d} servers ({d} tools)  {s}·{s}  {s}Profiles:{s} {d}\n",
+            "  {s}Plugins:{s} {d}  {s}·{s}  {s}Tools:{s} {d}  {s}·{s}  {s}Commands:{s} {d}  {s}·{s}  {s}Hooks:{s} {d}  {s}·{s}  {s}MCP:{s} {d} ({d} tools)\n",
             .{
                 md.FG_SECONDARY, md.RESET, cli.hub.plugin_mgr.plugins.items.len,
                 md.FG_DIM, md.RESET,
-                md.FG_SECONDARY, md.RESET, cli.hub.hook_reg.shell_hooks.items.len,
+                md.FG_SECONDARY, md.RESET, cli.hub.plugin_mgr.tools.items.len,
+                md.FG_DIM, md.RESET,
+                md.FG_SECONDARY, md.RESET, cli.hub.plugin_mgr.commands.items.len,
+                md.FG_DIM, md.RESET,
+                md.FG_SECONDARY, md.RESET, cli.hub.hook_reg.totalExternalHooks(),
                 md.FG_DIM, md.RESET,
                 md.FG_SECONDARY, md.RESET, cli.hub.mcp_mgr.servers.items.len, cli.hub.mcp_mgr.tools.items.len,
-                md.FG_DIM, md.RESET,
-                md.FG_SECONDARY, md.RESET, cli.hub.plugin_mgr.peer_profiles.items.len,
             },
         );
         for (cli.hub.plugin_mgr.plugins.items) |p| {
-            cli.printStdout("    {s}•{s} {s}{s}{s} {s}v{s} — {s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, p.name, md.RESET, md.FG_DIM, p.version, p.description, md.RESET });
+            const st_col = if (p.enabled) md.FG_GREEN else md.FG_DIM;
+            const st_lbl = if (p.enabled) "on" else "off";
+            cli.printStdout("    {s}[{s}]{s} {s}{s}{s} {s}({s} v{s}) — {s}{s}\n", .{
+                st_col, st_lbl, md.RESET, md.FG_HEADING, p.name, md.RESET, md.FG_DIM, p.kind.asString(), p.version, p.description, md.RESET,
+            });
+        }
+        if (cli.hub.plugin_mgr.commands.items.len > 0) {
+            cli.printStdout("  {s}Plugin commands:{s}", .{ md.FG_DIM, md.RESET });
+            for (cli.hub.plugin_mgr.commands.items) |pc| {
+                cli.printStdout(" {s}{s}{s}", .{ md.FG_LINK, pc.name, md.RESET });
+            }
+            cli.writeStdout("\n");
         }
         cli.writeStdout("\n");
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/reload")) {
+        const home = if (cli.env) |e| e.get("HOME") else null;
+        cli.hub.plugin_mgr.reload(cli.hub.hook_reg, cli.hub.mcp_mgr, home) catch |err| {
+            cli.printStdout("  {s}Reload failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
+            return true;
+        };
+        if (config.discoverSkills(cli.gpa, cli.io, home)) |new_skills| {
+            for (cli.skills.items) |*sk| sk.deinit(cli.gpa);
+            cli.skills.deinit(cli.gpa);
+            cli.skills = new_skills;
+        } else |_| {}
+        cli.printStdout("  {s}✓{s} {s}Reloaded {d} plugins ({d} external tools, {d} plugin commands) and {d} skills.{s}\n\n", .{
+            md.FG_GREEN,
+            md.RESET,
+            md.FG_DIM,
+            cli.hub.plugin_mgr.plugins.items.len,
+            cli.hub.plugin_mgr.tools.items.len,
+            cli.hub.plugin_mgr.commands.items.len,
+            cli.skills.items.len,
+            md.RESET,
+        });
         return true;
     }
 
@@ -837,6 +925,20 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                 md.FG_DIM, md.RESET, cli.hub.bus_dir,
             },
         );
+        return true;
+    }
+
+    // Dispatch plugin-registered slash commands
+    const rest_args = std.mem.trim(u8, it.rest(), " \t");
+    if (try cli.hub.plugin_mgr.tryRunCommand(head, rest_args)) |res_val| {
+        var res = res_val;
+        defer res.deinit(cli.gpa);
+        if (res.output) |out| {
+            if (out.len > 0) {
+                const col = if (res.is_error) md.FG_RED else md.FG_TEXT;
+                cli.printStdout("  {s}{s}{s}\n\n", .{ col, out, md.RESET });
+            }
+        }
         return true;
     }
 
@@ -1137,9 +1239,11 @@ fn formatTokens(gpa: std.mem.Allocator, tok: u64) []u8 {
 }
 
 fn termCols() usize {
-    var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
-    const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
-    if (rc == 0 and ws.col >= 20) return ws.col;
+    if (builtin.os.tag == .linux) {
+        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
+        if (rc == 0 and ws.col >= 20) return ws.col;
+    }
     return 80;
 }
 
@@ -1177,7 +1281,10 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
         }
     } else |_| {}
 
-    const footer_raw = if (peer_aw.written().len > 0)
+    const plugin_status = cli.hub.plugin_mgr.ui_host.formatStatusesAlloc(cli.gpa) catch null;
+    defer if (plugin_status) |ps| cli.gpa.free(ps);
+
+    const footer_base = if (peer_aw.written().len > 0)
         std.fmt.allocPrint(
             cli.gpa,
             "{s} · {s} · {s} · Ctrl+O details · /help",
@@ -1189,6 +1296,12 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
             "{s} · {s} · {s} · Ctrl+O details · /help",
             .{ cli.agent.name, cli.agent.provider_config.model, tok_str },
         ) catch return;
+    defer cli.gpa.free(footer_base);
+
+    const footer_raw = if (plugin_status != null and plugin_status.?.len > 0)
+        std.fmt.allocPrint(cli.gpa, "{s} · {s}", .{ footer_base, plugin_status.? }) catch return
+    else
+        cli.gpa.dupe(u8, footer_base) catch return;
     defer cli.gpa.free(footer_raw);
     const max_footer = if (cols > 4) cols - 4 else 16;
     const footer_txt = truncateUtf8Safe(footer_raw, max_footer);
@@ -1202,6 +1315,22 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
     var card_rows: usize = 0;
+
+    // Persistent plugin widgets (Tier 1) rendered above the composer when no autocomplete menu is open
+    if (menu.items.items.len == 0) {
+        if (cli.hub.plugin_mgr.ui_host.snapshotWidgetLines(cli.gpa)) |wlines| {
+            defer {
+                for (wlines) |l| cli.gpa.free(l);
+                if (wlines.len > 0) cli.gpa.free(wlines);
+            }
+            const max_wline = if (cols > 6) cols - 6 else 16;
+            for (wlines) |wl| {
+                const clipped = truncateUtf8Safe(wl, max_wline);
+                aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, md.FG_SECONDARY, clipped, md.RESET }) catch {};
+                card_rows += 1;
+            }
+        } else |_| {}
+    }
 
     if (menu.items.items.len > 0) {
         const sel = @min(cli.slash_menu_idx, menu.items.items.len - 1);
@@ -1379,6 +1508,7 @@ fn singleLineClip(gpa: std.mem.Allocator, s: []const u8, max_len: usize) []u8 {
 fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (!cli.is_tty or cli.json_mode) return .{ .allow = true };
+    if (!cli.hub.plugin_mgr.isPluginEnabled("approvals")) return .{ .allow = true };
 
     const tool_name = payload.tool_name orelse return .{ .allow = true };
     const should_ask = payload.ask_requested or (cli.approvals_enabled and toolRequiresDefaultApproval(tool_name));
@@ -1559,7 +1689,8 @@ const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/login", .desc = "Authenticate via OAuth PKCE (OpenRouter)" },
     .{ .name = "/approvals", .desc = "Toggle Accept/Deny tool approval cards" },
     .{ .name = "/agents", .desc = "List sibling peer processes on the bus" },
-    .{ .name = "/plugins", .desc = "List loaded plugins, hooks & MCP servers" },
+    .{ .name = "/plugins", .desc = "List or toggle built-in & external plugins" },
+    .{ .name = "/reload", .desc = "Hot-reload plugins and skills" },
     .{ .name = "/detail", .desc = "Show full output of recent tool calls" },
     .{ .name = "/status", .desc = "Show session, provider, usage & bus path" },
     .{ .name = "/compact", .desc = "Compact older conversation turns" },
@@ -1964,23 +2095,33 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
 
     const cur = @min(cursor, text.len);
 
-    // 1. Leading `/` slash commands
+    // 1. Leading `/` slash commands (built-in + enabled plugin commands)
     if (text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null) {
         var idx_buf: [SLASH_COMMANDS.len]usize = undefined;
         const matches = matchingSlashCommands(text, false, &idx_buf);
-        if (matches.len > 0) {
+        for (matches) |idx| {
+            const cmd = SLASH_COMMANDS[idx];
+            menu.items.append(cli.gpa, .{
+                .label = cmd.name,
+                .desc = cmd.desc,
+                .insert_text = cmd.name,
+            }) catch break;
+        }
+        for (cli.hub.plugin_mgr.commands.items) |pc| {
+            if (!cli.hub.plugin_mgr.isPluginEnabled(pc.plugin_name)) continue;
+            if (pc.name.len >= text.len and std.ascii.eqlIgnoreCase(pc.name[0..text.len], text)) {
+                menu.items.append(cli.gpa, .{
+                    .label = pc.name,
+                    .desc = pc.description,
+                    .insert_text = pc.name,
+                }) catch break;
+            }
+        }
+        if (menu.items.items.len > 0) {
             menu.kind = .slash;
             menu.title = "Commands";
             menu.token_start = 0;
             menu.token_end = text.len;
-            for (matches) |idx| {
-                const cmd = SLASH_COMMANDS[idx];
-                menu.items.append(cli.gpa, .{
-                    .label = cmd.name,
-                    .desc = cmd.desc,
-                    .insert_text = cmd.name,
-                }) catch break;
-            }
         }
         return menu;
     }
@@ -2135,6 +2276,415 @@ fn turnCancelWatcher(cli: *CliContext, stop_flag: *std.atomic.Value(bool)) void 
             }
         }
     }
+}
+
+// =============================================================================
+// Plugin UI Backend (3-tier inline native-scrollback UI)
+// =============================================================================
+
+fn uiNotify(ctx_ptr: ?*anyopaque, level: ui.NotifyLevel, message: []const u8) void {
+    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    if (cli.json_mode) return;
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    const had_prompt = cli.prompt_active;
+    const saved_text = cli.prompt_text;
+    const saved_cursor = cli.prompt_cursor;
+    if (had_prompt) clearInlinePromptLocked(cli);
+    cli.flushMarkdownLocked();
+
+    const icon_col = switch (level) {
+        .info => md.FG_LINK,
+        .warn => md.FG_ACCENT,
+        .err => md.FG_RED,
+    };
+    const icon = switch (level) {
+        .info => "ℹ",
+        .warn => "▲",
+        .err => "✗",
+    };
+    const line = if (cli.is_tty)
+        std.fmt.allocPrint(cli.gpa, "  {s}{s}{s} {s}{s}{s}\n", .{ icon_col, icon, md.RESET, md.FG_SECONDARY, message, md.RESET }) catch return
+    else
+        std.fmt.allocPrint(cli.gpa, "  [{s}] {s}\n", .{ level.asString(), message }) catch return;
+    defer cli.gpa.free(line);
+    Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
+    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
+}
+
+fn readUiKeyTty(fd: std.posix.fd_t, out_buf: *[8]u8) ?[]const u8 {
+    var b: [1]u8 = undefined;
+    const n = std.posix.read(fd, &b) catch return null;
+    if (n == 0) return null;
+    return switch (b[0]) {
+        3 => "ctrl+c",
+        9 => "tab",
+        10, 13 => "enter",
+        32 => "space",
+        127, 8 => "backspace",
+        27 => blk: {
+            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if ((std.posix.poll(&pfd, 25) catch 0) <= 0) break :blk "esc";
+            var s1: [1]u8 = undefined;
+            if ((std.posix.read(fd, &s1) catch 0) != 1) break :blk "esc";
+            if (s1[0] != '[') break :blk "esc";
+            var s2: [1]u8 = undefined;
+            if ((std.posix.read(fd, &s2) catch 0) != 1) break :blk "esc";
+            break :blk switch (s2[0]) {
+                'A' => "up",
+                'B' => "down",
+                'C' => "right",
+                'D' => "left",
+                'Z' => "shift+tab",
+                else => "esc",
+            };
+        },
+        else => blk: {
+            if (b[0] >= 32 and b[0] < 127) {
+                out_buf[0] = b[0];
+                break :blk out_buf[0..1];
+            }
+            break :blk null;
+        },
+    };
+}
+
+fn uiConfirmTty(ctx_ptr: ?*anyopaque, title: []const u8, message: []const u8) ?bool {
+    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return null;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+    cli.approval_active.store(true, .release);
+    defer cli.approval_active.store(false, .release);
+    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+
+    std.posix.tcsetattr(fd, .NOW, raw) catch return null;
+    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    const had_prompt = cli.prompt_active;
+    const saved_text = cli.prompt_text;
+    const saved_cursor = cli.prompt_cursor;
+    if (had_prompt) clearInlinePromptLocked(cli);
+    cli.flushMarkdownLocked();
+
+    var selected: usize = 0; // 0 = Yes, 1 = No
+    var drawn_rows: usize = 0;
+    const cols = termCols();
+    const max_w = if (cols > 8) cols - 8 else 24;
+
+    while (true) {
+        if (drawn_rows > 0) {
+            var cbuf: [32]u8 = undefined;
+            const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+            CliContext.writeStdoutUnlocked(clr, cli.io);
+        }
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer aw.deinit();
+        const t = truncateUtf8Safe(title, max_w);
+        const m = truncateUtf8Safe(message, max_w);
+        aw.writer.print("  {s}╭─ {s}{s}{s}\n", .{ md.FG_ACCENT, md.FG_HEADING, t, md.RESET }) catch {};
+        var rows: usize = 1;
+        if (m.len > 0) {
+            aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, m, md.RESET }) catch {};
+            rows += 1;
+        }
+        const yes_pill = if (selected == 0) "\x1b[7m  Yes  \x1b[27m" else "  Yes  ";
+        const no_pill = if (selected == 1) "\x1b[7m  No  \x1b[27m" else "  No  ";
+        aw.writer.print("  {s}╰─{s} {s}{s}{s}  {s}{s}{s}   {s}(←/→, Enter, y/n, Esc){s}\n", .{
+            md.FG_ACCENT, md.RESET, md.FG_GREEN, yes_pill, md.RESET, md.FG_RED, no_pill, md.RESET, md.FG_DIM, md.RESET,
+        }) catch {};
+        rows += 1;
+        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+        drawn_rows = rows;
+
+        var kbuf: [8]u8 = undefined;
+        const key = readUiKeyTty(fd, &kbuf) orelse continue;
+        if (std.mem.eql(u8, key, "left") or std.mem.eql(u8, key, "right") or std.mem.eql(u8, key, "tab")) {
+            selected = 1 - selected;
+        } else if (std.mem.eql(u8, key, "y") or std.mem.eql(u8, key, "Y")) {
+            selected = 0;
+            break;
+        } else if (std.mem.eql(u8, key, "n") or std.mem.eql(u8, key, "N") or std.mem.eql(u8, key, "esc") or std.mem.eql(u8, key, "ctrl+c")) {
+            selected = 1;
+            break;
+        } else if (std.mem.eql(u8, key, "enter")) {
+            break;
+        }
+    }
+
+    if (drawn_rows > 0) {
+        var cbuf: [32]u8 = undefined;
+        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+        CliContext.writeStdoutUnlocked(clr, cli.io);
+    }
+    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
+    return selected == 0;
+}
+
+fn uiSelectTty(ctx_ptr: ?*anyopaque, title: []const u8, options: []const []const u8) ?usize {
+    if (options.len == 0) return null;
+    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return null;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+    cli.approval_active.store(true, .release);
+    defer cli.approval_active.store(false, .release);
+    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+
+    std.posix.tcsetattr(fd, .NOW, raw) catch return null;
+    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    const had_prompt = cli.prompt_active;
+    const saved_text = cli.prompt_text;
+    const saved_cursor = cli.prompt_cursor;
+    if (had_prompt) clearInlinePromptLocked(cli);
+    cli.flushMarkdownLocked();
+
+    var selected: usize = 0;
+    var cancelled = false;
+    var drawn_rows: usize = 0;
+    const cols = termCols();
+    const max_w = if (cols > 10) cols - 10 else 24;
+
+    while (true) {
+        if (drawn_rows > 0) {
+            var cbuf: [32]u8 = undefined;
+            const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+            CliContext.writeStdoutUnlocked(clr, cli.io);
+        }
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer aw.deinit();
+        aw.writer.print("  {s}╭─ {s}{s}{s}  {s}(↑/↓, Enter, Esc){s}\n", .{
+            md.FG_ACCENT, md.FG_HEADING, truncateUtf8Safe(title, max_w), md.RESET, md.FG_DIM, md.RESET,
+        }) catch {};
+        var rows: usize = 1;
+        for (options, 0..) |opt, idx| {
+            const clipped = truncateUtf8Safe(opt, max_w);
+            if (idx == selected) {
+                aw.writer.print("  {s}│{s} {s}▸ {s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, clipped, md.RESET }) catch {};
+            } else {
+                aw.writer.print("  {s}│{s}   {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, clipped, md.RESET }) catch {};
+            }
+            rows += 1;
+        }
+        aw.writer.print("  {s}╰──────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
+        rows += 1;
+        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+        drawn_rows = rows;
+
+        var kbuf: [8]u8 = undefined;
+        const key = readUiKeyTty(fd, &kbuf) orelse continue;
+        if (std.mem.eql(u8, key, "up") or std.mem.eql(u8, key, "k")) {
+            selected = if (selected == 0) options.len - 1 else selected - 1;
+        } else if (std.mem.eql(u8, key, "down") or std.mem.eql(u8, key, "j") or std.mem.eql(u8, key, "tab")) {
+            selected = (selected + 1) % options.len;
+        } else if (std.mem.eql(u8, key, "enter")) {
+            break;
+        } else if (std.mem.eql(u8, key, "esc") or std.mem.eql(u8, key, "ctrl+c")) {
+            cancelled = true;
+            break;
+        }
+    }
+
+    if (drawn_rows > 0) {
+        var cbuf: [32]u8 = undefined;
+        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+        CliContext.writeStdoutUnlocked(clr, cli.io);
+    }
+    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
+    if (cancelled) return null;
+    return selected;
+}
+
+fn uiInputTty(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, title: []const u8, placeholder: []const u8) ?[]u8 {
+    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return null;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+    cli.approval_active.store(true, .release);
+    defer cli.approval_active.store(false, .release);
+    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+
+    std.posix.tcsetattr(fd, .NOW, raw) catch return null;
+    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    const had_prompt = cli.prompt_active;
+    const saved_text = cli.prompt_text;
+    const saved_cursor = cli.prompt_cursor;
+    if (had_prompt) clearInlinePromptLocked(cli);
+    cli.flushMarkdownLocked();
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var cancelled = false;
+    var drawn_rows: usize = 0;
+    const cols = termCols();
+    const max_w = if (cols > 10) cols - 10 else 24;
+
+    while (true) {
+        if (drawn_rows > 0) {
+            var cbuf: [32]u8 = undefined;
+            const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+            CliContext.writeStdoutUnlocked(clr, cli.io);
+        }
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer aw.deinit();
+        aw.writer.print("  {s}╭─ {s}{s}{s}  {s}(Enter submit · Esc cancel){s}\n", .{
+            md.FG_ACCENT, md.FG_HEADING, truncateUtf8Safe(title, max_w), md.RESET, md.FG_DIM, md.RESET,
+        }) catch {};
+        if (text.items.len == 0) {
+            aw.writer.print("  {s}╰─{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_DIM, truncateUtf8Safe(placeholder, max_w), md.RESET }) catch {};
+        } else {
+            aw.writer.print("  {s}╰─{s} {s}{s}{s}█\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, truncateUtf8Safe(text.items, max_w), md.RESET }) catch {};
+        }
+        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+        drawn_rows = 2;
+
+        var kbuf: [8]u8 = undefined;
+        const key = readUiKeyTty(fd, &kbuf) orelse continue;
+        if (std.mem.eql(u8, key, "enter")) {
+            break;
+        } else if (std.mem.eql(u8, key, "esc") or std.mem.eql(u8, key, "ctrl+c")) {
+            cancelled = true;
+            break;
+        } else if (std.mem.eql(u8, key, "backspace")) {
+            if (text.items.len > 0) _ = text.pop();
+        } else if (std.mem.eql(u8, key, "space")) {
+            text.append(gpa, ' ') catch {};
+        } else if (key.len == 1) {
+            text.append(gpa, key[0]) catch {};
+        }
+    }
+
+    if (drawn_rows > 0) {
+        var cbuf: [32]u8 = undefined;
+        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+        CliContext.writeStdoutUnlocked(clr, cli.io);
+    }
+    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
+    if (cancelled) return null;
+    return text.toOwnedSlice(gpa) catch null;
+}
+
+fn uiCustomCardTty(
+    ctx_ptr: ?*anyopaque,
+    gpa: std.mem.Allocator,
+    title: []const u8,
+    initial_lines: []const []const u8,
+    cb_ctx: ?*anyopaque,
+    on_key: ui.CustomKeyCallback,
+) anyerror!?[]u8 {
+    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return null;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+    cli.approval_active.store(true, .release);
+    defer cli.approval_active.store(false, .release);
+    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+
+    try std.posix.tcsetattr(fd, .NOW, raw);
+    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
+
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    const had_prompt = cli.prompt_active;
+    const saved_text = cli.prompt_text;
+    const saved_cursor = cli.prompt_cursor;
+    if (had_prompt) clearInlinePromptLocked(cli);
+    cli.flushMarkdownLocked();
+
+    var cur_lines: std.ArrayList([]u8) = .empty;
+    defer {
+        for (cur_lines.items) |l| gpa.free(l);
+        cur_lines.deinit(gpa);
+    }
+    for (initial_lines) |l| {
+        try cur_lines.append(gpa, try gpa.dupe(u8, l));
+    }
+
+    var drawn_rows: usize = 0;
+    var final_result: ?[]u8 = null;
+    const cols = termCols();
+    const card_width = if (cols > 8) cols - 8 else 24;
+
+    while (true) {
+        if (drawn_rows > 0) {
+            var cbuf: [32]u8 = undefined;
+            const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+            CliContext.writeStdoutUnlocked(clr, cli.io);
+        }
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer aw.deinit();
+        aw.writer.print("  {s}╭─ {s}{s}{s}\n", .{ md.FG_ACCENT, md.FG_HEADING, truncateUtf8Safe(title, card_width), md.RESET }) catch {};
+        var rows: usize = 1;
+        for (cur_lines.items) |l| {
+            aw.writer.print("  {s}│{s} {s}{s}\n", .{ md.FG_ACCENT, md.RESET, truncateUtf8Safe(l, card_width), md.RESET }) catch {};
+            rows += 1;
+        }
+        aw.writer.print("  {s}╰──────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
+        rows += 1;
+        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+        drawn_rows = rows;
+
+        var kbuf: [8]u8 = undefined;
+        const key = readUiKeyTty(fd, &kbuf) orelse continue;
+        if (std.mem.eql(u8, key, "ctrl+c")) {
+            break;
+        }
+        var step = on_key(cb_ctx, gpa, key, card_width) catch break;
+        if (step.done) {
+            final_result = step.result_json;
+            step.result_json = null;
+            step.deinit(gpa);
+            break;
+        }
+        // Replace rendered lines
+        for (cur_lines.items) |l| gpa.free(l);
+        cur_lines.clearRetainingCapacity();
+        for (step.lines) |nl| {
+            try cur_lines.append(gpa, nl);
+        }
+        if (step.lines.len > 0) gpa.free(step.lines);
+        if (step.result_json) |rj| gpa.free(rj);
+    }
+
+    if (drawn_rows > 0) {
+        var cbuf: [32]u8 = undefined;
+        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+        CliContext.writeStdoutUnlocked(clr, cli.io);
+    }
+    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
+    return final_result;
 }
 
 test "replaceTokenRange replaces @file and $skill tokens cleanly" {

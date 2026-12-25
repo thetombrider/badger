@@ -1,7 +1,24 @@
 const std = @import("std");
 const Io = std.Io;
+const types = @import("types.zig");
+const tools = @import("tools.zig");
 const hooks = @import("hooks.zig");
 const mcp = @import("mcp.zig");
+const ui = @import("ui.zig");
+
+pub const PluginKind = enum {
+    builtin,
+    manifest,
+    rpc,
+
+    pub fn asString(self: PluginKind) []const u8 {
+        return switch (self) {
+            .builtin => "builtin",
+            .manifest => "manifest",
+            .rpc => "rpc",
+        };
+    }
+};
 
 pub const PeerProfile = struct {
     name: []u8,
@@ -20,6 +37,9 @@ pub const LoadedPlugin = struct {
     version: []u8,
     description: []u8,
     path: []u8,
+    kind: PluginKind = .manifest,
+    enabled: bool = true,
+    rpc_index: ?usize = null,
 
     pub fn deinit(self: *LoadedPlugin, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
@@ -29,38 +49,515 @@ pub const LoadedPlugin = struct {
     }
 };
 
+pub const RegisteredTool = struct {
+    plugin_name: []u8,
+    rpc_index: usize,
+    name: []u8,
+    description: []u8,
+    parameters_json: []u8,
+
+    pub fn deinit(self: *RegisteredTool, gpa: std.mem.Allocator) void {
+        gpa.free(self.plugin_name);
+        gpa.free(self.name);
+        gpa.free(self.description);
+        gpa.free(self.parameters_json);
+    }
+};
+
+pub const RegisteredCommand = struct {
+    plugin_name: []u8,
+    rpc_index: usize,
+    name: []u8, // normalized with leading '/'
+    description: []u8,
+
+    pub fn deinit(self: *RegisteredCommand, gpa: std.mem.Allocator) void {
+        gpa.free(self.plugin_name);
+        gpa.free(self.name);
+        gpa.free(self.description);
+    }
+};
+
+pub const CommandResult = struct {
+    output: ?[]u8 = null,
+    is_error: bool = false,
+
+    pub fn deinit(self: *CommandResult, gpa: std.mem.Allocator) void {
+        if (self.output) |o| gpa.free(o);
+    }
+};
+
+const RpcHookBinding = struct {
+    mgr: *PluginManager,
+    plugin_name: []u8,
+    rpc_index: usize,
+
+    fn deinit(self: *RpcHookBinding, gpa: std.mem.Allocator) void {
+        gpa.free(self.plugin_name);
+    }
+};
+
+/// Persistent external plugin speaking newline-delimited JSON-RPC 2.0 over stdio,
+/// with bidirectional host `ui/*` calls during initialization, tool calls, commands, and hooks.
+pub const RpcPluginProcess = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    plugin_name: []u8,
+    plugin_dir: []u8,
+    entry_argv: [][]u8,
+    child: ?std.process.Child = null,
+    next_id: u64 = 1,
+    mutex: Io.Mutex = .init,
+    ui_host: *ui.UiHost,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        io: Io,
+        plugin_name: []const u8,
+        plugin_dir: []const u8,
+        entry_argv: [][]u8,
+        ui_host: *ui.UiHost,
+    ) !*RpcPluginProcess {
+        const self = try gpa.create(RpcPluginProcess);
+        errdefer gpa.destroy(self);
+        const name_dup = try gpa.dupe(u8, plugin_name);
+        errdefer gpa.free(name_dup);
+        const dir_dup = try gpa.dupe(u8, plugin_dir);
+        errdefer gpa.free(dir_dup);
+
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .plugin_name = name_dup,
+            .plugin_dir = dir_dup,
+            .entry_argv = entry_argv,
+            .ui_host = ui_host,
+        };
+        return self;
+    }
+
+    pub fn deinit(self: *RpcPluginProcess) void {
+        self.stop();
+        self.gpa.free(self.plugin_name);
+        self.gpa.free(self.plugin_dir);
+        for (self.entry_argv) |a| self.gpa.free(a);
+        if (self.entry_argv.len > 0) self.gpa.free(self.entry_argv);
+        self.gpa.destroy(self);
+    }
+
+    pub fn start(self: *RpcPluginProcess) !void {
+        if (self.entry_argv.len == 0) return error.EmptyPluginEntry;
+        var argv = try self.gpa.alloc([]const u8, self.entry_argv.len);
+        defer self.gpa.free(argv);
+        for (self.entry_argv, 0..) |a, i| argv[i] = a;
+
+        self.child = try std.process.spawn(self.io, .{
+            .argv = argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+    }
+
+    pub fn stop(self: *RpcPluginProcess) void {
+        if (self.child) |*c| {
+            // Best-effort graceful shutdown notification
+            if (c.stdin) |stdin_f| {
+                stdin_f.writeStreamingAll(self.io, "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"params\":{}}\n") catch {};
+            }
+            c.kill(self.io);
+            self.child = null;
+        }
+    }
+
+    pub fn rpcRequest(self: *RpcPluginProcess, method: []const u8, params_raw: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.rpcRequestUnlocked(method, params_raw);
+    }
+
+    fn rpcRequestUnlocked(self: *RpcPluginProcess, method: []const u8, params_raw: []const u8) ![]u8 {
+        const c = self.child orelse return error.PluginNotRunning;
+        const stdin_f = c.stdin orelse return error.PluginNotRunning;
+
+        const id = self.next_id;
+        self.next_id += 1;
+
+        const body = try std.fmt.allocPrint(
+            self.gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n",
+            .{ id, method, params_raw },
+        );
+        defer self.gpa.free(body);
+
+        try stdin_f.writeStreamingAll(self.io, body);
+        return self.readUntilResponseUnlocked(id);
+    }
+
+    fn writeRpcResponseUnlocked(self: *RpcPluginProcess, req_id: i64, result_raw: []const u8) !void {
+        const c = self.child orelse return error.PluginNotRunning;
+        const stdin_f = c.stdin orelse return error.PluginNotRunning;
+        const msg = try std.fmt.allocPrint(
+            self.gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n",
+            .{ req_id, result_raw },
+        );
+        defer self.gpa.free(msg);
+        try stdin_f.writeStreamingAll(self.io, msg);
+    }
+
+    fn readUntilResponseUnlocked(self: *RpcPluginProcess, expected_id: u64) anyerror![]u8 {
+        const c = self.child orelse return error.PluginNotRunning;
+        const stdout_f = c.stdout orelse return error.PluginNotRunning;
+
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(self.gpa);
+
+        var byte_buf: [1]u8 = undefined;
+        var freader = stdout_f.reader(self.io, &byte_buf);
+
+        var attempts: usize = 0;
+        while (attempts < 4096) : (attempts += 1) {
+            line.clearRetainingCapacity();
+            var saw_eof = false;
+            while (true) {
+                const b = freader.interface.takeByte() catch |err| switch (err) {
+                    error.EndOfStream => {
+                        saw_eof = true;
+                        break;
+                    },
+                    else => return err,
+                };
+                if (b == '\n') break;
+                if (b != '\r') try line.append(self.gpa, b);
+            }
+            if (line.items.len == 0) {
+                if (saw_eof) return error.PluginClosed;
+                continue;
+            }
+
+            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, line.items, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+
+            // Incoming host-bound UI request or notification from the plugin
+            if (obj.get("method")) |mv| {
+                if (mv == .string) {
+                    const req_id: ?i64 = blk: {
+                        if (obj.get("id")) |iv| {
+                            if (iv == .integer) break :blk iv.integer;
+                        }
+                        break :blk null;
+                    };
+                    const params_v = obj.get("params") orelse std.json.Value{ .null = {} };
+                    try self.handleIncomingPluginCallUnlocked(mv.string, req_id, params_v);
+                    continue;
+                }
+            }
+
+            // Response to our pending request
+            if (obj.get("id")) |id_v| {
+                if (id_v == .integer and id_v.integer == @as(i64, @intCast(expected_id))) {
+                    return line.toOwnedSlice(self.gpa);
+                }
+            }
+        }
+        return error.PluginTimeout;
+    }
+
+    fn handleIncomingPluginCallUnlocked(
+        self: *RpcPluginProcess,
+        method: []const u8,
+        req_id: ?i64,
+        params: std.json.Value,
+    ) anyerror!void {
+        const pobj: ?std.json.ObjectMap = if (params == .object) params.object else null;
+
+        if (std.mem.eql(u8, method, "ui/notify")) {
+            const msg = if (pobj) |o| getStr(o, "message") orelse "" else "";
+            const lvl_str = if (pobj) |o| getStr(o, "level") orelse "info" else "info";
+            self.ui_host.notify(ui.NotifyLevel.fromString(lvl_str), msg);
+            if (req_id) |id| try self.writeRpcResponseUnlocked(id, "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, method, "ui/set_status")) {
+            const key = if (pobj) |o| getStr(o, "key") orelse "default" else "default";
+            const text = if (pobj) |o| getStr(o, "text") else null;
+            try self.ui_host.setStatus(self.plugin_name, key, text);
+            if (req_id) |id| try self.writeRpcResponseUnlocked(id, "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, method, "ui/set_widget")) {
+            const key = if (pobj) |o| getStr(o, "key") orelse "default" else "default";
+            var lines_list: std.ArrayList([]const u8) = .empty;
+            defer lines_list.deinit(self.gpa);
+            var has_lines = false;
+            if (pobj) |o| {
+                if (o.get("lines")) |lv| {
+                    if (lv == .array) {
+                        has_lines = true;
+                        for (lv.array.items) |el| {
+                            if (el == .string) try lines_list.append(self.gpa, el.string);
+                        }
+                    }
+                }
+            }
+            if (has_lines and lines_list.items.len > 0) {
+                try self.ui_host.setWidget(self.plugin_name, key, lines_list.items);
+            } else {
+                try self.ui_host.setWidget(self.plugin_name, key, null);
+            }
+            if (req_id) |id| try self.writeRpcResponseUnlocked(id, "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, method, "ui/confirm")) {
+            const title = if (pobj) |o| getStr(o, "title") orelse self.plugin_name else self.plugin_name;
+            const message = if (pobj) |o| getStr(o, "message") orelse "" else "";
+            const ans = self.ui_host.confirm(title, message);
+            if (req_id) |id| {
+                if (ans) |ok| {
+                    try self.writeRpcResponseUnlocked(id, if (ok) "{\"confirmed\":true}" else "{\"confirmed\":false}");
+                } else {
+                    try self.writeRpcResponseUnlocked(id, "{\"cancelled\":true,\"confirmed\":false}");
+                }
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, method, "ui/select")) {
+            const title = if (pobj) |o| getStr(o, "title") orelse self.plugin_name else self.plugin_name;
+            var opts: std.ArrayList([]const u8) = .empty;
+            defer opts.deinit(self.gpa);
+            if (pobj) |o| {
+                if (o.get("options")) |ov| {
+                    if (ov == .array) {
+                        for (ov.array.items) |el| {
+                            if (el == .string) try opts.append(self.gpa, el.string);
+                        }
+                    }
+                }
+            }
+            const picked = self.ui_host.select(title, opts.items);
+            if (req_id) |id| {
+                if (picked) |idx| {
+                    var aw: Io.Writer.Allocating = .init(self.gpa);
+                    defer aw.deinit();
+                    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                    try jw.beginObject();
+                    try jw.objectField("index");
+                    try jw.write(idx);
+                    try jw.objectField("value");
+                    try jw.write(opts.items[idx]);
+                    try jw.endObject();
+                    try self.writeRpcResponseUnlocked(id, aw.written());
+                } else {
+                    try self.writeRpcResponseUnlocked(id, "{\"cancelled\":true}");
+                }
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, method, "ui/input")) {
+            const title = if (pobj) |o| getStr(o, "title") orelse self.plugin_name else self.plugin_name;
+            const placeholder = if (pobj) |o| getStr(o, "placeholder") orelse "" else "";
+            const val_opt = self.ui_host.input(title, placeholder);
+            defer if (val_opt) |v| self.gpa.free(v);
+            if (req_id) |id| {
+                if (val_opt) |v| {
+                    var aw: Io.Writer.Allocating = .init(self.gpa);
+                    defer aw.deinit();
+                    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                    try jw.beginObject();
+                    try jw.objectField("value");
+                    try jw.write(v);
+                    try jw.endObject();
+                    try self.writeRpcResponseUnlocked(id, aw.written());
+                } else {
+                    try self.writeRpcResponseUnlocked(id, "{\"cancelled\":true}");
+                }
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, method, "ui/custom")) {
+            const title = if (pobj) |o| getStr(o, "title") orelse self.plugin_name else self.plugin_name;
+            var init_lines: std.ArrayList([]const u8) = .empty;
+            defer init_lines.deinit(self.gpa);
+            if (pobj) |o| {
+                if (o.get("lines")) |lv| {
+                    if (lv == .array) {
+                        for (lv.array.items) |el| {
+                            if (el == .string) try init_lines.append(self.gpa, el.string);
+                        }
+                    }
+                }
+            }
+
+            const on_key_cb = struct {
+                fn step(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, key: []const u8, width: usize) anyerror!ui.CustomCardStep {
+                    const proc: *RpcPluginProcess = @ptrCast(@alignCast(ctx_ptr.?));
+                    var aw: Io.Writer.Allocating = .init(alloc);
+                    defer aw.deinit();
+                    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+                    try jw.beginObject();
+                    try jw.objectField("key");
+                    try jw.write(key);
+                    try jw.objectField("width");
+                    try jw.write(width);
+                    try jw.endObject();
+
+                    const resp = try proc.rpcRequestUnlocked("ui/key", aw.written());
+                    defer alloc.free(resp);
+
+                    var p = try std.json.parseFromSlice(std.json.Value, alloc, resp, .{});
+                    defer p.deinit();
+                    if (p.value != .object) return .{ .done = true };
+                    const res_v = p.value.object.get("result") orelse return .{ .done = true };
+                    if (res_v != .object) return .{ .done = true };
+
+                    const done = if (res_v.object.get("done")) |dv| (dv == .bool and dv.bool) else false;
+                    var out_lines: std.ArrayList([]u8) = .empty;
+                    errdefer {
+                        for (out_lines.items) |l| alloc.free(l);
+                        out_lines.deinit(alloc);
+                    }
+                    if (res_v.object.get("lines")) |lv| {
+                        if (lv == .array) {
+                            for (lv.array.items) |el| {
+                                if (el == .string) try out_lines.append(alloc, try alloc.dupe(u8, el.string));
+                            }
+                        }
+                    }
+                    const result_json: ?[]u8 = if (res_v.object.get("result")) |rv|
+                        try std.json.Stringify.valueAlloc(alloc, rv, .{})
+                    else
+                        null;
+
+                    return .{
+                        .done = done,
+                        .lines = try out_lines.toOwnedSlice(alloc),
+                        .result_json = result_json,
+                    };
+                }
+            }.step;
+
+            const custom_res = try self.ui_host.openCustom(title, init_lines.items, self, on_key_cb);
+            defer if (custom_res) |r| self.gpa.free(r);
+            if (req_id) |id| {
+                if (custom_res) |r| {
+                    const wrapped = try std.fmt.allocPrint(self.gpa, "{{\"result\":{s}}}", .{r});
+                    defer self.gpa.free(wrapped);
+                    try self.writeRpcResponseUnlocked(id, wrapped);
+                } else {
+                    try self.writeRpcResponseUnlocked(id, "{\"cancelled\":true}");
+                }
+            }
+            return;
+        }
+
+        if (req_id) |id| {
+            try self.writeRpcResponseUnlocked(id, "{\"error\":\"unknown_ui_method\"}");
+        }
+    }
+};
+
 pub const PluginManager = struct {
     gpa: std.mem.Allocator,
     io: Io,
+    ui_host: ui.UiHost,
     plugins: std.ArrayList(LoadedPlugin) = .empty,
     peer_profiles: std.ArrayList(PeerProfile) = .empty,
+    rpc_plugins: std.ArrayList(*RpcPluginProcess) = .empty,
+    tools: std.ArrayList(RegisteredTool) = .empty,
+    commands: std.ArrayList(RegisteredCommand) = .empty,
+    hook_bindings: std.ArrayList(*RpcHookBinding) = .empty,
+    disabled_names: std.ArrayList([]u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: Io) PluginManager {
-        return .{ .gpa = gpa, .io = io };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .ui_host = ui.UiHost.init(gpa, io),
+        };
     }
 
     pub fn deinit(self: *PluginManager) void {
-        for (self.plugins.items) |*p| p.deinit(self.gpa);
+        self.clearLoaded();
         self.plugins.deinit(self.gpa);
-        for (self.peer_profiles.items) |*pp| pp.deinit(self.gpa);
         self.peer_profiles.deinit(self.gpa);
+        self.rpc_plugins.deinit(self.gpa);
+        self.tools.deinit(self.gpa);
+        self.commands.deinit(self.gpa);
+        self.hook_bindings.deinit(self.gpa);
+        for (self.disabled_names.items) |n| self.gpa.free(n);
+        self.disabled_names.deinit(self.gpa);
+        self.ui_host.deinit();
     }
 
-    /// Loads `.badger/config.json` (if present) and scans `.badger/plugins/*/plugin.json`
-    /// plus `~/.badger/plugins/*/plugin.json`.
+    fn clearLoaded(self: *PluginManager) void {
+        for (self.rpc_plugins.items) |proc| proc.deinit();
+        self.rpc_plugins.clearRetainingCapacity();
+
+        for (self.hook_bindings.items) |hb| {
+            hb.deinit(self.gpa);
+            self.gpa.destroy(hb);
+        }
+        self.hook_bindings.clearRetainingCapacity();
+
+        for (self.tools.items) |*t| t.deinit(self.gpa);
+        self.tools.clearRetainingCapacity();
+
+        for (self.commands.items) |*c| c.deinit(self.gpa);
+        self.commands.clearRetainingCapacity();
+
+        for (self.plugins.items) |*p| p.deinit(self.gpa);
+        self.plugins.clearRetainingCapacity();
+
+        for (self.peer_profiles.items) |*pp| pp.deinit(self.gpa);
+        self.peer_profiles.clearRetainingCapacity();
+
+        self.ui_host.clearAll();
+    }
+
+    pub fn registerBuiltins(self: *PluginManager) !void {
+        const builtins = [_]struct { name: []const u8, desc: []const u8 }{
+            .{ .name = "core-tools", .desc = "Built-in file and shell tools (read_file, write_file, edit_file, list_files, grep, bash)" },
+            .{ .name = "peers", .desc = "Built-in sibling peer tools (spawn_agent, send_message, read_messages, list_agents)" },
+            .{ .name = "approvals", .desc = "Built-in interactive pre-tool approval cards" },
+        };
+        for (builtins) |b| {
+            if (self.findPluginIndex(b.name) != null) continue;
+            try self.plugins.append(self.gpa, .{
+                .name = try self.gpa.dupe(u8, b.name),
+                .version = try self.gpa.dupe(u8, "0.1.0"),
+                .description = try self.gpa.dupe(u8, b.desc),
+                .path = try self.gpa.dupe(u8, "builtin"),
+                .kind = .builtin,
+                .enabled = !self.isDisabledByConfig(b.name),
+            });
+        }
+    }
+
+    /// Loads built-in plugins, `.badger/config.json`, `.badger/plugins/*/plugin.json`,
+    /// `~/.badger/config.json`, and `~/.badger/plugins/*/plugin.json`.
     pub fn loadAll(
         self: *PluginManager,
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
         home_dir: ?[]const u8,
     ) !void {
+        try self.registerBuiltins();
+
         // 1. Project-local config
         self.loadManifestFile(".badger/config.json", "project-config", hook_reg, mcp_mgr, false) catch {};
 
         // 2. Project-local plugins: .badger/plugins/<name>/plugin.json
         self.scanPluginsDir(".badger/plugins", hook_reg, mcp_mgr) catch {};
 
-        // 3. User-global plugins: ~/.badger/plugins/<name>/plugin.json
+        // 3. User-global config & plugins: ~/.badger/plugins/<name>/plugin.json
         if (home_dir) |home| {
             const global_cfg = std.fmt.allocPrint(self.gpa, "{s}/.badger/config.json", .{home}) catch return;
             defer self.gpa.free(global_cfg);
@@ -69,6 +566,37 @@ pub const PluginManager = struct {
             const global_plugins = std.fmt.allocPrint(self.gpa, "{s}/.badger/plugins", .{home}) catch return;
             defer self.gpa.free(global_plugins);
             self.scanPluginsDir(global_plugins, hook_reg, mcp_mgr) catch {};
+        }
+
+        self.applyDisabledConfig();
+    }
+
+    /// Hot-reloads all plugins (shuts down RPC plugins, clears external hooks/widgets/statuses, rescans).
+    pub fn reload(
+        self: *PluginManager,
+        hook_reg: *hooks.HookRegistry,
+        mcp_mgr: *mcp.McpManager,
+        home_dir: ?[]const u8,
+    ) !void {
+        // Remember user-toggled disabled plugin names across reload
+        var prev_disabled: std.ArrayList([]u8) = .empty;
+        defer {
+            for (prev_disabled.items) |n| self.gpa.free(n);
+            prev_disabled.deinit(self.gpa);
+        }
+        for (self.plugins.items) |p| {
+            if (!p.enabled) try prev_disabled.append(self.gpa, try self.gpa.dupe(u8, p.name));
+        }
+
+        hook_reg.clearExternalHooks();
+        self.clearLoaded();
+        for (self.disabled_names.items) |n| self.gpa.free(n);
+        self.disabled_names.clearRetainingCapacity();
+
+        try self.loadAll(hook_reg, mcp_mgr, home_dir);
+
+        for (prev_disabled.items) |name| {
+            _ = self.setPluginEnabled(name, false);
         }
     }
 
@@ -122,16 +650,52 @@ pub const PluginManager = struct {
         const ver_str = getStr(root, "version") orelse "0.1.0";
         const desc_str = getStr(root, "description") orelse "";
 
+        // Support `disabled_plugins: ["peers", ...]` in config.json
+        if (root.get("disabled_plugins")) |dp_v| {
+            if (dp_v == .array) {
+                for (dp_v.array.items) |el| {
+                    if (el == .string and !self.isDisabledByConfig(el.string)) {
+                        try self.disabled_names.append(self.gpa, try self.gpa.dupe(u8, el.string));
+                    }
+                }
+            }
+        }
+
+        // Skip duplicate external plugins (project-local overrides global)
+        if (record_plugin and self.findPluginIndex(name_str) != null) return;
+
+        var rpc_idx: ?usize = null;
+        var kind: PluginKind = .manifest;
+        const disabled = self.isDisabledByConfig(name_str);
+
+        // Optional persistent NDJSON-RPC entry point
+        if (record_plugin and !disabled) {
+            if (root.get("entry")) |entry_v| {
+                const plugin_dir = std.fs.path.dirname(path) orelse ".";
+                if (try self.parseEntryArgv(entry_v, plugin_dir)) |entry_argv| {
+                    if (self.spawnAndInitializeRpcPlugin(name_str, plugin_dir, entry_argv, hook_reg)) |idx| {
+                        rpc_idx = idx;
+                        kind = .rpc;
+                    } else |err| {
+                        std.debug.print("[plugin:{s}] failed to start entry: {s}\n", .{ name_str, @errorName(err) });
+                    }
+                }
+            }
+        }
+
         if (record_plugin) {
             try self.plugins.append(self.gpa, .{
                 .name = try self.gpa.dupe(u8, name_str),
                 .version = try self.gpa.dupe(u8, ver_str),
                 .description = try self.gpa.dupe(u8, desc_str),
                 .path = try self.gpa.dupe(u8, path),
+                .kind = kind,
+                .enabled = !disabled,
+                .rpc_index = rpc_idx,
             });
         }
 
-        // Register lifecycle hooks
+        // Register static shell lifecycle hooks
         if (root.get("hooks")) |hooks_v| {
             if (hooks_v == .array) {
                 for (hooks_v.array.items) |h_item| {
@@ -148,17 +712,7 @@ pub const PluginManager = struct {
         // Register peer profiles
         if (root.get("peer_profiles")) |pp_v| {
             if (pp_v == .array) {
-                for (pp_v.array.items) |p_item| {
-                    if (p_item != .object) continue;
-                    const pname = getStr(p_item.object, "name") orelse continue;
-                    const sp = getStr(p_item.object, "system_prompt") orelse continue;
-                    const model = getStr(p_item.object, "model");
-                    try self.peer_profiles.append(self.gpa, .{
-                        .name = try self.gpa.dupe(u8, pname),
-                        .system_prompt = try self.gpa.dupe(u8, sp),
-                        .model = if (model) |m| try self.gpa.dupe(u8, m) else null,
-                    });
-                }
+                try self.appendPeerProfilesFromJson(pp_v.array.items);
             }
         }
 
@@ -212,6 +766,415 @@ pub const PluginManager = struct {
         }
     }
 
+    fn parseEntryArgv(self: *PluginManager, entry_v: std.json.Value, plugin_dir: []const u8) !?[][]u8 {
+        var list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (list.items) |a| self.gpa.free(a);
+            list.deinit(self.gpa);
+        }
+
+        if (entry_v == .string and entry_v.string.len > 0) {
+            const resolved = try resolvePluginArg(self.gpa, plugin_dir, entry_v.string, true);
+            try list.append(self.gpa, resolved);
+            return try list.toOwnedSlice(self.gpa);
+        }
+
+        if (entry_v == .array and entry_v.array.items.len > 0) {
+            for (entry_v.array.items, 0..) |el, idx| {
+                if (el != .string) continue;
+                const resolved = try resolvePluginArg(self.gpa, plugin_dir, el.string, idx > 0 or std.mem.startsWith(u8, el.string, "./"));
+                try list.append(self.gpa, resolved);
+            }
+            if (list.items.len > 0) return try list.toOwnedSlice(self.gpa);
+        }
+
+        return null;
+    }
+
+    fn spawnAndInitializeRpcPlugin(
+        self: *PluginManager,
+        plugin_name: []const u8,
+        plugin_dir: []const u8,
+        entry_argv: [][]u8,
+        hook_reg: *hooks.HookRegistry,
+    ) !usize {
+        const proc = try RpcPluginProcess.init(self.gpa, self.io, plugin_name, plugin_dir, entry_argv, &self.ui_host);
+        errdefer proc.deinit();
+
+        try proc.start();
+
+        var params_aw: Io.Writer.Allocating = .init(self.gpa);
+        defer params_aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &params_aw.writer };
+        try jw.beginObject();
+        try jw.objectField("protocol");
+        try jw.write("badger-plugin/1");
+        try jw.objectField("plugin_name");
+        try jw.write(plugin_name);
+        try jw.objectField("plugin_dir");
+        try jw.write(plugin_dir);
+        try jw.objectField("has_ui");
+        try jw.write(self.ui_host.hasUi());
+        try jw.endObject();
+
+        const resp = try proc.rpcRequest("initialize", params_aw.written());
+        defer self.gpa.free(resp);
+
+        const rpc_index = self.rpc_plugins.items.len;
+        try self.rpc_plugins.append(self.gpa, proc);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp, .{}) catch return rpc_index;
+        defer parsed.deinit();
+        if (parsed.value != .object) return rpc_index;
+        const result_v = parsed.value.object.get("result") orelse return rpc_index;
+        if (result_v != .object) return rpc_index;
+        const res = result_v.object;
+
+        // Register tools declared by plugin
+        if (res.get("tools")) |tv| {
+            if (tv == .array) {
+                for (tv.array.items) |t_item| {
+                    if (t_item != .object) continue;
+                    const tname = getStr(t_item.object, "name") orelse continue;
+                    const tdesc = getStr(t_item.object, "description") orelse "";
+                    const params_json = blk: {
+                        if (t_item.object.get("parameters")) |pv| {
+                            break :blk try std.json.Stringify.valueAlloc(self.gpa, pv, .{});
+                        }
+                        break :blk try self.gpa.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
+                    };
+                    errdefer self.gpa.free(params_json);
+
+                    try self.tools.append(self.gpa, .{
+                        .plugin_name = try self.gpa.dupe(u8, plugin_name),
+                        .rpc_index = rpc_index,
+                        .name = try self.gpa.dupe(u8, tname),
+                        .description = try self.gpa.dupe(u8, tdesc),
+                        .parameters_json = params_json,
+                    });
+                }
+            }
+        }
+
+        // Register slash commands declared by plugin
+        if (res.get("commands")) |cv| {
+            if (cv == .array) {
+                for (cv.array.items) |c_item| {
+                    if (c_item != .object) continue;
+                    const raw_name = getStr(c_item.object, "name") orelse continue;
+                    if (raw_name.len == 0) continue;
+                    const norm_name = if (raw_name[0] == '/')
+                        try self.gpa.dupe(u8, raw_name)
+                    else
+                        try std.fmt.allocPrint(self.gpa, "/{s}", .{raw_name});
+                    errdefer self.gpa.free(norm_name);
+                    const cdesc = getStr(c_item.object, "description") orelse "Plugin command";
+                    try self.commands.append(self.gpa, .{
+                        .plugin_name = try self.gpa.dupe(u8, plugin_name),
+                        .rpc_index = rpc_index,
+                        .name = norm_name,
+                        .description = try self.gpa.dupe(u8, cdesc),
+                    });
+                }
+            }
+        }
+
+        // Register lifecycle hooks declared by plugin
+        if (res.get("hooks")) |hv| {
+            if (hv == .array) {
+                for (hv.array.items) |h_item| {
+                    const ev_str: ?[]const u8 = if (h_item == .string)
+                        h_item.string
+                    else if (h_item == .object)
+                        getStr(h_item.object, "event")
+                    else
+                        null;
+                    const ev = hooks.Event.fromString(ev_str orelse continue) orelse continue;
+                    const matcher: ?[]const u8 = if (h_item == .object) getStr(h_item.object, "matcher") else null;
+
+                    const binding = try self.gpa.create(RpcHookBinding);
+                    errdefer self.gpa.destroy(binding);
+                    binding.* = .{
+                        .mgr = self,
+                        .plugin_name = try self.gpa.dupe(u8, plugin_name),
+                        .rpc_index = rpc_index,
+                    };
+                    try self.hook_bindings.append(self.gpa, binding);
+                    try hook_reg.addPluginHook(ev, matcher, plugin_name, binding, dispatchRpcHookCallback);
+                }
+            }
+        }
+
+        // Register peer profiles declared by plugin
+        if (res.get("peer_profiles")) |pp_v| {
+            if (pp_v == .array) {
+                try self.appendPeerProfilesFromJson(pp_v.array.items);
+            }
+        }
+
+        return rpc_index;
+    }
+
+    fn appendPeerProfilesFromJson(self: *PluginManager, items: []const std.json.Value) !void {
+        for (items) |p_item| {
+            if (p_item != .object) continue;
+            const pname = getStr(p_item.object, "name") orelse continue;
+            const sp = getStr(p_item.object, "system_prompt") orelse continue;
+            const model = getStr(p_item.object, "model");
+            try self.peer_profiles.append(self.gpa, .{
+                .name = try self.gpa.dupe(u8, pname),
+                .system_prompt = try self.gpa.dupe(u8, sp),
+                .model = if (model) |m| try self.gpa.dupe(u8, m) else null,
+            });
+        }
+    }
+
+    pub fn findPluginIndex(self: *const PluginManager, name: []const u8) ?usize {
+        for (self.plugins.items, 0..) |p, idx| {
+            if (std.mem.eql(u8, p.name, name)) return idx;
+        }
+        return null;
+    }
+
+    pub fn isPluginEnabled(self: *const PluginManager, name: []const u8) bool {
+        if (self.findPluginIndex(name)) |idx| {
+            return self.plugins.items[idx].enabled;
+        }
+        // Built-ins default to enabled even if loadAll wasn't called in minimal unit tests
+        return std.mem.eql(u8, name, "core-tools") or
+            std.mem.eql(u8, name, "peers") or
+            std.mem.eql(u8, name, "approvals");
+    }
+
+    pub fn setPluginEnabled(self: *PluginManager, name: []const u8, enabled: bool) bool {
+        const idx = self.findPluginIndex(name) orelse return false;
+        self.plugins.items[idx].enabled = enabled;
+        if (!enabled) {
+            self.ui_host.clearOwner(name);
+        }
+        return true;
+    }
+
+    fn isDisabledByConfig(self: *const PluginManager, name: []const u8) bool {
+        for (self.disabled_names.items) |d| {
+            if (std.mem.eql(u8, d, name)) return true;
+        }
+        return false;
+    }
+
+    fn applyDisabledConfig(self: *PluginManager) void {
+        for (self.plugins.items) |*p| {
+            if (self.isDisabledByConfig(p.name)) {
+                p.enabled = false;
+                self.ui_host.clearOwner(p.name);
+            }
+        }
+    }
+
+    /// Appends all active tool definitions (external plugins first so they can override built-ins,
+    /// then enabled built-in `core-tools` and `peers`).
+    pub fn appendToolDefs(self: *const PluginManager, out: *std.ArrayList(types.ToolDef)) !void {
+        // 1. Enabled external RPC plugin tools
+        for (self.tools.items) |t| {
+            if (!self.isPluginEnabled(t.plugin_name)) continue;
+            try out.append(self.gpa, .{
+                .name = t.name,
+                .description = t.description,
+                .parameters_json = t.parameters_json,
+            });
+        }
+
+        // 2. Built-in core-tools (skip any tool overridden by an enabled external plugin)
+        if (self.isPluginEnabled("core-tools")) {
+            for (tools.builtin_tool_defs) |def| {
+                if (self.hasActiveExternalTool(def.name)) continue;
+                try out.append(self.gpa, def);
+            }
+        }
+
+        // 3. Built-in peers tools
+        if (self.isPluginEnabled("peers")) {
+            for (tools.peer_tool_defs) |def| {
+                if (self.hasActiveExternalTool(def.name)) continue;
+                try out.append(self.gpa, def);
+            }
+        }
+    }
+
+    fn hasActiveExternalTool(self: *const PluginManager, tool_name: []const u8) bool {
+        for (self.tools.items) |t| {
+            if (std.mem.eql(u8, t.name, tool_name) and self.isPluginEnabled(t.plugin_name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Executes a tool registered by an enabled external RPC plugin, or returns null if not found.
+    pub fn tryCallTool(self: *PluginManager, tool_name: []const u8, arguments_json: []const u8) !?tools.ToolOutcome {
+        for (self.tools.items) |t| {
+            if (!std.mem.eql(u8, t.name, tool_name)) continue;
+            if (!self.isPluginEnabled(t.plugin_name)) continue;
+            if (t.rpc_index >= self.rpc_plugins.items.len) continue;
+
+            const proc = self.rpc_plugins.items[t.rpc_index];
+            var params_aw: Io.Writer.Allocating = .init(self.gpa);
+            defer params_aw.deinit();
+            var jw: std.json.Stringify = .{ .writer = &params_aw.writer };
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(tool_name);
+            try jw.objectField("arguments");
+            // Pass parsed JSON object if valid, otherwise raw string
+            if (std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{})) |arg_p| {
+                defer arg_p.deinit();
+                try jw.write(arg_p.value);
+            } else |_| {
+                try jw.write(arguments_json);
+            }
+            try jw.endObject();
+
+            const resp = proc.rpcRequest("tool/call", params_aw.written()) catch |err| {
+                return .{
+                    .summary = try std.fmt.allocPrint(self.gpa, "{s} (plugin error: {s})", .{ tool_name, @errorName(err) }),
+                    .output = try std.fmt.allocPrint(self.gpa, "Plugin '{s}' failed executing '{s}': {s}", .{ t.plugin_name, tool_name, @errorName(err) }),
+                    .is_error = true,
+                };
+            };
+            defer self.gpa.free(resp);
+
+            return try self.parseToolCallResponse(tool_name, resp);
+        }
+        return null;
+    }
+
+    fn parseToolCallResponse(self: *PluginManager, tool_name: []const u8, resp: []const u8) !tools.ToolOutcome {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp, .{}) catch {
+            return .{
+                .summary = try std.fmt.allocPrint(self.gpa, "{s} (ok)", .{tool_name}),
+                .output = try self.gpa.dupe(u8, resp),
+                .is_error = false,
+            };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{
+                .summary = try std.fmt.allocPrint(self.gpa, "{s} (ok)", .{tool_name}),
+                .output = try self.gpa.dupe(u8, resp),
+                .is_error = false,
+            };
+        }
+
+        if (parsed.value.object.get("error")) |err_v| {
+            const msg = if (err_v == .object) (getStr(err_v.object, "message") orelse "plugin error") else "plugin error";
+            return .{
+                .summary = try std.fmt.allocPrint(self.gpa, "{s} (error)", .{tool_name}),
+                .output = try self.gpa.dupe(u8, msg),
+                .is_error = true,
+            };
+        }
+
+        const res_v = parsed.value.object.get("result") orelse return .{
+            .summary = try std.fmt.allocPrint(self.gpa, "{s} (ok)", .{tool_name}),
+            .output = try self.gpa.dupe(u8, ""),
+            .is_error = false,
+        };
+        if (res_v != .object) {
+            return .{
+                .summary = try std.fmt.allocPrint(self.gpa, "{s} (ok)", .{tool_name}),
+                .output = try std.json.Stringify.valueAlloc(self.gpa, res_v, .{}),
+                .is_error = false,
+            };
+        }
+
+        const res = res_v.object;
+        const summary = if (getStr(res, "summary")) |s|
+            try self.gpa.dupe(u8, s)
+        else
+            try std.fmt.allocPrint(self.gpa, "{s} (plugin ok)", .{tool_name});
+        errdefer self.gpa.free(summary);
+
+        const output = if (getStr(res, "output")) |o|
+            try self.gpa.dupe(u8, o)
+        else
+            try std.json.Stringify.valueAlloc(self.gpa, res_v, .{});
+        errdefer self.gpa.free(output);
+
+        const is_error = if (res.get("is_error")) |iv| (iv == .bool and iv.bool) else false;
+
+        var render_lines: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (render_lines.items) |l| self.gpa.free(l);
+            render_lines.deinit(self.gpa);
+        }
+        if (res.get("render_lines")) |rlv| {
+            if (rlv == .array) {
+                for (rlv.array.items) |el| {
+                    if (el == .string) try render_lines.append(self.gpa, try self.gpa.dupe(u8, el.string));
+                }
+            }
+        }
+
+        return .{
+            .summary = summary,
+            .output = output,
+            .render_lines = try render_lines.toOwnedSlice(self.gpa),
+            .is_error = is_error,
+        };
+    }
+
+    /// Executes a slash command registered by an enabled RPC plugin, or returns null if not found.
+    pub fn tryRunCommand(self: *PluginManager, cmd_head: []const u8, args: []const u8) !?CommandResult {
+        for (self.commands.items) |c| {
+            if (!std.ascii.eqlIgnoreCase(c.name, cmd_head)) continue;
+            if (!self.isPluginEnabled(c.plugin_name)) continue;
+            if (c.rpc_index >= self.rpc_plugins.items.len) continue;
+
+            const proc = self.rpc_plugins.items[c.rpc_index];
+            var params_aw: Io.Writer.Allocating = .init(self.gpa);
+            defer params_aw.deinit();
+            var jw: std.json.Stringify = .{ .writer = &params_aw.writer };
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(c.name);
+            try jw.objectField("args");
+            try jw.write(args);
+            try jw.endObject();
+
+            const resp = proc.rpcRequest("command/run", params_aw.written()) catch |err| {
+                return .{
+                    .output = try std.fmt.allocPrint(self.gpa, "Command '{s}' failed: {s}", .{ c.name, @errorName(err) }),
+                    .is_error = true,
+                };
+            };
+            defer self.gpa.free(resp);
+
+            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp, .{}) catch {
+                return .{ .output = null, .is_error = false };
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) return .{ .output = null, .is_error = false };
+
+            if (parsed.value.object.get("error")) |ev| {
+                const msg = if (ev == .object) (getStr(ev.object, "message") orelse "command error") else "command error";
+                return .{ .output = try self.gpa.dupe(u8, msg), .is_error = true };
+            }
+
+            if (parsed.value.object.get("result")) |rv| {
+                if (rv == .object) {
+                    const out_str = getStr(rv.object, "output");
+                    const is_err = if (rv.object.get("is_error")) |iv| (iv == .bool and iv.bool) else false;
+                    return .{
+                        .output = if (out_str) |s| try self.gpa.dupe(u8, s) else null,
+                        .is_error = is_err,
+                    };
+                }
+            }
+            return .{ .output = null, .is_error = false };
+        }
+        return null;
+    }
+
     pub fn findPeerProfile(self: *const PluginManager, name: []const u8) ?PeerProfile {
         for (self.peer_profiles.items) |pp| {
             if (std.mem.eql(u8, pp.name, name)) return pp;
@@ -219,6 +1182,85 @@ pub const PluginManager = struct {
         return null;
     }
 };
+
+fn dispatchRpcHookCallback(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
+    const binding: *RpcHookBinding = @ptrCast(@alignCast(ctx_ptr.?));
+    if (!binding.mgr.isPluginEnabled(binding.plugin_name)) return .{ .allow = true };
+    if (binding.rpc_index >= binding.mgr.rpc_plugins.items.len) return .{ .allow = true };
+    const proc = binding.mgr.rpc_plugins.items[binding.rpc_index];
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    jw.beginObject() catch return .{ .allow = true };
+    jw.objectField("event") catch return .{ .allow = true };
+    jw.write(payload.event.asString()) catch return .{ .allow = true };
+    jw.objectField("agent") catch return .{ .allow = true };
+    jw.write(payload.agent_name) catch return .{ .allow = true };
+    if (payload.tool_name) |v| {
+        jw.objectField("tool_name") catch return .{ .allow = true };
+        jw.write(v) catch return .{ .allow = true };
+    }
+    if (payload.tool_args) |v| {
+        jw.objectField("tool_args") catch return .{ .allow = true };
+        jw.write(v) catch return .{ .allow = true };
+    }
+    if (payload.tool_output) |v| {
+        jw.objectField("tool_output") catch return .{ .allow = true };
+        jw.write(v) catch return .{ .allow = true };
+    }
+    if (payload.peer_name) |v| {
+        jw.objectField("peer_name") catch return .{ .allow = true };
+        jw.write(v) catch return .{ .allow = true };
+    }
+    if (payload.message) |v| {
+        jw.objectField("message") catch return .{ .allow = true };
+        jw.write(v) catch return .{ .allow = true };
+    }
+    jw.endObject() catch return .{ .allow = true };
+
+    const resp = proc.rpcRequest("hook/fire", aw.written()) catch return .{ .allow = true };
+    defer gpa.free(resp);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, resp, .{}) catch return .{ .allow = true };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{ .allow = true };
+    const res_v = parsed.value.object.get("result") orelse return .{ .allow = true };
+    if (res_v != .object) return .{ .allow = true };
+
+    if (getStr(res_v.object, "action")) |act| {
+        const reason_opt = getStr(res_v.object, "reason");
+        if (std.mem.eql(u8, act, "block")) {
+            return .{
+                .allow = false,
+                .reason = gpa.dupe(u8, reason_opt orelse "blocked by plugin hook") catch null,
+            };
+        }
+        if (std.mem.eql(u8, act, "ask")) {
+            return .{
+                .allow = true,
+                .ask = true,
+                .reason = if (reason_opt) |r| gpa.dupe(u8, r) catch null else null,
+            };
+        }
+    }
+    return .{ .allow = true };
+}
+
+fn resolvePluginArg(gpa: std.mem.Allocator, plugin_dir: []const u8, arg: []const u8, allow_relative: bool) ![]u8 {
+    if (!allow_relative) return gpa.dupe(u8, arg);
+    if (std.fs.path.isAbsolute(arg)) return gpa.dupe(u8, arg);
+    if (std.mem.startsWith(u8, arg, "./")) {
+        return std.fmt.allocPrint(gpa, "{s}/{s}", .{ plugin_dir, arg[2..] });
+    }
+    // If the argument looks like a local script file in plugin_dir (contains '.' or '/'), resolve relative to plugin_dir
+    if (std.mem.indexOfScalar(u8, arg, '/') != null or std.mem.indexOfScalar(u8, arg, '.') != null) {
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            return std.fmt.allocPrint(gpa, "{s}/{s}", .{ plugin_dir, arg });
+        }
+    }
+    return gpa.dupe(u8, arg);
+}
 
 fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
@@ -254,4 +1296,160 @@ test "PluginManager parses plugin manifest hooks and peer profiles" {
     try std.testing.expectEqualStrings("security-guard", pm.plugins.items[0].name);
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
     try std.testing.expect(pm.findPeerProfile("reviewer") != null);
+}
+
+test "PluginManager registers built-ins and respects disable toggle" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+
+    try pm.registerBuiltins();
+    try std.testing.expect(pm.isPluginEnabled("core-tools"));
+    try std.testing.expect(pm.isPluginEnabled("peers"));
+    try std.testing.expect(pm.isPluginEnabled("approvals"));
+
+    var defs: std.ArrayList(types.ToolDef) = .empty;
+    defer defs.deinit(gpa);
+    try pm.appendToolDefs(&defs);
+    try std.testing.expectEqual(tools.builtin_tool_defs.len + tools.peer_tool_defs.len, defs.items.len);
+
+    try std.testing.expect(pm.setPluginEnabled("peers", false));
+    defs.clearRetainingCapacity();
+    try pm.appendToolDefs(&defs);
+    try std.testing.expectEqual(tools.builtin_tool_defs.len, defs.items.len);
+}
+
+test "End-to-end RPC plugin todo-board: tools, hooks, commands, and 3-tier UI" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const MockState = struct {
+        notify_count: usize = 0,
+        confirm_count: usize = 0,
+        custom_seen_toggled_line: bool = false,
+    };
+    var mock_state: MockState = .{};
+
+    const MockUi = struct {
+        fn notify(ctx: ?*anyopaque, _: ui.NotifyLevel, _: []const u8) void {
+            const st: *MockState = @ptrCast(@alignCast(ctx.?));
+            st.notify_count += 1;
+        }
+        fn confirm(ctx: ?*anyopaque, _: []const u8, _: []const u8) ?bool {
+            const st: *MockState = @ptrCast(@alignCast(ctx.?));
+            st.confirm_count += 1;
+            return true;
+        }
+        fn custom(
+            ctx: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: []const u8,
+            _: []const []const u8,
+            cb_ctx: ?*anyopaque,
+            on_key: ui.CustomKeyCallback,
+        ) anyerror!?[]u8 {
+            const st: *MockState = @ptrCast(@alignCast(ctx.?));
+            const keys = [_][]const u8{ "down", "space", "enter" };
+            for (keys) |k| {
+                var step = try on_key(cb_ctx, alloc, k, 80);
+                if (step.done) {
+                    const out = step.result_json;
+                    step.result_json = null;
+                    step.deinit(alloc);
+                    return out;
+                }
+                for (step.lines) |line| {
+                    if (std.mem.indexOf(u8, line, "[x] Write tests") != null) {
+                        st.custom_seen_toggled_line = true;
+                    }
+                }
+                step.deinit(alloc);
+            }
+            return null;
+        }
+    };
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    pm.ui_host.setBackend(.{
+        .ctx = &mock_state,
+        .has_ui = true,
+        .notify_fn = MockUi.notify,
+        .confirm_fn = MockUi.confirm,
+        .custom_fn = MockUi.custom,
+    });
+
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    try pm.loadManifestFile("examples/plugins/todo-board/plugin.json", "todo-board", &hr, &mm, true);
+    try std.testing.expectEqual(@as(usize, 1), pm.plugins.items.len);
+    try std.testing.expectEqual(PluginKind.rpc, pm.plugins.items[0].kind);
+    try std.testing.expectEqual(@as(usize, 3), pm.tools.items.len);
+    try std.testing.expectEqual(@as(usize, 1), pm.commands.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hr.plugin_hooks.items.len);
+
+    // 1. Plugin tool calls + Tier-2 render_lines + Tier-1 status/widget/notify
+    var out1 = (try pm.tryCallTool("todo_add", "{\"text\":\"Build plugin runtime\"}")).?;
+    defer out1.deinit(gpa);
+    try std.testing.expect(!out1.is_error);
+    try std.testing.expect(out1.render_lines.len >= 1);
+
+    var out2 = (try pm.tryCallTool("todo_add", "{\"text\":\"Write tests\"}")).?;
+    defer out2.deinit(gpa);
+    try std.testing.expect(!out2.is_error);
+    try std.testing.expectEqual(@as(usize, 2), mock_state.notify_count);
+
+    const status_before = try pm.ui_host.formatStatusesAlloc(gpa);
+    defer gpa.free(status_before);
+    try std.testing.expectEqualStrings("todos 0/2", status_before);
+
+    const widgets_before = try pm.ui_host.snapshotWidgetLines(gpa);
+    defer {
+        for (widgets_before) |w| gpa.free(w);
+        gpa.free(widgets_before);
+    }
+    try std.testing.expect(widgets_before.len >= 3);
+
+    // 2. Plugin hook blocks forbidden payload and allows normal payload
+    var dec_block = try hr.dispatch(.{
+        .event = .pre_tool,
+        .agent_name = "main",
+        .tool_name = "todo_add",
+        .tool_args = "{\"text\":\"BLOCK_ME\"}",
+    });
+    defer dec_block.deinit(gpa);
+    try std.testing.expect(!dec_block.allow);
+
+    var dec_allow = try hr.dispatch(.{
+        .event = .pre_tool,
+        .agent_name = "main",
+        .tool_name = "todo_add",
+        .tool_args = "{\"text\":\"Ship it\"}",
+    });
+    defer dec_allow.deinit(gpa);
+    try std.testing.expect(dec_allow.allow);
+
+    // 3. Plugin slash command `/todo` drives Tier-3 interactive `ui/custom` card
+    var cmd_res = (try pm.tryRunCommand("/todo", "")).?;
+    defer cmd_res.deinit(gpa);
+    try std.testing.expect(!cmd_res.is_error);
+    try std.testing.expect(mock_state.custom_seen_toggled_line);
+
+    const status_after = try pm.ui_host.formatStatusesAlloc(gpa);
+    defer gpa.free(status_after);
+    try std.testing.expectEqualStrings("todos 1/2", status_after);
+
+    // 4. `/todo clear` drives Tier-1 `ui/confirm` and clears chrome
+    var clear_res = (try pm.tryRunCommand("/todo", "clear")).?;
+    defer clear_res.deinit(gpa);
+    try std.testing.expect(!clear_res.is_error);
+    try std.testing.expectEqual(@as(usize, 1), mock_state.confirm_count);
+
+    const status_cleared = try pm.ui_host.formatStatusesAlloc(gpa);
+    defer gpa.free(status_cleared);
+    try std.testing.expectEqualStrings("", status_cleared);
 }

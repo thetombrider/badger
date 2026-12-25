@@ -9,7 +9,7 @@ const session = @import("session.zig");
 pub const AgentCallbacks = struct {
     ctx: ?*anyopaque = null,
     on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
-    on_tool_result: ?*const fn (ctx: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, is_error: bool) void = null,
+    on_tool_result: ?*const fn (ctx: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, render_lines: []const []const u8, is_error: bool) void = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
@@ -125,8 +125,7 @@ pub const Agent = struct {
 
         var tool_defs: std.ArrayList(types.ToolDef) = .empty;
         defer tool_defs.deinit(self.gpa);
-        try tool_defs.appendSlice(self.gpa, tools.builtin_tool_defs);
-        try tool_defs.appendSlice(self.gpa, tools.peer_tool_defs);
+        try self.hub.plugin_mgr.appendToolDefs(&tool_defs);
         try self.hub.mcp_mgr.appendToolDefs(&tool_defs);
 
         var final_text: std.ArrayList(u8) = .empty;
@@ -192,7 +191,7 @@ pub const Agent = struct {
                     self.hub.publishEvent("tool", self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
                 }
                 if (callbacks.on_tool_result) |cb| {
-                    cb(callbacks.ctx, self.name, tc.name, outcome.summary, outcome.is_error);
+                    cb(callbacks.ctx, self.name, tc.name, outcome.summary, outcome.render_lines, outcome.is_error);
                 }
 
                 const max_model_bytes = 24 * 1024;
@@ -268,11 +267,18 @@ pub const Agent = struct {
         }
 
         const outcome: tools.ToolOutcome = blk: {
-            if (try self.tryExecPeerTool(tc.name, tc.arguments)) |peer_out| {
-                break :blk peer_out;
+            if (try self.hub.plugin_mgr.tryCallTool(tc.name, tc.arguments)) |plugin_out| {
+                break :blk plugin_out;
             }
-            if (try tools.executeBuiltin(self.gpa, self.io, tc.name, tc.arguments)) |builtin_out| {
-                break :blk builtin_out;
+            if (self.hub.plugin_mgr.isPluginEnabled("peers")) {
+                if (try self.tryExecPeerTool(tc.name, tc.arguments)) |peer_out| {
+                    break :blk peer_out;
+                }
+            }
+            if (self.hub.plugin_mgr.isPluginEnabled("core-tools")) {
+                if (try tools.executeBuiltin(self.gpa, self.io, tc.name, tc.arguments)) |builtin_out| {
+                    break :blk builtin_out;
+                }
             }
             if (try self.hub.mcp_mgr.tryCallTool(tc.name, tc.arguments)) |mcp_text| {
                 break :blk .{
