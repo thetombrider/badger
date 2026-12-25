@@ -1023,9 +1023,22 @@ pub const PluginManager = struct {
 
         hook_reg.removeShellHooksBySource(p.name);
         mcp_mgr.removeServersBySource(p.name);
+        self.removePeerProfilesBySource(p.name);
         try self.registerManifestFeatures(root, p.name, hook_reg, mcp_mgr);
         self.plugins.items[idx].enabled = true;
         return true;
+    }
+
+    fn removePeerProfilesBySource(self: *PluginManager, source: []const u8) void {
+        var i: usize = 0;
+        while (i < self.peer_profiles.items.len) {
+            if (std.mem.eql(u8, self.peer_profiles.items[i].source, source)) {
+                var rem = self.peer_profiles.orderedRemove(i);
+                rem.deinit(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn isDisabledByConfig(self: *const PluginManager, name: []const u8) bool {
