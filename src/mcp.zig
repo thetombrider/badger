@@ -415,7 +415,15 @@ pub const McpManager = struct {
         }
         try srv.connect();
         const idx = self.servers.items.len;
+        const prev_tools_len = self.tools.items.len;
         try self.servers.append(self.gpa, srv);
+        errdefer {
+            _ = self.servers.pop();
+            while (self.tools.items.len > prev_tools_len) {
+                var rem = self.tools.pop().?;
+                rem.deinit(self.gpa);
+            }
+        }
         try srv.listTools(idx, &self.tools);
     }
 
