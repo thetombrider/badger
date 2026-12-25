@@ -589,6 +589,7 @@ pub const PluginManager = struct {
         }
 
         hook_reg.clearExternalHooks();
+        mcp_mgr.clear();
         self.clearLoaded();
         for (self.disabled_names.items) |n| self.gpa.free(n);
         self.disabled_names.clearRetainingCapacity();

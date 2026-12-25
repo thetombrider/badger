@@ -361,13 +361,19 @@ pub const McpManager = struct {
         return .{ .gpa = gpa, .io = io };
     }
 
-    pub fn deinit(self: *McpManager) void {
+    pub fn clear(self: *McpManager) void {
         for (self.tools.items) |*t| t.deinit(self.gpa);
-        self.tools.deinit(self.gpa);
+        self.tools.clearRetainingCapacity();
         for (self.servers.items) |s| {
             s.deinit();
             self.gpa.destroy(s);
         }
+        self.servers.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *McpManager) void {
+        self.clear();
+        self.tools.deinit(self.gpa);
         self.servers.deinit(self.gpa);
     }
 
