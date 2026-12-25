@@ -390,6 +390,119 @@ pub fn buildSkillsSystemPrompt(
     return try aw.toOwnedSlice();
 }
 
+pub fn upsertMcpServerInConfig(
+    gpa: std.mem.Allocator,
+    io: Io,
+    config_path: []const u8,
+    name: []const u8,
+    url: ?[]const u8,
+    auth_header: ?[]const u8,
+    command: ?[]const u8,
+    args: []const []const u8,
+) !void {
+    if (std.fs.path.dirname(config_path)) |dir| {
+        if (dir.len > 0) Io.Dir.cwd().createDirPath(io, dir) catch {};
+    }
+
+    const existing = readFileAlloc(gpa, io, config_path, 512 * 1024) catch null;
+    defer if (existing) |e| gpa.free(e);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var root_obj: std.json.ObjectMap = .empty;
+    if (existing) |raw| {
+        if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})) |val| {
+            if (val == .object) root_obj = val.object;
+        } else |_| {}
+    }
+
+    var servers_arr = std.json.Array.init(arena);
+    if (root_obj.get("mcp_servers")) |sv| {
+        if (sv == .array) {
+            for (sv.array.items) |item| {
+                if (item == .object) {
+                    if (item.object.get("name")) |nv| {
+                        if (nv == .string and std.mem.eql(u8, nv.string, name)) continue;
+                    }
+                }
+                try servers_arr.append(item);
+            }
+        }
+    }
+
+    var entry: std.json.ObjectMap = .empty;
+    try entry.put(arena, "name", .{ .string = name });
+    if (url) |u| {
+        try entry.put(arena, "url", .{ .string = u });
+        if (auth_header) |ah| {
+            try entry.put(arena, "authorization", .{ .string = ah });
+        }
+    } else if (command) |cmd| {
+        try entry.put(arena, "command", .{ .string = cmd });
+        var args_arr = std.json.Array.init(arena);
+        for (args) |a| try args_arr.append(.{ .string = a });
+        try entry.put(arena, "args", .{ .array = args_arr });
+    }
+    try servers_arr.append(.{ .object = entry });
+    try root_obj.put(arena, "mcp_servers", .{ .array = servers_arr });
+
+    const out_json = try std.json.Stringify.valueAlloc(gpa, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
+    defer gpa.free(out_json);
+
+    var file = try Io.Dir.cwd().createFile(io, config_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, out_json);
+    try file.writeStreamingAll(io, "\n");
+}
+
+pub fn removeMcpServerFromConfig(
+    gpa: std.mem.Allocator,
+    io: Io,
+    config_path: []const u8,
+    name: []const u8,
+) !bool {
+    const existing = readFileAlloc(gpa, io, config_path, 512 * 1024) catch return false;
+    defer gpa.free(existing);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, existing, .{}) catch return false;
+    if (parsed != .object) return false;
+    var root_obj = parsed.object;
+
+    const sv = root_obj.get("mcp_servers") orelse return false;
+    if (sv != .array) return false;
+
+    var removed = false;
+    var next_arr = std.json.Array.init(arena);
+    for (sv.array.items) |item| {
+        if (item == .object) {
+            if (item.object.get("name")) |nv| {
+                if (nv == .string and std.mem.eql(u8, nv.string, name)) {
+                    removed = true;
+                    continue;
+                }
+            }
+        }
+        try next_arr.append(item);
+    }
+    if (!removed) return false;
+
+    try root_obj.put(arena, "mcp_servers", .{ .array = next_arr });
+    const out_json = try std.json.Stringify.valueAlloc(gpa, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
+    defer gpa.free(out_json);
+
+    var file = try Io.Dir.cwd().createFile(io, config_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, out_json);
+    try file.writeStreamingAll(io, "\n");
+    return true;
+}
+
 test "parseConfigJson parses provider, model, base_url, approvals" {
     const gpa = std.testing.allocator;
     var cfg: UserConfig = .{};

@@ -711,55 +711,72 @@ pub const McpManager = struct {
         self.servers.clearRetainingCapacity();
     }
 
+    fn removeServerAt(self: *McpManager, idx: usize) void {
+        var ti: usize = 0;
+        while (ti < self.tools.items.len) {
+            if (self.tools.items[ti].server_index == idx) {
+                var rem = self.tools.orderedRemove(ti);
+                rem.deinit(self.gpa);
+            } else {
+                if (self.tools.items[ti].server_index > idx) {
+                    self.tools.items[ti].server_index -= 1;
+                }
+                ti += 1;
+            }
+        }
+        var ri: usize = 0;
+        while (ri < self.resources.items.len) {
+            if (self.resources.items[ri].server_index == idx) {
+                var rem = self.resources.orderedRemove(ri);
+                rem.deinit(self.gpa);
+            } else {
+                if (self.resources.items[ri].server_index > idx) {
+                    self.resources.items[ri].server_index -= 1;
+                }
+                ri += 1;
+            }
+        }
+        var pi: usize = 0;
+        while (pi < self.prompts.items.len) {
+            if (self.prompts.items[pi].server_index == idx) {
+                var rem = self.prompts.orderedRemove(pi);
+                rem.deinit(self.gpa);
+            } else {
+                if (self.prompts.items[pi].server_index > idx) {
+                    self.prompts.items[pi].server_index -= 1;
+                }
+                pi += 1;
+            }
+        }
+        const removed_srv = self.servers.orderedRemove(idx);
+        removed_srv.deinit();
+        self.gpa.destroy(removed_srv);
+    }
+
     pub fn removeServersBySource(self: *McpManager, source: []const u8) void {
         var idx: usize = 0;
         while (idx < self.servers.items.len) {
             const srv = self.servers.items[idx];
             if (srv.config.source != null and std.mem.eql(u8, srv.config.source.?, source)) {
-                // Remove all tools/resources/prompts owned by this server and shift higher server_index references down
-                var ti: usize = 0;
-                while (ti < self.tools.items.len) {
-                    if (self.tools.items[ti].server_index == idx) {
-                        var rem = self.tools.orderedRemove(ti);
-                        rem.deinit(self.gpa);
-                    } else {
-                        if (self.tools.items[ti].server_index > idx) {
-                            self.tools.items[ti].server_index -= 1;
-                        }
-                        ti += 1;
-                    }
-                }
-                var ri: usize = 0;
-                while (ri < self.resources.items.len) {
-                    if (self.resources.items[ri].server_index == idx) {
-                        var rem = self.resources.orderedRemove(ri);
-                        rem.deinit(self.gpa);
-                    } else {
-                        if (self.resources.items[ri].server_index > idx) {
-                            self.resources.items[ri].server_index -= 1;
-                        }
-                        ri += 1;
-                    }
-                }
-                var pi: usize = 0;
-                while (pi < self.prompts.items.len) {
-                    if (self.prompts.items[pi].server_index == idx) {
-                        var rem = self.prompts.orderedRemove(pi);
-                        rem.deinit(self.gpa);
-                    } else {
-                        if (self.prompts.items[pi].server_index > idx) {
-                            self.prompts.items[pi].server_index -= 1;
-                        }
-                        pi += 1;
-                    }
-                }
-                const removed_srv = self.servers.orderedRemove(idx);
-                removed_srv.deinit();
-                self.gpa.destroy(removed_srv);
+                self.removeServerAt(idx);
             } else {
                 idx += 1;
             }
         }
+    }
+
+    pub fn removeServerByName(self: *McpManager, name: []const u8) bool {
+        var removed = false;
+        var idx: usize = 0;
+        while (idx < self.servers.items.len) {
+            if (std.mem.eql(u8, self.servers.items[idx].config.name, name)) {
+                self.removeServerAt(idx);
+                removed = true;
+            } else {
+                idx += 1;
+            }
+        }
+        return removed;
     }
 
     pub fn deinit(self: *McpManager) void {

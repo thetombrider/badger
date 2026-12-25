@@ -10,6 +10,7 @@ const hooks = @import("hooks.zig");
 const config = @import("config.zig");
 const auth = @import("auth.zig");
 const ui = @import("ui.zig");
+const mcp = @import("mcp.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -395,8 +396,8 @@ fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
 
     // Keep the agent's system prompt skill index & `--skill` bodies in sync
     if (cli.agent.messages.items.len > 0 and cli.agent.messages.items[0].role == .system) {
+        const cur = cli.agent.messages.items[0].content orelse "";
         const base = cli.base_system_prompt orelse blk: {
-            const cur = cli.agent.messages.items[0].content;
             const marker = "\n\n# Available Agent Skills\n";
             break :blk if (std.mem.lastIndexOf(u8, cur, marker)) |idx| cur[0..idx] else cur;
         };
@@ -408,7 +409,7 @@ fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
         else
             cli.gpa.dupe(u8, base) catch return;
 
-        cli.gpa.free(cli.agent.messages.items[0].content);
+        if (cli.agent.messages.items[0].content) |old| cli.gpa.free(old);
         cli.agent.messages.items[0].content = updated;
     }
 }
@@ -667,6 +668,22 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/approvals [on|off]{s}               Toggle interactive Accept/Deny tool approval cards
             \\    {s}/agents{s}                            List sibling peer processes on the bus
             \\    {s}/plugins [enable|disable <name>]{s}   List or toggle built-in and external plugins
+            \\    {s}/skills{s}                            List workspace, global, plugin, and built-in skills
+            \\    {s}/mcp [add|remove ...]{s}             Inspect or manage MCP servers, resources, and prompts
+            \\
+        , .{
+            md.BOLD ++ md.FG_HEADING, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+        });
+        cli.printStdout(
             \\    {s}/reload{s}                            Hot-reload plugins and skills without restarting
             \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
             \\    {s}/status{s}                            Show session, provider, usage, and bus path
@@ -678,14 +695,6 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\
             \\
         , .{
-            md.BOLD ++ md.FG_HEADING, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -772,6 +781,165 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
     }
 
     if (std.mem.eql(u8, head, "/mcp")) {
+        if (it.next()) |sub| {
+            if (std.ascii.eqlIgnoreCase(sub, "add")) {
+                var save = true;
+                var global = false;
+                var auth_header: ?[]const u8 = null;
+                var srv_name: ?[]const u8 = null;
+                var target_cmd_or_url: ?[]const u8 = null;
+                var extra_args: std.ArrayList([]const u8) = .empty;
+                defer extra_args.deinit(cli.gpa);
+
+                while (it.next()) |tok| {
+                    if (srv_name == null) {
+                        if (std.mem.eql(u8, tok, "--no-save") or std.mem.eql(u8, tok, "--session")) {
+                            save = false;
+                            continue;
+                        }
+                        if (std.mem.eql(u8, tok, "--global") or std.mem.eql(u8, tok, "-g")) {
+                            global = true;
+                            continue;
+                        }
+                        if (std.mem.eql(u8, tok, "--auth")) {
+                            auth_header = it.next();
+                            continue;
+                        }
+                        srv_name = tok;
+                    } else if (target_cmd_or_url == null) {
+                        target_cmd_or_url = tok;
+                    } else {
+                        try extra_args.append(cli.gpa, tok);
+                    }
+                }
+
+                const name = srv_name orelse {
+                    cli.printStdout("  {s}Usage: /mcp add [--no-save] [--global] [--auth <header>] <name> <url | command [args...]>{s}\n\n", .{ md.FG_DIM, md.RESET });
+                    return true;
+                };
+                const target = target_cmd_or_url orelse {
+                    cli.printStdout("  {s}Usage: /mcp add [--no-save] [--global] [--auth <header>] <name> <url | command [args...]>{s}\n\n", .{ md.FG_DIM, md.RESET });
+                    return true;
+                };
+
+                const is_http = std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://");
+                const name_dup = try cli.gpa.dupe(u8, name);
+                errdefer cli.gpa.free(name_dup);
+
+                var srv_cfg: mcp.ServerConfig = undefined;
+                if (is_http) {
+                    const url_dup = try cli.gpa.dupe(u8, target);
+                    errdefer cli.gpa.free(url_dup);
+                    const auth_dup = if (auth_header) |ah| try cli.gpa.dupe(u8, ah) else null;
+                    srv_cfg = .{
+                        .name = name_dup,
+                        .transport = .http,
+                        .url = url_dup,
+                        .auth_header = auth_dup,
+                    };
+                } else {
+                    const cmd_dup = try cli.gpa.dupe(u8, target);
+                    errdefer cli.gpa.free(cmd_dup);
+                    const owned_args = try cli.gpa.alloc([]u8, extra_args.items.len);
+                    var filled: usize = 0;
+                    errdefer {
+                        for (owned_args[0..filled]) |a| cli.gpa.free(a);
+                        cli.gpa.free(owned_args);
+                    }
+                    for (extra_args.items, 0..) |a, idx| {
+                        owned_args[idx] = try cli.gpa.dupe(u8, a);
+                        filled = idx + 1;
+                    }
+                    srv_cfg = .{
+                        .name = name_dup,
+                        .transport = .stdio,
+                        .command = cmd_dup,
+                        .args = owned_args,
+                    };
+                }
+
+                _ = cli.hub.mcp_mgr.removeServerByName(name);
+                cli.hub.mcp_mgr.addAndConnect(srv_cfg) catch |err| {
+                    cli.printStdout("  {s}Failed to connect MCP server '{s}': {s}{s}\n\n", .{ md.FG_RED, name, @errorName(err), md.RESET });
+                    return true;
+                };
+
+                var saved_label: []const u8 = "session-only";
+                var cfg_path_owned: ?[]u8 = null;
+                defer if (cfg_path_owned) |p| cli.gpa.free(p);
+                if (save) {
+                    const home = if (cli.env) |e| e.get("HOME") else null;
+                    const cfg_path: []const u8 = if (global and home != null) blk: {
+                        cfg_path_owned = try std.fmt.allocPrint(cli.gpa, "{s}/.badger/config.json", .{home.?});
+                        break :blk cfg_path_owned.?;
+                    } else ".badger/config.json";
+
+                    if (config.upsertMcpServerInConfig(
+                        cli.gpa,
+                        cli.io,
+                        cfg_path,
+                        name,
+                        if (is_http) target else null,
+                        if (is_http) auth_header else null,
+                        if (!is_http) target else null,
+                        if (!is_http) extra_args.items else &.{},
+                    )) |_| {
+                        saved_label = cfg_path;
+                    } else |err| {
+                        cli.printStderr("  {s}Connected '{s}' but failed to save to {s}: {s}{s}\n", .{
+                            md.FG_RED, name, cfg_path, @errorName(err), md.RESET,
+                        });
+                        saved_label = "session-only (save failed)";
+                    }
+                }
+
+                cli.printStdout("  {s}Connected MCP server '{s}' ({s}, saved: {s}).{s}\n\n", .{
+                    md.FG_DIM, name, if (is_http) "http" else "stdio", saved_label, md.RESET,
+                });
+                return true;
+            }
+
+            if (std.ascii.eqlIgnoreCase(sub, "remove") or std.ascii.eqlIgnoreCase(sub, "rm")) {
+                var save = true;
+                var global = false;
+                var srv_name: ?[]const u8 = null;
+                while (it.next()) |tok| {
+                    if (std.mem.eql(u8, tok, "--no-save") or std.mem.eql(u8, tok, "--session")) {
+                        save = false;
+                    } else if (std.mem.eql(u8, tok, "--global") or std.mem.eql(u8, tok, "-g")) {
+                        global = true;
+                    } else if (srv_name == null) {
+                        srv_name = tok;
+                    }
+                }
+                const name = srv_name orelse {
+                    cli.printStdout("  {s}Usage: /mcp remove [--no-save] [--global] <name>{s}\n\n", .{ md.FG_DIM, md.RESET });
+                    return true;
+                };
+                const disconnected = cli.hub.mcp_mgr.removeServerByName(name);
+                var removed_from_cfg = false;
+                if (save) {
+                    const home = if (cli.env) |e| e.get("HOME") else null;
+                    var cfg_path_owned: ?[]u8 = null;
+                    defer if (cfg_path_owned) |p| cli.gpa.free(p);
+                    const cfg_path: []const u8 = if (global and home != null) blk: {
+                        cfg_path_owned = try std.fmt.allocPrint(cli.gpa, "{s}/.badger/config.json", .{home.?});
+                        break :blk cfg_path_owned.?;
+                    } else ".badger/config.json";
+                    removed_from_cfg = config.removeMcpServerFromConfig(cli.gpa, cli.io, cfg_path, name) catch false;
+                }
+                if (disconnected or removed_from_cfg) {
+                    cli.printStdout("  {s}Removed MCP server '{s}'.{s}\n\n", .{ md.FG_DIM, name, md.RESET });
+                } else {
+                    cli.printStdout("  {s}MCP server '{s}' not found.{s}\n\n", .{ md.FG_RED, name, md.RESET });
+                }
+                return true;
+            }
+
+            cli.printStdout("  {s}Usage: /mcp | /mcp add [--no-save] [--global] [--auth <header>] <name> <url|cmd...> | /mcp remove <name>{s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        }
+
         if (cli.hub.mcp_mgr.servers.items.len == 0) {
             cli.printStdout("  {s}(no MCP servers connected){s}\n\n", .{ md.FG_DIM, md.RESET });
             return true;
