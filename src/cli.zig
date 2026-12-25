@@ -2403,7 +2403,14 @@ fn sanitizeTerminalAlloc(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
 
 fn buildMcpPromptArgsJson(cli: *CliContext, server_name: []const u8, prompt_name: []const u8, raw_args: []const u8) ![]u8 {
     if (raw_args.len == 0) return cli.gpa.dupe(u8, "{}");
-    if (raw_args[0] == '{') return cli.gpa.dupe(u8, raw_args);
+    if (raw_args[0] == '{') {
+        var parsed = std.json.parseFromSlice(std.json.Value, cli.gpa, raw_args, .{}) catch {
+            return error.InvalidPromptArguments;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidPromptArguments;
+        return std.json.Stringify.valueAlloc(cli.gpa, parsed.value, .{});
+    }
 
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
