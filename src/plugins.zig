@@ -670,18 +670,23 @@ pub const PluginManager = struct {
         var rpc_idx: ?usize = null;
         var kind: PluginKind = .manifest;
         const disabled = self.isDisabledByConfig(name_str);
+        var init_failed = false;
 
         // Optional persistent NDJSON-RPC entry point
-        if (record_plugin and !disabled) {
-            if (root.get("entry")) |entry_v| {
+        if (record_plugin and root.get("entry") != null) {
+            kind = .rpc;
+            if (!disabled) {
+                const entry_v = root.get("entry").?;
                 const plugin_dir = std.fs.path.dirname(path) orelse ".";
                 if (try self.parseEntryArgv(entry_v, plugin_dir)) |entry_argv| {
                     if (self.spawnAndInitializeRpcPlugin(name_str, plugin_dir, entry_argv, hook_reg)) |idx| {
                         rpc_idx = idx;
-                        kind = .rpc;
                     } else |err| {
+                        init_failed = true;
                         std.debug.print("[plugin:{s}] failed to start entry: {s}\n", .{ name_str, @errorName(err) });
                     }
+                } else {
+                    init_failed = true;
                 }
             }
         }
@@ -693,7 +698,7 @@ pub const PluginManager = struct {
                 .description = try self.gpa.dupe(u8, desc_str),
                 .path = try self.gpa.dupe(u8, path),
                 .kind = kind,
-                .enabled = !disabled,
+                .enabled = !disabled and !init_failed,
                 .rpc_index = rpc_idx,
             });
         }
@@ -823,15 +828,16 @@ pub const PluginManager = struct {
         const resp = try proc.rpcRequest("initialize", params_aw.written());
         defer self.gpa.free(resp);
 
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp, .{}) catch return error.PluginInitFailed;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.PluginInitFailed;
+        if (parsed.value.object.get("error") != null) return error.PluginInitFailed;
+        const result_v = parsed.value.object.get("result") orelse return error.PluginInitFailed;
+        if (result_v != .object) return error.PluginInitFailed;
+        const res = result_v.object;
+
         const rpc_index = self.rpc_plugins.items.len;
         try self.rpc_plugins.append(self.gpa, proc);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp, .{}) catch return rpc_index;
-        defer parsed.deinit();
-        if (parsed.value != .object) return rpc_index;
-        const result_v = parsed.value.object.get("result") orelse return rpc_index;
-        if (result_v != .object) return rpc_index;
-        const res = result_v.object;
 
         // Register tools declared by plugin
         if (res.get("tools")) |tv| {
