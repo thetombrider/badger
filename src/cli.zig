@@ -1508,7 +1508,7 @@ fn singleLineClip(gpa: std.mem.Allocator, s: []const u8, max_len: usize) []u8 {
 fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (!cli.is_tty or cli.json_mode) return .{ .allow = true };
-    if (!cli.hub.plugin_mgr.isPluginEnabled("approvals")) return .{ .allow = true };
+    if (!cli.hub.plugin_mgr.isPluginEnabled("approvals") and !payload.ask_requested) return .{ .allow = true };
 
     const tool_name = payload.tool_name orelse return .{ .allow = true };
     const should_ask = payload.ask_requested or (cli.approvals_enabled and toolRequiresDefaultApproval(tool_name));
