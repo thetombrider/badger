@@ -5,6 +5,7 @@ const tools = @import("tools.zig");
 const hooks = @import("hooks.zig");
 const mcp = @import("mcp.zig");
 const ui = @import("ui.zig");
+const config = @import("config.zig");
 
 pub const PluginKind = enum {
     builtin,
@@ -17,6 +18,23 @@ pub const PluginKind = enum {
             .manifest => "manifest",
             .rpc => "rpc",
         };
+    }
+};
+
+pub const PluginSkill = struct {
+    plugin_name: []u8,
+    name: []u8,
+    description: []u8,
+    path: []u8,
+    body: []u8,
+    from_rpc: bool = false,
+
+    pub fn deinit(self: *PluginSkill, gpa: std.mem.Allocator) void {
+        gpa.free(self.plugin_name);
+        gpa.free(self.name);
+        gpa.free(self.description);
+        gpa.free(self.path);
+        gpa.free(self.body);
     }
 };
 
@@ -478,6 +496,7 @@ pub const PluginManager = struct {
     rpc_plugins: std.ArrayList(*RpcPluginProcess) = .empty,
     tools: std.ArrayList(RegisteredTool) = .empty,
     commands: std.ArrayList(RegisteredCommand) = .empty,
+    skills: std.ArrayList(PluginSkill) = .empty,
     hook_bindings: std.ArrayList(*RpcHookBinding) = .empty,
     disabled_names: std.ArrayList([]u8) = .empty,
 
@@ -496,6 +515,7 @@ pub const PluginManager = struct {
         self.rpc_plugins.deinit(self.gpa);
         self.tools.deinit(self.gpa);
         self.commands.deinit(self.gpa);
+        self.skills.deinit(self.gpa);
         self.hook_bindings.deinit(self.gpa);
         for (self.disabled_names.items) |n| self.gpa.free(n);
         self.disabled_names.deinit(self.gpa);
@@ -517,6 +537,9 @@ pub const PluginManager = struct {
 
         for (self.commands.items) |*c| c.deinit(self.gpa);
         self.commands.clearRetainingCapacity();
+
+        for (self.skills.items) |*s| s.deinit(self.gpa);
+        self.skills.clearRetainingCapacity();
 
         for (self.plugins.items) |*p| p.deinit(self.gpa);
         self.plugins.clearRetainingCapacity();
@@ -695,13 +718,16 @@ pub const PluginManager = struct {
         // Skip registering static manifest features if this plugin is disabled or failed RPC initialization
         if (record_plugin and (disabled or init_failed)) return;
 
-        try self.registerManifestFeatures(root, name_str, hook_reg, mcp_mgr);
+        const plugin_dir = std.fs.path.dirname(path) orelse ".";
+        try self.registerManifestFeatures(root, name_str, plugin_dir, record_plugin, hook_reg, mcp_mgr);
     }
 
     fn registerManifestFeatures(
         self: *PluginManager,
         root: std.json.ObjectMap,
         name_str: []const u8,
+        plugin_dir: []const u8,
+        scan_default_skills_dir: bool,
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
     ) !void {
@@ -774,6 +800,20 @@ pub const PluginManager = struct {
                         };
                     }
                 }
+            }
+        }
+
+        // Auto-discover `<plugin_dir>/skills/*/SKILL.md` for plugin packages
+        if (scan_default_skills_dir) {
+            const default_skills_dir = try std.fmt.allocPrint(self.gpa, "{s}/skills", .{plugin_dir});
+            defer self.gpa.free(default_skills_dir);
+            self.scanPluginSkillsDir(default_skills_dir, name_str, false) catch {};
+        }
+
+        // Register explicit `"skills"` entries declared in manifest (paths or inline objects)
+        if (root.get("skills")) |sv| {
+            if (sv == .array) {
+                try self.appendPluginSkillsFromJson(sv.array.items, name_str, plugin_dir, false);
             }
         }
     }
@@ -925,7 +965,161 @@ pub const PluginManager = struct {
             }
         }
 
+        // Register skills declared by RPC plugin during initialize
+        if (res.get("skills")) |sv| {
+            if (sv == .array) {
+                try self.appendPluginSkillsFromJson(sv.array.items, plugin_name, plugin_dir, true);
+            }
+        }
+
         return rpc_index;
+    }
+
+    fn scanPluginSkillsDir(self: *PluginManager, root_dir: []const u8, plugin_name: []const u8, from_rpc: bool) !void {
+        var dir = Io.Dir.cwd().openDir(self.io, root_dir, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .directory) continue;
+            const skill_path = try std.fmt.allocPrint(self.gpa, "{s}/{s}/SKILL.md", .{ root_dir, entry.name });
+            defer self.gpa.free(skill_path);
+            self.loadPluginSkillFile(skill_path, entry.name, plugin_name, from_rpc) catch {};
+        }
+    }
+
+    fn loadPluginSkillFile(
+        self: *PluginManager,
+        skill_path: []const u8,
+        fallback_name: []const u8,
+        plugin_name: []const u8,
+        from_rpc: bool,
+    ) !void {
+        const content = Io.Dir.cwd().readFileAlloc(self.io, skill_path, self.gpa, .limited(64 * 1024)) catch return;
+        defer self.gpa.free(content);
+        var parsed = try config.parseSkillMarkdown(self.gpa, fallback_name, skill_path, content);
+        errdefer parsed.deinit(self.gpa);
+
+        // Deduplicate per plugin+skill name
+        for (self.skills.items) |existing| {
+            if (std.mem.eql(u8, existing.plugin_name, plugin_name) and std.mem.eql(u8, existing.name, parsed.name)) {
+                parsed.deinit(self.gpa);
+                return;
+            }
+        }
+        try self.skills.append(self.gpa, .{
+            .plugin_name = try self.gpa.dupe(u8, plugin_name),
+            .name = parsed.name,
+            .description = parsed.description,
+            .path = parsed.path,
+            .body = parsed.body,
+            .from_rpc = from_rpc,
+        });
+    }
+
+    fn appendPluginSkillsFromJson(
+        self: *PluginManager,
+        items: []const std.json.Value,
+        plugin_name: []const u8,
+        plugin_dir: []const u8,
+        from_rpc: bool,
+    ) !void {
+        for (items) |item| {
+            if (item == .string) {
+                const raw = item.string;
+                const resolved = if (std.fs.path.isAbsolute(raw))
+                    try self.gpa.dupe(u8, raw)
+                else
+                    try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ plugin_dir, raw });
+                defer self.gpa.free(resolved);
+
+                if (std.mem.endsWith(u8, resolved, ".md")) {
+                    const stem = std.fs.path.basename(std.fs.path.dirname(resolved) orelse resolved);
+                    self.loadPluginSkillFile(resolved, stem, plugin_name, from_rpc) catch {};
+                } else {
+                    // Directory containing either SKILL.md directly or nested <skill>/SKILL.md
+                    const direct = try std.fmt.allocPrint(self.gpa, "{s}/SKILL.md", .{resolved});
+                    defer self.gpa.free(direct);
+                    const before = self.skills.items.len;
+                    self.loadPluginSkillFile(direct, std.fs.path.basename(resolved), plugin_name, from_rpc) catch {};
+                    if (self.skills.items.len == before) {
+                        self.scanPluginSkillsDir(resolved, plugin_name, from_rpc) catch {};
+                    }
+                }
+            } else if (item == .object) {
+                if (getStr(item.object, "path")) |p_str| {
+                    const resolved = if (std.fs.path.isAbsolute(p_str))
+                        try self.gpa.dupe(u8, p_str)
+                    else
+                        try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ plugin_dir, p_str });
+                    defer self.gpa.free(resolved);
+                    const fallback = getStr(item.object, "name") orelse std.fs.path.basename(std.fs.path.dirname(resolved) orelse resolved);
+                    self.loadPluginSkillFile(resolved, fallback, plugin_name, from_rpc) catch {};
+                    continue;
+                }
+                const sname = getStr(item.object, "name") orelse continue;
+                const sbody = getStr(item.object, "body") orelse continue;
+                const sdesc = getStr(item.object, "description") orelse "Plugin skill";
+                const vpath = try std.fmt.allocPrint(self.gpa, "plugin://{s}/skills/{s}/SKILL.md", .{ plugin_name, sname });
+                errdefer self.gpa.free(vpath);
+                const pdup = try self.gpa.dupe(u8, plugin_name);
+                errdefer self.gpa.free(pdup);
+                const ndup = try self.gpa.dupe(u8, sname);
+                errdefer self.gpa.free(ndup);
+                const ddup = try self.gpa.dupe(u8, sdesc);
+                errdefer self.gpa.free(ddup);
+                const bdup = try self.gpa.dupe(u8, sbody);
+                errdefer self.gpa.free(bdup);
+
+                try self.skills.append(self.gpa, .{
+                    .plugin_name = pdup,
+                    .name = ndup,
+                    .description = ddup,
+                    .path = vpath,
+                    .body = bdup,
+                    .from_rpc = from_rpc,
+                });
+            }
+        }
+    }
+
+    /// Appends skills provided by enabled plugins into `out`, skipping duplicates by skill name.
+    pub fn appendEnabledSkills(self: *const PluginManager, out: *std.ArrayList(config.SkillEntry)) !void {
+        for (self.skills.items) |sk| {
+            if (!self.isPluginEnabled(sk.plugin_name)) continue;
+            var exists = false;
+            for (out.items) |existing| {
+                if (std.mem.eql(u8, existing.name, sk.name)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (exists) continue;
+            const n = try self.gpa.dupe(u8, sk.name);
+            errdefer self.gpa.free(n);
+            const d = try self.gpa.dupe(u8, sk.description);
+            errdefer self.gpa.free(d);
+            const p = try self.gpa.dupe(u8, sk.path);
+            errdefer self.gpa.free(p);
+            const b = try self.gpa.dupe(u8, sk.body);
+            errdefer self.gpa.free(b);
+            try out.append(self.gpa, .{
+                .name = n,
+                .description = d,
+                .path = p,
+                .body = b,
+            });
+        }
+    }
+
+    /// Resolves virtual `plugin://<plugin>/skills/<name>/SKILL.md` paths for `read_file`.
+    pub fn readPluginSkill(self: *const PluginManager, path: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, path, "plugin://")) return null;
+        for (self.skills.items) |sk| {
+            if (!self.isPluginEnabled(sk.plugin_name)) continue;
+            if (std.mem.eql(u8, sk.path, path)) return sk.body;
+        }
+        return null;
     }
 
     fn appendPeerProfilesFromJson(self: *PluginManager, items: []const std.json.Value, source: []const u8, from_rpc: bool) !void {
@@ -1026,9 +1220,24 @@ pub const PluginManager = struct {
         hook_reg.removeShellHooksBySource(p.name);
         mcp_mgr.removeServersBySource(p.name);
         self.removeManifestPeerProfilesBySource(p.name);
-        try self.registerManifestFeatures(root, p.name, hook_reg, mcp_mgr);
+        self.removeManifestSkillsBySource(p.name);
+        const plugin_dir = std.fs.path.dirname(p.path) orelse ".";
+        try self.registerManifestFeatures(root, p.name, plugin_dir, true, hook_reg, mcp_mgr);
         self.plugins.items[idx].enabled = true;
         return true;
+    }
+
+    fn removeManifestSkillsBySource(self: *PluginManager, source: []const u8) void {
+        var i: usize = 0;
+        while (i < self.skills.items.len) {
+            const sk = self.skills.items[i];
+            if (!sk.from_rpc and std.mem.eql(u8, sk.plugin_name, source)) {
+                var rem = self.skills.orderedRemove(i);
+                rem.deinit(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn removeManifestPeerProfilesBySource(self: *PluginManager, source: []const u8) void {
@@ -1544,4 +1753,65 @@ test "End-to-end RPC plugin todo-board: tools, hooks, commands, and 3-tier UI" {
     const status_cleared = try pm.ui_host.formatStatusesAlloc(gpa);
     defer gpa.free(status_cleared);
     try std.testing.expectEqualStrings("", status_cleared);
+
+    // 5. Plugin-provided skills auto-discovered from `<plugin_dir>/skills/*/SKILL.md`
+    var enabled_skills: std.ArrayList(config.SkillEntry) = .empty;
+    defer {
+        for (enabled_skills.items) |*s| s.deinit(gpa);
+        enabled_skills.deinit(gpa);
+    }
+    try pm.appendEnabledSkills(&enabled_skills);
+    var found_todo_skill = false;
+    for (enabled_skills.items) |sk| {
+        if (std.mem.eql(u8, sk.name, "todo-workflow")) {
+            found_todo_skill = true;
+            try std.testing.expect(std.mem.indexOf(u8, sk.body, "todo_add") != null);
+        }
+    }
+    try std.testing.expect(found_todo_skill);
+
+    // Disabling the plugin hides its skills; re-enabling restores them
+    try std.testing.expect(try pm.togglePlugin("todo-board", false, &hr, &mm));
+    var after_disable: std.ArrayList(config.SkillEntry) = .empty;
+    defer {
+        for (after_disable.items) |*s| s.deinit(gpa);
+        after_disable.deinit(gpa);
+    }
+    try pm.appendEnabledSkills(&after_disable);
+    try std.testing.expectEqual(@as(usize, 0), after_disable.items.len);
+
+    try std.testing.expect(try pm.togglePlugin("todo-board", true, &hr, &mm));
+    var after_enable: std.ArrayList(config.SkillEntry) = .empty;
+    defer {
+        for (after_enable.items) |*s| s.deinit(gpa);
+        after_enable.deinit(gpa);
+    }
+    try pm.appendEnabledSkills(&after_enable);
+    try std.testing.expectEqual(@as(usize, 1), after_enable.items.len);
+}
+
+test "PluginManager inline virtual plugin skills" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    try pm.plugins.append(gpa, .{
+        .name = try gpa.dupe(u8, "inline-p"),
+        .version = try gpa.dupe(u8, "0.1.0"),
+        .description = try gpa.dupe(u8, "test"),
+        .path = try gpa.dupe(u8, "test"),
+        .kind = .manifest,
+        .enabled = true,
+    });
+
+    const json_str = "[{\"name\":\"inline-skill\",\"description\":\"Inline desc\",\"body\":\"Follow inline rules.\"}]";
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_str, .{});
+    defer parsed.deinit();
+
+    try pm.appendPluginSkillsFromJson(parsed.value.array.items, "inline-p", ".", false);
+    const body = pm.readPluginSkill("plugin://inline-p/skills/inline-skill/SKILL.md").?;
+    try std.testing.expectEqualStrings("Follow inline rules.", body);
 }

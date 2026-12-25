@@ -10,6 +10,7 @@ const hooks = @import("hooks.zig");
 const config = @import("config.zig");
 const auth = @import("auth.zig");
 const ui = @import("ui.zig");
+const mcp = @import("mcp.zig");
 
 pub const CliContext = struct {
     gpa: std.mem.Allocator,
@@ -20,6 +21,8 @@ pub const CliContext = struct {
     owned_cfg_strings: std.ArrayList([]u8) = .empty,
     workspace_files: std.ArrayList([]u8) = .empty,
     skills: std.ArrayList(config.SkillEntry) = .empty,
+    requested_skills: []const []const u8 = &.{},
+    base_system_prompt: ?[]const u8 = null,
     cancel_flag: std.atomic.Value(bool) = .init(false),
     approval_active: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
@@ -384,6 +387,33 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     }
 }
 
+fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
+    var next = config.discoverSkills(cli.gpa, cli.io, home_dir) catch return;
+    cli.hub.plugin_mgr.appendEnabledSkills(&next) catch {};
+    for (cli.skills.items) |*sk| sk.deinit(cli.gpa);
+    cli.skills.deinit(cli.gpa);
+    cli.skills = next;
+
+    // Keep the agent's system prompt skill index & `--skill` bodies in sync
+    if (cli.agent.messages.items.len > 0 and cli.agent.messages.items[0].role == .system) {
+        const cur = cli.agent.messages.items[0].content orelse "";
+        const base = cli.base_system_prompt orelse blk: {
+            const marker = "\n\n# Available Agent Skills\n";
+            break :blk if (std.mem.lastIndexOf(u8, cur, marker)) |idx| cur[0..idx] else cur;
+        };
+        const new_skills_prompt = config.buildSkillsSystemPrompt(cli.gpa, cli.skills.items, cli.requested_skills) catch null;
+        defer if (new_skills_prompt) |sp| cli.gpa.free(sp);
+
+        const updated = if (new_skills_prompt) |sp|
+            std.fmt.allocPrint(cli.gpa, "{s}\n\n{s}", .{ base, sp }) catch return
+        else
+            cli.gpa.dupe(u8, base) catch return;
+
+        if (cli.agent.messages.items[0].content) |old| cli.gpa.free(old);
+        cli.agent.messages.items[0].content = updated;
+    }
+}
+
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     if (cli.is_tty and !cli.json_mode) {
         cli.hub.plugin_mgr.ui_host.setBackend(.{
@@ -418,9 +448,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
         cli.workspace_files = files;
     } else |_| {}
     const home_dir = if (cli.env) |e| e.get("HOME") else null;
-    if (config.discoverSkills(cli.gpa, cli.io, home_dir)) |sk| {
-        cli.skills = sk;
-    } else |_| {}
+    refreshCliSkills(cli, home_dir);
 
     try cli.hub.startEventWatcher(cli, onBusEvent);
     defer {
@@ -556,6 +584,10 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
 }
 
 fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
+    return executeInteractiveTurnOpts(cli, prompt, true);
+}
+
+fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_mentions: bool) !void {
     cli.renderer.reset();
 
     if (cli.is_tty) {
@@ -578,7 +610,10 @@ fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
         if (watcher_thread) |t| t.join();
     }
 
-    const expanded = try expandFilesAndSkills(cli, prompt);
+    const expanded = if (expand_mentions)
+        try expandFilesAndSkills(cli, prompt)
+    else
+        try cli.gpa.dupe(u8, prompt);
     defer cli.gpa.free(expanded);
 
     const reply = cli.agent.runTurn(expanded, .{
@@ -633,6 +668,22 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/approvals [on|off]{s}               Toggle interactive Accept/Deny tool approval cards
             \\    {s}/agents{s}                            List sibling peer processes on the bus
             \\    {s}/plugins [enable|disable <name>]{s}   List or toggle built-in and external plugins
+            \\    {s}/skills{s}                            List workspace, global, plugin, and built-in skills
+            \\    {s}/mcp [add|remove ...]{s}             Inspect or manage MCP servers, resources, and prompts
+            \\
+        , .{
+            md.BOLD ++ md.FG_HEADING, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+            md.FG_LINK, md.RESET,
+        });
+        cli.printStdout(
             \\    {s}/reload{s}                            Hot-reload plugins and skills without restarting
             \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
             \\    {s}/status{s}                            Show session, provider, usage, and bus path
@@ -644,14 +695,6 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\
             \\
         , .{
-            md.BOLD ++ md.FG_HEADING, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
-            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -737,6 +780,258 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         return true;
     }
 
+    if (std.mem.eql(u8, head, "/mcp")) {
+        if (it.next()) |sub| {
+            if (std.ascii.eqlIgnoreCase(sub, "add")) {
+                var save = true;
+                var global = false;
+                var auth_header: ?[]const u8 = null;
+                var srv_name: ?[]const u8 = null;
+                var target_cmd_or_url: ?[]const u8 = null;
+                var extra_args: std.ArrayList([]const u8) = .empty;
+                defer extra_args.deinit(cli.gpa);
+
+                while (it.next()) |tok| {
+                    if (srv_name == null) {
+                        if (std.mem.eql(u8, tok, "--no-save") or std.mem.eql(u8, tok, "--session")) {
+                            save = false;
+                            continue;
+                        }
+                        if (std.mem.eql(u8, tok, "--global") or std.mem.eql(u8, tok, "-g")) {
+                            global = true;
+                            continue;
+                        }
+                        if (std.mem.eql(u8, tok, "--auth")) {
+                            auth_header = it.next();
+                            continue;
+                        }
+                        srv_name = tok;
+                    } else if (target_cmd_or_url == null) {
+                        target_cmd_or_url = tok;
+                    } else {
+                        try extra_args.append(cli.gpa, tok);
+                    }
+                }
+
+                const name = srv_name orelse {
+                    cli.printStdout("  {s}Usage: /mcp add [--no-save] [--global] [--auth <header>] <name> <url | command [args...]>{s}\n\n", .{ md.FG_DIM, md.RESET });
+                    return true;
+                };
+                const target = target_cmd_or_url orelse {
+                    cli.printStdout("  {s}Usage: /mcp add [--no-save] [--global] [--auth <header>] <name> <url | command [args...]>{s}\n\n", .{ md.FG_DIM, md.RESET });
+                    return true;
+                };
+
+                const is_http = std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://");
+                const name_dup = try cli.gpa.dupe(u8, name);
+                errdefer cli.gpa.free(name_dup);
+
+                var srv_cfg: mcp.ServerConfig = undefined;
+                if (is_http) {
+                    const url_dup = try cli.gpa.dupe(u8, target);
+                    errdefer cli.gpa.free(url_dup);
+                    const auth_dup = if (auth_header) |ah| try cli.gpa.dupe(u8, ah) else null;
+                    srv_cfg = .{
+                        .name = name_dup,
+                        .transport = .http,
+                        .url = url_dup,
+                        .auth_header = auth_dup,
+                    };
+                } else {
+                    const cmd_dup = try cli.gpa.dupe(u8, target);
+                    errdefer cli.gpa.free(cmd_dup);
+                    const owned_args = try cli.gpa.alloc([]u8, extra_args.items.len);
+                    var filled: usize = 0;
+                    errdefer {
+                        for (owned_args[0..filled]) |a| cli.gpa.free(a);
+                        cli.gpa.free(owned_args);
+                    }
+                    for (extra_args.items, 0..) |a, idx| {
+                        owned_args[idx] = try cli.gpa.dupe(u8, a);
+                        filled = idx + 1;
+                    }
+                    srv_cfg = .{
+                        .name = name_dup,
+                        .transport = .stdio,
+                        .command = cmd_dup,
+                        .args = owned_args,
+                    };
+                }
+
+                _ = cli.hub.mcp_mgr.removeServerByName(name);
+                cli.hub.mcp_mgr.addAndConnect(srv_cfg) catch |err| {
+                    cli.printStdout("  {s}Failed to connect MCP server '{s}': {s}{s}\n\n", .{ md.FG_RED, name, @errorName(err), md.RESET });
+                    return true;
+                };
+
+                var saved_label: []const u8 = "session-only";
+                var cfg_path_owned: ?[]u8 = null;
+                defer if (cfg_path_owned) |p| cli.gpa.free(p);
+                if (save) {
+                    const home = if (cli.env) |e| e.get("HOME") else null;
+                    const cfg_path: []const u8 = if (global and home != null) blk: {
+                        cfg_path_owned = try std.fmt.allocPrint(cli.gpa, "{s}/.badger/config.json", .{home.?});
+                        break :blk cfg_path_owned.?;
+                    } else ".badger/config.json";
+
+                    if (config.upsertMcpServerInConfig(
+                        cli.gpa,
+                        cli.io,
+                        cfg_path,
+                        name,
+                        if (is_http) target else null,
+                        if (is_http) auth_header else null,
+                        if (!is_http) target else null,
+                        if (!is_http) extra_args.items else &.{},
+                    )) |_| {
+                        saved_label = cfg_path;
+                    } else |err| {
+                        cli.printStderr("  {s}Connected '{s}' but failed to save to {s}: {s}{s}\n", .{
+                            md.FG_RED, name, cfg_path, @errorName(err), md.RESET,
+                        });
+                        saved_label = "session-only (save failed)";
+                    }
+                }
+
+                cli.printStdout("  {s}Connected MCP server '{s}' ({s}, saved: {s}).{s}\n\n", .{
+                    md.FG_DIM, name, if (is_http) "http" else "stdio", saved_label, md.RESET,
+                });
+                return true;
+            }
+
+            if (std.ascii.eqlIgnoreCase(sub, "remove") or std.ascii.eqlIgnoreCase(sub, "rm")) {
+                var save = true;
+                var global = false;
+                var srv_name: ?[]const u8 = null;
+                while (it.next()) |tok| {
+                    if (std.mem.eql(u8, tok, "--no-save") or std.mem.eql(u8, tok, "--session")) {
+                        save = false;
+                    } else if (std.mem.eql(u8, tok, "--global") or std.mem.eql(u8, tok, "-g")) {
+                        global = true;
+                    } else if (srv_name == null) {
+                        srv_name = tok;
+                    }
+                }
+                const name = srv_name orelse {
+                    cli.printStdout("  {s}Usage: /mcp remove [--no-save] [--global] <name>{s}\n\n", .{ md.FG_DIM, md.RESET });
+                    return true;
+                };
+                const disconnected = cli.hub.mcp_mgr.removeServerByName(name);
+                var removed_from_cfg = false;
+                if (save) {
+                    const home = if (cli.env) |e| e.get("HOME") else null;
+                    var cfg_path_owned: ?[]u8 = null;
+                    defer if (cfg_path_owned) |p| cli.gpa.free(p);
+                    const cfg_path: []const u8 = if (global and home != null) blk: {
+                        cfg_path_owned = try std.fmt.allocPrint(cli.gpa, "{s}/.badger/config.json", .{home.?});
+                        break :blk cfg_path_owned.?;
+                    } else ".badger/config.json";
+                    removed_from_cfg = config.removeMcpServerFromConfig(cli.gpa, cli.io, cfg_path, name) catch false;
+                }
+                if (disconnected or removed_from_cfg) {
+                    cli.printStdout("  {s}Removed MCP server '{s}'.{s}\n\n", .{ md.FG_DIM, name, md.RESET });
+                } else {
+                    cli.printStdout("  {s}MCP server '{s}' not found.{s}\n\n", .{ md.FG_RED, name, md.RESET });
+                }
+                return true;
+            }
+
+            cli.printStdout("  {s}Usage: /mcp | /mcp add [--no-save] [--global] [--auth <header>] <name> <url|cmd...> | /mcp remove <name>{s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        }
+
+        if (cli.hub.mcp_mgr.servers.items.len == 0) {
+            cli.printStdout("  {s}(no MCP servers connected){s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        }
+        cli.printStdout("  {s}MCP Servers ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.servers.items.len, md.RESET });
+        for (cli.hub.mcp_mgr.servers.items) |srv| {
+            cli.printStdout("    {s}{s}{s} {s}({s}){s}\n", .{
+                md.FG_LINK, srv.config.name, md.RESET, md.FG_DIM, @tagName(srv.config.transport), md.RESET,
+            });
+        }
+        if (cli.hub.mcp_mgr.tools.items.len > 0) {
+            cli.printStdout("  {s}Tools ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.tools.items.len, md.RESET });
+            for (cli.hub.mcp_mgr.tools.items) |t| {
+                const tn = sanitizeTerminalAlloc(cli.gpa, t.exposed_name) catch continue;
+                defer cli.gpa.free(tn);
+                const td = sanitizeTerminalAlloc(cli.gpa, t.description) catch continue;
+                defer cli.gpa.free(td);
+                cli.printStdout("    {s}{s}{s} {s}— {s}{s}\n", .{ md.FG_HEADING, tn, md.RESET, md.FG_DIM, td, md.RESET });
+            }
+        }
+        if (cli.hub.mcp_mgr.resources.items.len > 0) {
+            cli.printStdout("  {s}Resources ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.resources.items.len, md.RESET });
+            for (cli.hub.mcp_mgr.resources.items) |r| {
+                const rs = sanitizeTerminalAlloc(cli.gpa, r.server_name) catch continue;
+                defer cli.gpa.free(rs);
+                const ru = sanitizeTerminalAlloc(cli.gpa, r.uri) catch continue;
+                defer cli.gpa.free(ru);
+                const rd = sanitizeTerminalAlloc(cli.gpa, if (r.description.len > 0) r.description else r.name) catch continue;
+                defer cli.gpa.free(rd);
+                cli.printStdout("    {s}@mcp:{s}:{s}{s} {s}— {s}{s}\n", .{
+                    md.FG_LINK, rs, ru, md.RESET, md.FG_DIM, rd, md.RESET,
+                });
+            }
+        }
+        if (cli.hub.mcp_mgr.prompts.items.len > 0) {
+            cli.printStdout("  {s}Prompts ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.prompts.items.len, md.RESET });
+            for (cli.hub.mcp_mgr.prompts.items) |p| {
+                const ps = sanitizeTerminalAlloc(cli.gpa, p.server_name) catch continue;
+                defer cli.gpa.free(ps);
+                const pn = sanitizeTerminalAlloc(cli.gpa, p.name) catch continue;
+                defer cli.gpa.free(pn);
+                const pd = sanitizeTerminalAlloc(cli.gpa, p.description) catch continue;
+                defer cli.gpa.free(pd);
+                cli.printStdout("    {s}/mcp:{s}:{s}{s} {s}— {s}{s}\n", .{
+                    md.FG_LINK, ps, pn, md.RESET, md.FG_DIM, pd, md.RESET,
+                });
+            }
+        }
+        cli.writeStdout("\n");
+        return true;
+    }
+
+    if (std.mem.startsWith(u8, head, "/mcp:")) {
+        const spec = head["/mcp:".len..];
+        const sep = std.mem.indexOfScalar(u8, spec, ':') orelse {
+            cli.printStdout("  {s}Usage: /mcp:<server>:<prompt> [key=value ...]{s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        };
+        const srv_name = spec[0..sep];
+        const prompt_name = spec[sep + 1 ..];
+        const raw_args = std.mem.trim(u8, it.rest(), " \t");
+        const args_json = buildMcpPromptArgsJson(cli, srv_name, prompt_name, raw_args) catch {
+            cli.printStdout("  {s}Failed to format arguments for /mcp:{s}:{s}{s}\n\n", .{ md.FG_RED, srv_name, prompt_name, md.RESET });
+            return true;
+        };
+        defer cli.gpa.free(args_json);
+        const expanded = cli.hub.mcp_mgr.getPromptByServerName(srv_name, prompt_name, args_json) catch |err| {
+            cli.printStdout("  {s}MCP prompt /mcp:{s}:{s} failed: {s}{s}\n\n", .{ md.FG_RED, srv_name, prompt_name, @errorName(err), md.RESET });
+            return true;
+        };
+        defer cli.gpa.free(expanded);
+        cli.printStdout("  {s}● expanded /mcp:{s}:{s}{s}\n", .{ md.FG_DIM, srv_name, prompt_name, md.RESET });
+        cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
+        try executeInteractiveTurnOpts(cli, expanded, false);
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/skills")) {
+        if (cli.skills.items.len == 0) {
+            cli.printStdout("  {s}(no skills discovered){s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        }
+        cli.printStdout("  {s}Skills ({d}):{s}\n", .{ md.FG_SECONDARY, cli.skills.items.len, md.RESET });
+        for (cli.skills.items) |sk| {
+            cli.printStdout("    {s}${s}{s} {s}— {s} ({s}){s}\n", .{
+                md.FG_LINK, sk.name, md.RESET, md.FG_DIM, sk.description, sk.path, md.RESET,
+            });
+        }
+        cli.writeStdout("\n");
+        return true;
+    }
+
     if (std.mem.eql(u8, head, "/plugins")) {
         if (it.next()) |sub| {
             if (std.ascii.eqlIgnoreCase(sub, "enable") or std.ascii.eqlIgnoreCase(sub, "disable")) {
@@ -746,6 +1041,8 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                 };
                 const enable = std.ascii.eqlIgnoreCase(sub, "enable");
                 if (cli.hub.plugin_mgr.togglePlugin(target_name, enable, cli.hub.hook_reg, cli.hub.mcp_mgr) catch false) {
+                    const home = if (cli.env) |e| e.get("HOME") else null;
+                    refreshCliSkills(cli, home);
                     cli.printStdout("  {s}Plugin '{s}' {s}.{s}\n\n", .{
                         md.FG_DIM, target_name, if (enable) "enabled" else "disabled", md.RESET,
                     });
@@ -795,11 +1092,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             cli.printStdout("  {s}Reload failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
             return true;
         };
-        if (config.discoverSkills(cli.gpa, cli.io, home)) |new_skills| {
-            for (cli.skills.items) |*sk| sk.deinit(cli.gpa);
-            cli.skills.deinit(cli.gpa);
-            cli.skills = new_skills;
-        } else |_| {}
+        refreshCliSkills(cli, home);
         cli.printStdout("  {s}✓{s} {s}Reloaded {d} plugins ({d} external tools, {d} plugin commands) and {d} skills.{s}\n\n", .{
             md.FG_GREEN,
             md.RESET,
@@ -1692,6 +1985,8 @@ const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/approvals", .desc = "Toggle Accept/Deny tool approval cards" },
     .{ .name = "/agents", .desc = "List sibling peer processes on the bus" },
     .{ .name = "/plugins", .desc = "List or toggle built-in & external plugins" },
+    .{ .name = "/skills", .desc = "List workspace, global, plugin, and built-in skills" },
+    .{ .name = "/mcp", .desc = "List connected MCP servers, tools, resources, and prompts" },
     .{ .name = "/reload", .desc = "Hot-reload plugins and skills" },
     .{ .name = "/detail", .desc = "Show full output of recent tool calls" },
     .{ .name = "/status", .desc = "Show session, provider, usage & bus path" },
@@ -2064,6 +2359,7 @@ const ComposerMenuItem = struct {
     desc: []const u8,
     insert_text: []const u8,
     owned_insert: bool = false,
+    owned_label: bool = false,
 };
 
 const ComposerMenu = struct {
@@ -2076,6 +2372,7 @@ const ComposerMenu = struct {
     fn deinit(self: *ComposerMenu, gpa: std.mem.Allocator) void {
         for (self.items.items) |it| {
             if (it.owned_insert) gpa.free(it.insert_text);
+            if (it.owned_label) gpa.free(it.label);
         }
         self.items.deinit(gpa);
     }
@@ -2119,6 +2416,28 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
                 }) catch break;
             }
         }
+        for (cli.hub.mcp_mgr.prompts.items) |mp| {
+            const full = std.fmt.allocPrint(cli.gpa, "/mcp:{s}:{s}", .{ mp.server_name, mp.name }) catch continue;
+            if (full.len >= text.len and std.ascii.eqlIgnoreCase(full[0..text.len], text)) {
+                const ins = std.fmt.allocPrint(cli.gpa, "{s} ", .{full}) catch {
+                    cli.gpa.free(full);
+                    continue;
+                };
+                menu.items.append(cli.gpa, .{
+                    .label = full,
+                    .desc = if (mp.description.len > 0) mp.description else "MCP prompt",
+                    .insert_text = ins,
+                    .owned_insert = true,
+                    .owned_label = true,
+                }) catch {
+                    cli.gpa.free(full);
+                    cli.gpa.free(ins);
+                    break;
+                };
+            } else {
+                cli.gpa.free(full);
+            }
+        }
         if (menu.items.items.len > 0) {
             menu.kind = .slash;
             menu.title = "Commands";
@@ -2144,9 +2463,32 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
 
     if (trigger == '@') {
         menu.kind = .file;
-        menu.title = "Files (@)";
+        menu.title = "Files & MCP Resources (@)";
         menu.token_start = tok_start;
         menu.token_end = tok_end;
+        for (cli.hub.mcp_mgr.resources.items) |mr| {
+            if (menu.items.items.len >= 32) break;
+            const ref = std.fmt.allocPrint(cli.gpa, "mcp:{s}:{s}", .{ mr.server_name, mr.uri }) catch continue;
+            if (!containsIgnoreCase(ref, query) and !containsIgnoreCase(mr.name, query)) {
+                cli.gpa.free(ref);
+                continue;
+            }
+            const ins = std.fmt.allocPrint(cli.gpa, "@{s} ", .{ref}) catch {
+                cli.gpa.free(ref);
+                continue;
+            };
+            menu.items.append(cli.gpa, .{
+                .label = ref,
+                .desc = if (mr.description.len > 0) mr.description else "MCP resource",
+                .insert_text = ins,
+                .owned_insert = true,
+                .owned_label = true,
+            }) catch {
+                cli.gpa.free(ref);
+                cli.gpa.free(ins);
+                break;
+            };
+        }
         for (cli.workspace_files.items) |fpath| {
             if (menu.items.items.len >= 32) break;
             if (!containsIgnoreCase(fpath, query)) continue;
@@ -2211,6 +2553,90 @@ fn replaceTokenRange(
     cursor.* = s + replacement.len;
 }
 
+fn sanitizeTerminalAlloc(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (c == 0x1b) {
+            i += 1;
+            if (i < input.len and input[i] == '[') {
+                i += 1;
+                while (i < input.len and !(input[i] >= 0x40 and input[i] <= 0x7e)) : (i += 1) {}
+                if (i < input.len) i += 1;
+            } else if (i < input.len and input[i] == ']') {
+                i += 1;
+                while (i < input.len) : (i += 1) {
+                    if (input[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (input[i] == 0x1b and i + 1 < input.len and input[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (c < 0x20 or c == 0x7f) {
+            try out.append(gpa, ' ');
+        } else {
+            try out.append(gpa, c);
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn buildMcpPromptArgsJson(cli: *CliContext, server_name: []const u8, prompt_name: []const u8, raw_args: []const u8) ![]u8 {
+    if (raw_args.len == 0) return cli.gpa.dupe(u8, "{}");
+    if (raw_args[0] == '{') {
+        var parsed = std.json.parseFromSlice(std.json.Value, cli.gpa, raw_args, .{}) catch {
+            return error.InvalidPromptArguments;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidPromptArguments;
+        return std.json.Stringify.valueAlloc(cli.gpa, parsed.value, .{});
+    }
+
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+
+    var has_kv = false;
+    var tok_it = std.mem.tokenizeAny(u8, raw_args, " \t");
+    while (tok_it.next()) |tok| {
+        if (std.mem.indexOfScalar(u8, tok, '=')) |eq| {
+            const k = tok[0..eq];
+            const v = tok[eq + 1 ..];
+            if (k.len > 0) {
+                try jw.objectField(k);
+                try jw.write(v);
+                has_kv = true;
+            }
+        }
+    }
+
+    if (!has_kv) {
+        // Map free-form argument text to the first declared prompt argument (if any)
+        for (cli.hub.mcp_mgr.prompts.items) |p| {
+            if (std.mem.eql(u8, p.server_name, server_name) and std.mem.eql(u8, p.name, prompt_name)) {
+                if (p.arguments.len > 0) {
+                    try jw.objectField(p.arguments[0].name);
+                    try jw.write(raw_args);
+                }
+                break;
+            }
+        }
+    }
+
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
 fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     errdefer aw.deinit();
@@ -2225,6 +2651,28 @@ fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
         if (tok[0] == '@' and attached_files < 5) {
             const path = tok[1..];
             if (std.mem.eql(u8, path, "all")) continue;
+            if (std.mem.startsWith(u8, path, "mcp:")) {
+                const spec = path["mcp:".len..];
+                if (std.mem.indexOfScalar(u8, spec, ':')) |sep| {
+                    const srv_name = spec[0..sep];
+                    const uri = spec[sep + 1 ..];
+                    if (cli.hub.mcp_mgr.readResourceByServerName(srv_name, uri)) |content| {
+                        defer cli.gpa.free(content);
+                        try aw.writer.print("\n\n<mcp_resource server=\"{s}\" uri=\"{s}\">\n{s}\n</mcp_resource>", .{ srv_name, uri, content });
+                        attached_files += 1;
+                        if (cli.is_tty and !cli.json_mode) {
+                            cli.printStdout("  {s}● attached @mcp:{s}:{s}{s}\n", .{ md.FG_DIM, srv_name, uri, md.RESET });
+                        }
+                    } else |err| {
+                        if (!cli.json_mode) {
+                            cli.printStderr("  {s}✗ failed to attach @mcp:{s}:{s}: {s}{s}\n", .{
+                                md.FG_RED, srv_name, uri, @errorName(err), md.RESET,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
             if (config.readFileAlloc(cli.gpa, cli.io, path, 16 * 1024)) |content| {
                 defer cli.gpa.free(content);
                 try aw.writer.print("\n\n<attached_file path=\"{s}\">\n{s}\n</attached_file>", .{ path, content });
