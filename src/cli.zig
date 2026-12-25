@@ -562,6 +562,10 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
 }
 
 fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
+    return executeInteractiveTurnOpts(cli, prompt, true);
+}
+
+fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_mentions: bool) !void {
     cli.renderer.reset();
 
     if (cli.is_tty) {
@@ -584,7 +588,10 @@ fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
         if (watcher_thread) |t| t.join();
     }
 
-    const expanded = try expandFilesAndSkills(cli, prompt);
+    const expanded = if (expand_mentions)
+        try expandFilesAndSkills(cli, prompt)
+    else
+        try cli.gpa.dupe(u8, prompt);
     defer cli.gpa.free(expanded);
 
     const reply = cli.agent.runTurn(expanded, .{
@@ -801,7 +808,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         defer cli.gpa.free(expanded);
         cli.printStdout("  {s}● expanded /mcp:{s}:{s}{s}\n", .{ md.FG_DIM, srv_name, prompt_name, md.RESET });
         cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
-        try executeInteractiveTurn(cli, expanded);
+        try executeInteractiveTurnOpts(cli, expanded, false);
         return true;
     }
 
