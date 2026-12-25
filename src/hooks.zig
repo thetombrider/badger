@@ -142,6 +142,18 @@ pub const HookRegistry = struct {
         self.shell_hooks.clearRetainingCapacity();
     }
 
+    pub fn removeShellHooksBySource(self: *HookRegistry, source: []const u8) void {
+        var i: usize = 0;
+        while (i < self.shell_hooks.items.len) {
+            if (std.mem.eql(u8, self.shell_hooks.items[i].source, source)) {
+                var removed = self.shell_hooks.orderedRemove(i);
+                removed.deinit(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn totalExternalHooks(self: *const HookRegistry) usize {
         return self.shell_hooks.items.len + self.plugin_hooks.items.len;
     }

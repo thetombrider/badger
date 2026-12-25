@@ -9,6 +9,7 @@ pub const ServerTransport = enum {
 
 pub const ServerConfig = struct {
     name: []u8,
+    source: ?[]u8 = null,
     transport: ServerTransport,
     // stdio
     command: ?[]u8 = null,
@@ -19,6 +20,7 @@ pub const ServerConfig = struct {
 
     pub fn deinit(self: *ServerConfig, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
+        if (self.source) |s| gpa.free(s);
         if (self.command) |c| gpa.free(c);
         for (self.args) |a| gpa.free(a);
         if (self.args.len > 0) gpa.free(self.args);
@@ -369,6 +371,33 @@ pub const McpManager = struct {
             self.gpa.destroy(s);
         }
         self.servers.clearRetainingCapacity();
+    }
+
+    pub fn removeServersBySource(self: *McpManager, source: []const u8) void {
+        var idx: usize = 0;
+        while (idx < self.servers.items.len) {
+            const srv = self.servers.items[idx];
+            if (srv.config.source != null and std.mem.eql(u8, srv.config.source.?, source)) {
+                // Remove all tools owned by this server and shift higher server_index references down
+                var ti: usize = 0;
+                while (ti < self.tools.items.len) {
+                    if (self.tools.items[ti].server_index == idx) {
+                        var rem = self.tools.orderedRemove(ti);
+                        rem.deinit(self.gpa);
+                    } else {
+                        if (self.tools.items[ti].server_index > idx) {
+                            self.tools.items[ti].server_index -= 1;
+                        }
+                        ti += 1;
+                    }
+                }
+                const removed_srv = self.servers.orderedRemove(idx);
+                removed_srv.deinit();
+                self.gpa.destroy(removed_srv);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     pub fn deinit(self: *McpManager) void {

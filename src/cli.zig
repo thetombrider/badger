@@ -745,12 +745,14 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                     return true;
                 };
                 const enable = std.ascii.eqlIgnoreCase(sub, "enable");
-                if (cli.hub.plugin_mgr.setPluginEnabled(target_name, enable)) {
+                if (cli.hub.plugin_mgr.togglePlugin(target_name, enable, cli.hub.hook_reg, cli.hub.mcp_mgr) catch false) {
                     cli.printStdout("  {s}Plugin '{s}' {s}.{s}\n\n", .{
                         md.FG_DIM, target_name, if (enable) "enabled" else "disabled", md.RESET,
                     });
                 } else {
-                    cli.printStdout("  {s}Plugin '{s}' not found.{s}\n\n", .{ md.FG_RED, target_name, md.RESET });
+                    cli.printStdout("  {s}Plugin '{s}' could not be {s}.{s}\n\n", .{
+                        md.FG_RED, target_name, if (enable) "enabled" else "disabled", md.RESET,
+                    });
                 }
                 return true;
             }

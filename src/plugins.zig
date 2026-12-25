@@ -22,11 +22,13 @@ pub const PluginKind = enum {
 
 pub const PeerProfile = struct {
     name: []u8,
+    source: []u8,
     system_prompt: []u8,
     model: ?[]u8 = null,
 
     pub fn deinit(self: *PeerProfile, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
+        gpa.free(self.source);
         gpa.free(self.system_prompt);
         if (self.model) |m| gpa.free(m);
     }
@@ -689,6 +691,19 @@ pub const PluginManager = struct {
             });
         }
 
+        // Skip registering static manifest features if this plugin is disabled at load time
+        if (record_plugin and disabled) return;
+
+        try self.registerManifestFeatures(root, name_str, hook_reg, mcp_mgr);
+    }
+
+    fn registerManifestFeatures(
+        self: *PluginManager,
+        root: std.json.ObjectMap,
+        name_str: []const u8,
+        hook_reg: *hooks.HookRegistry,
+        mcp_mgr: *mcp.McpManager,
+    ) !void {
         // Register static shell lifecycle hooks
         if (root.get("hooks")) |hooks_v| {
             if (hooks_v == .array) {
@@ -706,7 +721,7 @@ pub const PluginManager = struct {
         // Register peer profiles
         if (root.get("peer_profiles")) |pp_v| {
             if (pp_v == .array) {
-                try self.appendPeerProfilesFromJson(pp_v.array.items);
+                try self.appendPeerProfilesFromJson(pp_v.array.items, name_str);
             }
         }
 
@@ -723,6 +738,7 @@ pub const PluginManager = struct {
                         const auth = getStr(s_item.object, "authorization");
                         const cfg: mcp.ServerConfig = .{
                             .name = try self.gpa.dupe(u8, sname),
+                            .source = try self.gpa.dupe(u8, name_str),
                             .transport = .http,
                             .url = try self.gpa.dupe(u8, url),
                             .auth_header = if (auth) |a| try self.gpa.dupe(u8, a) else null,
@@ -747,6 +763,7 @@ pub const PluginManager = struct {
                         }
                         const cfg: mcp.ServerConfig = .{
                             .name = try self.gpa.dupe(u8, sname),
+                            .source = try self.gpa.dupe(u8, name_str),
                             .transport = .stdio,
                             .command = try self.gpa.dupe(u8, cmd),
                             .args = try args_list.toOwnedSlice(self.gpa),
@@ -903,14 +920,14 @@ pub const PluginManager = struct {
         // Register peer profiles declared by plugin
         if (res.get("peer_profiles")) |pp_v| {
             if (pp_v == .array) {
-                try self.appendPeerProfilesFromJson(pp_v.array.items);
+                try self.appendPeerProfilesFromJson(pp_v.array.items, plugin_name);
             }
         }
 
         return rpc_index;
     }
 
-    fn appendPeerProfilesFromJson(self: *PluginManager, items: []const std.json.Value) !void {
+    fn appendPeerProfilesFromJson(self: *PluginManager, items: []const std.json.Value, source: []const u8) !void {
         for (items) |p_item| {
             if (p_item != .object) continue;
             const pname = getStr(p_item.object, "name") orelse continue;
@@ -918,6 +935,7 @@ pub const PluginManager = struct {
             const model = getStr(p_item.object, "model");
             try self.peer_profiles.append(self.gpa, .{
                 .name = try self.gpa.dupe(u8, pname),
+                .source = try self.gpa.dupe(u8, source),
                 .system_prompt = try self.gpa.dupe(u8, sp),
                 .model = if (model) |m| try self.gpa.dupe(u8, m) else null,
             });
@@ -943,10 +961,70 @@ pub const PluginManager = struct {
 
     pub fn setPluginEnabled(self: *PluginManager, name: []const u8, enabled: bool) bool {
         const idx = self.findPluginIndex(name) orelse return false;
+        if (enabled and self.plugins.items[idx].kind == .rpc and self.plugins.items[idx].rpc_index == null) {
+            return false;
+        }
         self.plugins.items[idx].enabled = enabled;
         if (!enabled) {
             self.ui_host.clearOwner(name);
         }
+        return true;
+    }
+
+    /// Toggles a plugin at runtime and syncs its manifest features (shell hooks, MCP servers,
+    /// and lazy-started RPC entries for config-disabled plugins).
+    pub fn togglePlugin(
+        self: *PluginManager,
+        name: []const u8,
+        enabled: bool,
+        hook_reg: *hooks.HookRegistry,
+        mcp_mgr: *mcp.McpManager,
+    ) !bool {
+        const idx = self.findPluginIndex(name) orelse return false;
+        const p = &self.plugins.items[idx];
+        if (p.enabled == enabled) return true;
+
+        if (!enabled) {
+            p.enabled = false;
+            self.ui_host.clearOwner(name);
+            hook_reg.removeShellHooksBySource(name);
+            mcp_mgr.removeServersBySource(name);
+            return true;
+        }
+
+        // Enabling a built-in plugin needs no manifest re-initialization
+        if (p.kind == .builtin) {
+            p.enabled = true;
+            return true;
+        }
+
+        // Enabling an external plugin: start RPC entry if not yet running, and re-register manifest features
+        const data = Io.Dir.cwd().readFileAlloc(self.io, p.path, self.gpa, .limited(256 * 1024)) catch {
+            if (p.kind == .rpc and p.rpc_index != null) {
+                p.enabled = true;
+                return true;
+            }
+            return false;
+        };
+        defer self.gpa.free(data);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, data, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const root = parsed.value.object;
+
+        if (p.kind == .rpc and p.rpc_index == null) {
+            const entry_v = root.get("entry") orelse return false;
+            const plugin_dir = std.fs.path.dirname(p.path) orelse ".";
+            const entry_argv = (try self.parseEntryArgv(entry_v, plugin_dir)) orelse return false;
+            const rpc_idx = self.spawnAndInitializeRpcPlugin(p.name, plugin_dir, entry_argv, hook_reg) catch return false;
+            self.plugins.items[idx].rpc_index = rpc_idx;
+        }
+
+        hook_reg.removeShellHooksBySource(p.name);
+        mcp_mgr.removeServersBySource(p.name);
+        try self.registerManifestFeatures(root, p.name, hook_reg, mcp_mgr);
+        self.plugins.items[idx].enabled = true;
         return true;
     }
 
@@ -1172,7 +1250,10 @@ pub const PluginManager = struct {
 
     pub fn findPeerProfile(self: *const PluginManager, name: []const u8) ?PeerProfile {
         for (self.peer_profiles.items) |pp| {
-            if (std.mem.eql(u8, pp.name, name)) return pp;
+            if (std.mem.eql(u8, pp.name, name)) {
+                if (self.findPluginIndex(pp.source) != null and !self.isPluginEnabled(pp.source)) continue;
+                return pp;
+            }
         }
         return null;
     }
