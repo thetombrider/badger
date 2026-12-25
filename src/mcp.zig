@@ -837,6 +837,11 @@ pub const McpManager = struct {
     }
 
     pub fn readResourceByServerName(self: *McpManager, server_name: []const u8, uri: []const u8) ![]u8 {
+        for (self.resources.items) |r| {
+            if (std.mem.eql(u8, r.server_name, server_name) and std.mem.eql(u8, r.uri, uri)) {
+                return self.servers.items[r.server_index].readResource(uri);
+            }
+        }
         const srv = self.findServerByName(server_name) orelse return error.McpServerNotFound;
         return srv.readResource(uri);
     }
@@ -847,6 +852,11 @@ pub const McpManager = struct {
         prompt_name: []const u8,
         arguments_json: []const u8,
     ) ![]u8 {
+        for (self.prompts.items) |p| {
+            if (std.mem.eql(u8, p.server_name, server_name) and std.mem.eql(u8, p.name, prompt_name)) {
+                return self.servers.items[p.server_index].getPrompt(prompt_name, arguments_json);
+            }
+        }
         const srv = self.findServerByName(server_name) orelse return error.McpServerNotFound;
         return srv.getPrompt(prompt_name, arguments_json);
     }
