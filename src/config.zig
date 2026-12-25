@@ -161,7 +161,17 @@ pub fn loadWorkspaceInstructions(gpa: std.mem.Allocator, io: Io, home_dir: ?[]co
     return try aw.toOwnedSlice();
 }
 
-/// Discovers SKILL.md skills from `.badger/skills/`, `.agents/skills/`, and `~/.badger/skills/`.
+const BUILTIN_BADGER_PLUGINS_SKILL = @embedFile("builtin_skills/badger-plugins/SKILL.md");
+
+pub fn readBuiltinSkill(path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, path, "builtin://skills/badger-plugins/SKILL.md")) {
+        return BUILTIN_BADGER_PLUGINS_SKILL;
+    }
+    return null;
+}
+
+/// Discovers SKILL.md skills from `.badger/skills/`, `.agents/skills/`, `~/.badger/skills/`,
+/// plus built-in default skills shipped with badger (overridable by local/global skills).
 pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !std.ArrayList(SkillEntry) {
     var skills: std.ArrayList(SkillEntry) = .empty;
     errdefer {
@@ -177,7 +187,27 @@ pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !st
         scanSkillsDir(gpa, io, global_dir, &skills) catch {};
     }
 
+    // Built-in default skills (only added if not overridden by workspace/global skill)
+    appendBuiltinSkill(gpa, "badger-plugins", "builtin://skills/badger-plugins/SKILL.md", BUILTIN_BADGER_PLUGINS_SKILL, &skills) catch {};
+
     return skills;
+}
+
+fn appendBuiltinSkill(
+    gpa: std.mem.Allocator,
+    fallback_name: []const u8,
+    virtual_path: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(SkillEntry),
+) !void {
+    var parsed = try parseSkillMarkdown(gpa, fallback_name, virtual_path, content);
+    for (out.items) |existing| {
+        if (std.mem.eql(u8, existing.name, parsed.name)) {
+            parsed.deinit(gpa);
+            return;
+        }
+    }
+    try out.append(gpa, parsed);
 }
 
 fn scanSkillsDir(gpa: std.mem.Allocator, io: Io, root: []const u8, out: *std.ArrayList(SkillEntry)) !void {
@@ -389,4 +419,23 @@ test "parseSkillMarkdown parses YAML frontmatter and body" {
     try std.testing.expectEqualStrings("zig-review", s.name);
     try std.testing.expectEqualStrings("Audit Zig allocator lifetimes and error paths", s.description);
     try std.testing.expectEqualStrings("Check every `errdefer` and `defer` pair carefully.", s.body);
+}
+
+test "discoverSkills ships built-in badger-plugins skill by default" {
+    const gpa = std.testing.allocator;
+    var skills = try discoverSkills(gpa, std.testing.io, null);
+    defer {
+        for (skills.items) |*s| s.deinit(gpa);
+        skills.deinit(gpa);
+    }
+
+    var found = false;
+    for (skills.items) |s| {
+        if (std.mem.eql(u8, s.name, "badger-plugins")) {
+            found = true;
+            try std.testing.expect(std.mem.indexOf(u8, s.body, "ui/custom") != null);
+            try std.testing.expect(std.mem.indexOf(u8, s.body, "/reload") != null);
+        }
+    }
+    try std.testing.expect(found);
 }

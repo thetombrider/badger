@@ -1,0 +1,6 @@
+{
+  "name": "todo-board",
+  "version": "0.1.0",
+  "description": "Interactive inline todo board demonstrating tools, slash commands, hooks, and 3-tier plugin UI",
+  "entry": ["python3", "plugin.py"]
+}

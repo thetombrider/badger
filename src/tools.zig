@@ -1,15 +1,19 @@
 const std = @import("std");
 const Io = std.Io;
 const types = @import("types.zig");
+const config = @import("config.zig");
 
 pub const ToolOutcome = struct {
     summary: []u8,
     output: []u8, // full output (also stored for Ctrl+O detail view)
+    render_lines: [][]u8 = &.{}, // optional Tier-2 custom transcript lines
     is_error: bool = false,
 
     pub fn deinit(self: *ToolOutcome, gpa: std.mem.Allocator) void {
         gpa.free(self.summary);
         gpa.free(self.output);
+        for (self.render_lines) |l| gpa.free(l);
+        if (self.render_lines.len > 0) gpa.free(self.render_lines);
     }
 };
 
@@ -142,12 +146,16 @@ fn execReadFile(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8) !Too
         break :blk if (l < 1) 250 else @intCast(l);
     };
 
-    const data = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(2 * 1024 * 1024)) catch |err| {
-        const msg = try std.fmt.allocPrint(gpa, "Failed to read '{s}': {s}", .{ path, @errorName(err) });
-        const sum = try std.fmt.allocPrint(gpa, "read_file {s} (error: {s})", .{ path, @errorName(err) });
-        return .{ .summary = sum, .output = msg, .is_error = true };
-    };
-    defer gpa.free(data);
+    const owned_data: ?[]u8 = if (config.readBuiltinSkill(path) != null)
+        null
+    else
+        Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(2 * 1024 * 1024)) catch |err| {
+            const msg = try std.fmt.allocPrint(gpa, "Failed to read '{s}': {s}", .{ path, @errorName(err) });
+            const sum = try std.fmt.allocPrint(gpa, "read_file {s} (error: {s})", .{ path, @errorName(err) });
+            return .{ .summary = sum, .output = msg, .is_error = true };
+        };
+    defer if (owned_data) |d| gpa.free(d);
+    const data: []const u8 = config.readBuiltinSkill(path) orelse owned_data.?;
 
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

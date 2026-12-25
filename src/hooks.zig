@@ -61,8 +61,22 @@ pub const HookPayload = struct {
 
 pub const NativeHook = struct {
     event: Event,
+    source: []const u8 = "builtin",
     ctx: ?*anyopaque = null,
     callback: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, payload: HookPayload) Decision,
+};
+
+pub const PluginHook = struct {
+    event: Event,
+    matcher: ?[]u8 = null,
+    source: []u8,
+    ctx: ?*anyopaque = null,
+    callback: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, payload: HookPayload) Decision,
+
+    pub fn deinit(self: *PluginHook, gpa: std.mem.Allocator) void {
+        if (self.matcher) |m| gpa.free(m);
+        gpa.free(self.source);
+    }
 };
 
 pub const ShellHook = struct {
@@ -82,6 +96,7 @@ pub const HookRegistry = struct {
     gpa: std.mem.Allocator,
     io: Io,
     native_hooks: std.ArrayList(NativeHook) = .empty,
+    plugin_hooks: std.ArrayList(PluginHook) = .empty,
     shell_hooks: std.ArrayList(ShellHook) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: Io) HookRegistry {
@@ -90,12 +105,57 @@ pub const HookRegistry = struct {
 
     pub fn deinit(self: *HookRegistry) void {
         self.native_hooks.deinit(self.gpa);
+        for (self.plugin_hooks.items) |*h| h.deinit(self.gpa);
+        self.plugin_hooks.deinit(self.gpa);
         for (self.shell_hooks.items) |*h| h.deinit(self.gpa);
         self.shell_hooks.deinit(self.gpa);
     }
 
     pub fn addNative(self: *HookRegistry, hook: NativeHook) !void {
         try self.native_hooks.append(self.gpa, hook);
+    }
+
+    pub fn addPluginHook(
+        self: *HookRegistry,
+        event: Event,
+        matcher: ?[]const u8,
+        source: []const u8,
+        ctx: ?*anyopaque,
+        callback: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, payload: HookPayload) Decision,
+    ) !void {
+        const match_dup = if (matcher) |m| try self.gpa.dupe(u8, m) else null;
+        errdefer if (match_dup) |m| self.gpa.free(m);
+        const src_dup = try self.gpa.dupe(u8, source);
+        try self.plugin_hooks.append(self.gpa, .{
+            .event = event,
+            .matcher = match_dup,
+            .source = src_dup,
+            .ctx = ctx,
+            .callback = callback,
+        });
+    }
+
+    pub fn clearExternalHooks(self: *HookRegistry) void {
+        for (self.plugin_hooks.items) |*h| h.deinit(self.gpa);
+        self.plugin_hooks.clearRetainingCapacity();
+        for (self.shell_hooks.items) |*h| h.deinit(self.gpa);
+        self.shell_hooks.clearRetainingCapacity();
+    }
+
+    pub fn removeShellHooksBySource(self: *HookRegistry, source: []const u8) void {
+        var i: usize = 0;
+        while (i < self.shell_hooks.items.len) {
+            if (std.mem.eql(u8, self.shell_hooks.items[i].source, source)) {
+                var removed = self.shell_hooks.orderedRemove(i);
+                removed.deinit(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn totalExternalHooks(self: *const HookRegistry) usize {
+        return self.shell_hooks.items.len + self.plugin_hooks.items.len;
     }
 
     pub fn addShell(self: *HookRegistry, event: Event, command: []const u8, matcher: ?[]const u8, source: []const u8) !void {
@@ -142,6 +202,26 @@ pub const HookRegistry = struct {
                 }
                 d.deinit(self.gpa);
             }
+        }
+
+        // 1b. Run matching persistent RPC plugin hooks
+        for (self.plugin_hooks.items) |hook| {
+            if (hook.event != payload.event) continue;
+            if (hook.matcher) |m| {
+                const target = payload.tool_name orelse payload.peer_name orelse "";
+                if (std.mem.indexOf(u8, target, m) == null) continue;
+            }
+            var d = hook.callback(hook.ctx, self.gpa, payload);
+            if (!d.allow) return d;
+            if (d.ask) {
+                ask_requested = true;
+                if (d.reason) |r| {
+                    if (ask_reason_owned) |old| self.gpa.free(old);
+                    ask_reason_owned = r;
+                    d.reason = null;
+                }
+            }
+            d.deinit(self.gpa);
         }
 
         // 2. Run native in-process hooks (including interactive approval cards)

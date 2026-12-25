@@ -614,14 +614,16 @@ pub fn main(init: std.process.Init) !void {
     var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
     defer plugin_mgr.deinit();
 
+    const is_tty_init = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
+    plugin_mgr.ui_host.backend.has_ui = is_tty_init and parsed.mode == .interactive and !parsed.json_output;
     try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, env.get("HOME"));
 
     const raw_exe = if (args.len > 0) args[0] else "badger";
-    const abs_exe_owned: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io, raw_exe, gpa) catch null;
+    const abs_exe_owned: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, raw_exe, gpa) catch null;
     defer if (abs_exe_owned) |p| gpa.free(p);
     const self_exe = abs_exe_owned orelse raw_exe;
 
-    const cwd_owned: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
+    const cwd_owned: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
     defer if (cwd_owned) |p| gpa.free(p);
 
     // Build combined system prompt: base + AGENTS.md/BADGER.md + Agent Skills index & --skill bodies

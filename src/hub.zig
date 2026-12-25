@@ -1010,7 +1010,10 @@ fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 }
 
 pub fn currentPid() i64 {
-    return @intCast(std.os.linux.getpid());
+    return if (@import("builtin").os.tag == .linux)
+        @intCast(std.os.linux.getpid())
+    else
+        @intCast(std.c.getpid());
 }
 
 fn buildShellCommand(gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8) ![]u8 {
