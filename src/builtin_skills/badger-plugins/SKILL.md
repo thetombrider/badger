@@ -17,6 +17,9 @@ After creating or editing a plugin, run `/reload` inside Badger to hot-reload it
 .badger/plugins/my-plugin/
   plugin.json
   plugin.py        # any executable: Python, Zig, Node, Rust, shell, etc.
+  skills/
+    my-skill/
+      SKILL.md     # auto-discovered when the plugin is enabled
 ```
 
 `plugin.json`:
@@ -26,12 +29,14 @@ After creating or editing a plugin, run `/reload` inside Badger to hot-reload it
   "version": "0.1.0",
   "description": "Short summary shown in /plugins",
   "entry": ["python3", "plugin.py"],
+  "skills": ["skills/my-skill/SKILL.md"],
   "hooks": [],
   "peer_profiles": [],
   "mcp_servers": []
 }
 ```
-- `"entry"` is optional. Static manifests without `"entry"` can still declare `"hooks"`, `"peer_profiles"`, and `"mcp_servers"`.
+- `"entry"` is optional. Static manifests without `"entry"` can still declare `"skills"`, `"hooks"`, `"peer_profiles"`, and `"mcp_servers"`.
+- Any `<plugin_dir>/skills/*/SKILL.md` is auto-discovered automatically; `"skills"` can also list extra relative paths or inline objects `{"name": "...", "description": "...", "body": "..."}` (and RPC plugins can return `"skills"` from `initialize`).
 - Relative paths in `"entry"` (e.g. `"plugin.py"`) are resolved relative to the plugin directory.
 - Badger also passes `BADGER_PLUGIN_DIR` in the plugin's environment (working directory stays the user's workspace).
 

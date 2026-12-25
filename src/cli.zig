@@ -384,6 +384,14 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     }
 }
 
+fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
+    var next = config.discoverSkills(cli.gpa, cli.io, home_dir) catch return;
+    cli.hub.plugin_mgr.appendEnabledSkills(&next) catch {};
+    for (cli.skills.items) |*sk| sk.deinit(cli.gpa);
+    cli.skills.deinit(cli.gpa);
+    cli.skills = next;
+}
+
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     if (cli.is_tty and !cli.json_mode) {
         cli.hub.plugin_mgr.ui_host.setBackend(.{
@@ -418,9 +426,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
         cli.workspace_files = files;
     } else |_| {}
     const home_dir = if (cli.env) |e| e.get("HOME") else null;
-    if (config.discoverSkills(cli.gpa, cli.io, home_dir)) |sk| {
-        cli.skills = sk;
-    } else |_| {}
+    refreshCliSkills(cli, home_dir);
 
     try cli.hub.startEventWatcher(cli, onBusEvent);
     defer {
@@ -737,6 +743,83 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         return true;
     }
 
+    if (std.mem.eql(u8, head, "/mcp")) {
+        if (cli.hub.mcp_mgr.servers.items.len == 0) {
+            cli.printStdout("  {s}(no MCP servers connected){s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        }
+        cli.printStdout("  {s}MCP Servers ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.servers.items.len, md.RESET });
+        for (cli.hub.mcp_mgr.servers.items) |srv| {
+            cli.printStdout("    {s}{s}{s} {s}({s}){s}\n", .{
+                md.FG_LINK, srv.config.name, md.RESET, md.FG_DIM, @tagName(srv.config.transport), md.RESET,
+            });
+        }
+        if (cli.hub.mcp_mgr.tools.items.len > 0) {
+            cli.printStdout("  {s}Tools ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.tools.items.len, md.RESET });
+            for (cli.hub.mcp_mgr.tools.items) |t| {
+                cli.printStdout("    {s}{s}{s} {s}— {s}{s}\n", .{ md.FG_HEADING, t.exposed_name, md.RESET, md.FG_DIM, t.description, md.RESET });
+            }
+        }
+        if (cli.hub.mcp_mgr.resources.items.len > 0) {
+            cli.printStdout("  {s}Resources ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.resources.items.len, md.RESET });
+            for (cli.hub.mcp_mgr.resources.items) |r| {
+                cli.printStdout("    {s}@mcp:{s}:{s}{s} {s}— {s}{s}\n", .{
+                    md.FG_LINK, r.server_name, r.uri, md.RESET, md.FG_DIM, if (r.description.len > 0) r.description else r.name, md.RESET,
+                });
+            }
+        }
+        if (cli.hub.mcp_mgr.prompts.items.len > 0) {
+            cli.printStdout("  {s}Prompts ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.prompts.items.len, md.RESET });
+            for (cli.hub.mcp_mgr.prompts.items) |p| {
+                cli.printStdout("    {s}/mcp:{s}:{s}{s} {s}— {s}{s}\n", .{
+                    md.FG_LINK, p.server_name, p.name, md.RESET, md.FG_DIM, p.description, md.RESET,
+                });
+            }
+        }
+        cli.writeStdout("\n");
+        return true;
+    }
+
+    if (std.mem.startsWith(u8, head, "/mcp:")) {
+        const spec = head["/mcp:".len..];
+        const sep = std.mem.indexOfScalar(u8, spec, ':') orelse {
+            cli.printStdout("  {s}Usage: /mcp:<server>:<prompt> [key=value ...]{s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        };
+        const srv_name = spec[0..sep];
+        const prompt_name = spec[sep + 1 ..];
+        const raw_args = std.mem.trim(u8, it.rest(), " \t");
+        const args_json = buildMcpPromptArgsJson(cli, srv_name, prompt_name, raw_args) catch {
+            cli.printStdout("  {s}Failed to format arguments for /mcp:{s}:{s}{s}\n\n", .{ md.FG_RED, srv_name, prompt_name, md.RESET });
+            return true;
+        };
+        defer cli.gpa.free(args_json);
+        const expanded = cli.hub.mcp_mgr.getPromptByServerName(srv_name, prompt_name, args_json) catch |err| {
+            cli.printStdout("  {s}MCP prompt /mcp:{s}:{s} failed: {s}{s}\n\n", .{ md.FG_RED, srv_name, prompt_name, @errorName(err), md.RESET });
+            return true;
+        };
+        defer cli.gpa.free(expanded);
+        cli.printStdout("  {s}● expanded /mcp:{s}:{s}{s}\n", .{ md.FG_DIM, srv_name, prompt_name, md.RESET });
+        cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
+        try executeInteractiveTurn(cli, expanded);
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/skills")) {
+        if (cli.skills.items.len == 0) {
+            cli.printStdout("  {s}(no skills discovered){s}\n\n", .{ md.FG_DIM, md.RESET });
+            return true;
+        }
+        cli.printStdout("  {s}Skills ({d}):{s}\n", .{ md.FG_SECONDARY, cli.skills.items.len, md.RESET });
+        for (cli.skills.items) |sk| {
+            cli.printStdout("    {s}${s}{s} {s}— {s} ({s}){s}\n", .{
+                md.FG_LINK, sk.name, md.RESET, md.FG_DIM, sk.description, sk.path, md.RESET,
+            });
+        }
+        cli.writeStdout("\n");
+        return true;
+    }
+
     if (std.mem.eql(u8, head, "/plugins")) {
         if (it.next()) |sub| {
             if (std.ascii.eqlIgnoreCase(sub, "enable") or std.ascii.eqlIgnoreCase(sub, "disable")) {
@@ -746,6 +829,8 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                 };
                 const enable = std.ascii.eqlIgnoreCase(sub, "enable");
                 if (cli.hub.plugin_mgr.togglePlugin(target_name, enable, cli.hub.hook_reg, cli.hub.mcp_mgr) catch false) {
+                    const home = if (cli.env) |e| e.get("HOME") else null;
+                    refreshCliSkills(cli, home);
                     cli.printStdout("  {s}Plugin '{s}' {s}.{s}\n\n", .{
                         md.FG_DIM, target_name, if (enable) "enabled" else "disabled", md.RESET,
                     });
@@ -795,11 +880,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             cli.printStdout("  {s}Reload failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
             return true;
         };
-        if (config.discoverSkills(cli.gpa, cli.io, home)) |new_skills| {
-            for (cli.skills.items) |*sk| sk.deinit(cli.gpa);
-            cli.skills.deinit(cli.gpa);
-            cli.skills = new_skills;
-        } else |_| {}
+        refreshCliSkills(cli, home);
         cli.printStdout("  {s}✓{s} {s}Reloaded {d} plugins ({d} external tools, {d} plugin commands) and {d} skills.{s}\n\n", .{
             md.FG_GREEN,
             md.RESET,
@@ -1692,6 +1773,8 @@ const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/approvals", .desc = "Toggle Accept/Deny tool approval cards" },
     .{ .name = "/agents", .desc = "List sibling peer processes on the bus" },
     .{ .name = "/plugins", .desc = "List or toggle built-in & external plugins" },
+    .{ .name = "/skills", .desc = "List workspace, global, plugin, and built-in skills" },
+    .{ .name = "/mcp", .desc = "List connected MCP servers, tools, resources, and prompts" },
     .{ .name = "/reload", .desc = "Hot-reload plugins and skills" },
     .{ .name = "/detail", .desc = "Show full output of recent tool calls" },
     .{ .name = "/status", .desc = "Show session, provider, usage & bus path" },
@@ -2064,6 +2147,7 @@ const ComposerMenuItem = struct {
     desc: []const u8,
     insert_text: []const u8,
     owned_insert: bool = false,
+    owned_label: bool = false,
 };
 
 const ComposerMenu = struct {
@@ -2076,6 +2160,7 @@ const ComposerMenu = struct {
     fn deinit(self: *ComposerMenu, gpa: std.mem.Allocator) void {
         for (self.items.items) |it| {
             if (it.owned_insert) gpa.free(it.insert_text);
+            if (it.owned_label) gpa.free(it.label);
         }
         self.items.deinit(gpa);
     }
@@ -2119,6 +2204,28 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
                 }) catch break;
             }
         }
+        for (cli.hub.mcp_mgr.prompts.items) |mp| {
+            const full = std.fmt.allocPrint(cli.gpa, "/mcp:{s}:{s}", .{ mp.server_name, mp.name }) catch continue;
+            if (full.len >= text.len and std.ascii.eqlIgnoreCase(full[0..text.len], text)) {
+                const ins = std.fmt.allocPrint(cli.gpa, "{s} ", .{full}) catch {
+                    cli.gpa.free(full);
+                    continue;
+                };
+                menu.items.append(cli.gpa, .{
+                    .label = full,
+                    .desc = if (mp.description.len > 0) mp.description else "MCP prompt",
+                    .insert_text = ins,
+                    .owned_insert = true,
+                    .owned_label = true,
+                }) catch {
+                    cli.gpa.free(full);
+                    cli.gpa.free(ins);
+                    break;
+                };
+            } else {
+                cli.gpa.free(full);
+            }
+        }
         if (menu.items.items.len > 0) {
             menu.kind = .slash;
             menu.title = "Commands";
@@ -2144,9 +2251,32 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
 
     if (trigger == '@') {
         menu.kind = .file;
-        menu.title = "Files (@)";
+        menu.title = "Files & MCP Resources (@)";
         menu.token_start = tok_start;
         menu.token_end = tok_end;
+        for (cli.hub.mcp_mgr.resources.items) |mr| {
+            if (menu.items.items.len >= 32) break;
+            const ref = std.fmt.allocPrint(cli.gpa, "mcp:{s}:{s}", .{ mr.server_name, mr.uri }) catch continue;
+            if (!containsIgnoreCase(ref, query) and !containsIgnoreCase(mr.name, query)) {
+                cli.gpa.free(ref);
+                continue;
+            }
+            const ins = std.fmt.allocPrint(cli.gpa, "@{s} ", .{ref}) catch {
+                cli.gpa.free(ref);
+                continue;
+            };
+            menu.items.append(cli.gpa, .{
+                .label = ref,
+                .desc = if (mr.description.len > 0) mr.description else "MCP resource",
+                .insert_text = ins,
+                .owned_insert = true,
+                .owned_label = true,
+            }) catch {
+                cli.gpa.free(ref);
+                cli.gpa.free(ins);
+                break;
+            };
+        }
         for (cli.workspace_files.items) |fpath| {
             if (menu.items.items.len >= 32) break;
             if (!containsIgnoreCase(fpath, query)) continue;
@@ -2211,6 +2341,46 @@ fn replaceTokenRange(
     cursor.* = s + replacement.len;
 }
 
+fn buildMcpPromptArgsJson(cli: *CliContext, server_name: []const u8, prompt_name: []const u8, raw_args: []const u8) ![]u8 {
+    if (raw_args.len == 0) return cli.gpa.dupe(u8, "{}");
+    if (raw_args[0] == '{') return cli.gpa.dupe(u8, raw_args);
+
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+
+    var has_kv = false;
+    var tok_it = std.mem.tokenizeAny(u8, raw_args, " \t");
+    while (tok_it.next()) |tok| {
+        if (std.mem.indexOfScalar(u8, tok, '=')) |eq| {
+            const k = tok[0..eq];
+            const v = tok[eq + 1 ..];
+            if (k.len > 0) {
+                try jw.objectField(k);
+                try jw.write(v);
+                has_kv = true;
+            }
+        }
+    }
+
+    if (!has_kv) {
+        // Map free-form argument text to the first declared prompt argument (if any)
+        for (cli.hub.mcp_mgr.prompts.items) |p| {
+            if (std.mem.eql(u8, p.server_name, server_name) and std.mem.eql(u8, p.name, prompt_name)) {
+                if (p.arguments.len > 0) {
+                    try jw.objectField(p.arguments[0].name);
+                    try jw.write(raw_args);
+                }
+                break;
+            }
+        }
+    }
+
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
 fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     errdefer aw.deinit();
@@ -2225,6 +2395,22 @@ fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
         if (tok[0] == '@' and attached_files < 5) {
             const path = tok[1..];
             if (std.mem.eql(u8, path, "all")) continue;
+            if (std.mem.startsWith(u8, path, "mcp:")) {
+                const spec = path["mcp:".len..];
+                if (std.mem.indexOfScalar(u8, spec, ':')) |sep| {
+                    const srv_name = spec[0..sep];
+                    const uri = spec[sep + 1 ..];
+                    if (cli.hub.mcp_mgr.readResourceByServerName(srv_name, uri)) |content| {
+                        defer cli.gpa.free(content);
+                        try aw.writer.print("\n\n<mcp_resource server=\"{s}\" uri=\"{s}\">\n{s}\n</mcp_resource>", .{ srv_name, uri, content });
+                        attached_files += 1;
+                        if (cli.is_tty and !cli.json_mode) {
+                            cli.printStdout("  {s}● attached @mcp:{s}:{s}{s}\n", .{ md.FG_DIM, srv_name, uri, md.RESET });
+                        }
+                    } else |_| {}
+                }
+                continue;
+            }
             if (config.readFileAlloc(cli.gpa, cli.io, path, 16 * 1024)) |content| {
                 defer cli.gpa.free(content);
                 try aw.writer.print("\n\n<attached_file path=\"{s}\">\n{s}\n</attached_file>", .{ path, content });

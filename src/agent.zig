@@ -276,6 +276,11 @@ pub const Agent = struct {
                 }
             }
             if (self.hub.plugin_mgr.isPluginEnabled("core-tools")) {
+                if (std.mem.eql(u8, tc.name, "read_file")) {
+                    if (try self.tryReadPluginSkill(tc.arguments)) |skill_out| {
+                        break :blk skill_out;
+                    }
+                }
                 if (try tools.executeBuiltin(self.gpa, self.io, tc.name, tc.arguments)) |builtin_out| {
                     break :blk builtin_out;
                 }
@@ -304,6 +309,23 @@ pub const Agent = struct {
         post.deinit(self.gpa);
 
         return outcome;
+    }
+
+    fn tryReadPluginSkill(self: *Agent, arguments_json: []const u8) !?tools.ToolOutcome {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{}) catch return null;
+        defer parsed.deinit();
+        const path = getStr(parsed.value, "path") orelse return null;
+        if (!std.mem.startsWith(u8, path, "plugin://")) return null;
+        const body = self.hub.plugin_mgr.readPluginSkill(path) orelse return .{
+            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s} (not found)", .{path}),
+            .output = try std.fmt.allocPrint(self.gpa, "Plugin skill not found or plugin disabled: {s}", .{path}),
+            .is_error = true,
+        };
+        return .{
+            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s}", .{path}),
+            .output = try self.gpa.dupe(u8, body),
+            .is_error = false,
+        };
     }
 
     fn tryExecPeerTool(self: *Agent, name: []const u8, arguments_json: []const u8) !?tools.ToolOutcome {

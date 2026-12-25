@@ -635,6 +635,7 @@ pub fn main(init: std.process.Init) !void {
         for (discovered_skills.items) |*s| s.deinit(gpa);
         discovered_skills.deinit(gpa);
     }
+    plugin_mgr.appendEnabledSkills(&discovered_skills) catch {};
     const skills_prompt = badger.config.buildSkillsSystemPrompt(gpa, discovered_skills.items, parsed.skillsSlice()) catch null;
     defer if (skills_prompt) |sp| gpa.free(sp);
 
