@@ -760,7 +760,17 @@ fn isSafeReadOnlyGit(wi: *WordIterator) bool {
         "for-each-ref", "symbolic-ref", "check-ignore",
     };
     for (readonly_git_subs) |r| {
-        if (std.mem.eql(u8, sc, r)) return true;
+        if (std.mem.eql(u8, sc, r)) {
+            while (wi.next()) |arg| {
+                if (std.mem.eql(u8, arg, "--output") or
+                    std.mem.startsWith(u8, arg, "--output=") or
+                    std.mem.eql(u8, arg, "--ext-diff"))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     if (std.mem.eql(u8, sc, "branch")) {
@@ -902,6 +912,9 @@ test "smart mode prompts on redirects, command substitution, and mutating comman
         "{\"command\":\"echo $(whoami)\"}",
         "{\"command\":\"find . -delete\"}",
         "{\"command\":\"git branch -d old\"}",
+        "{\"command\":\"git diff --output=out.patch\"}",
+        "{\"command\":\"git diff --output out.patch\"}",
+        "{\"command\":\"git diff --ext-diff\"}",
         "{\"command\":\"zig build test\"}",
     };
     for (prompt_cmds) |args| {
