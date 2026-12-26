@@ -227,16 +227,22 @@ pub fn loadPwdApprovals(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8, c
     return out;
 }
 
-/// Persists approval settings and allowed command prefixes for `cwd` into `~/.badger/approvals.json`,
-/// preserving saved entries for all other workspace directories.
-pub fn savePwdApprovals(
+pub const PwdApprovalUpdate = struct {
+    set_mode: ?[]const u8 = null,
+    set_workspace_edits: ?bool = null,
+    add_command: ?[]const u8 = null,
+    clear_rules: bool = false,
+};
+
+/// Applies a targeted read-modify-write update to `cwd`'s entry in `~/.badger/approvals.json`.
+/// Preserves entries for all other directories, merges existing commands for `cwd` (so parallel
+/// sessions do not clobber each other), and only writes `approval_mode` when explicitly set.
+pub fn updatePwdApprovals(
     gpa: std.mem.Allocator,
     io: Io,
     home_dir: ?[]const u8,
     cwd: []const u8,
-    approval_mode: ?[]const u8,
-    allow_workspace_edits: bool,
-    allowed_commands: []const []const u8,
+    upd: PwdApprovalUpdate,
 ) !void {
     const home = home_dir orelse return;
     const dir_path = try std.fmt.allocPrint(gpa, "{s}/.badger", .{home});
@@ -265,6 +271,57 @@ pub fn savePwdApprovals(
         if (ep.value != .object) return error.InvalidApprovalsFile;
     }
 
+    var current: PwdApprovals = .{};
+    defer current.deinit(gpa);
+    if (existing_parsed) |ep| {
+        if (ep.value.object.get(key)) |entry| {
+            if (entry == .object) {
+                const obj = entry.object;
+                if (obj.get("approval_mode")) |v| if (v == .string and v.string.len > 0) {
+                    current.approval_mode = try gpa.dupe(u8, v.string);
+                };
+                if (obj.get("allow_workspace_edits")) |v| if (v == .bool) {
+                    current.allow_workspace_edits = v.bool;
+                };
+                if (obj.get("allowed_commands")) |v| if (v == .array) {
+                    for (v.array.items) |item| {
+                        if (item == .string and item.string.len > 0) {
+                            try current.allowed_commands.append(gpa, try gpa.dupe(u8, item.string));
+                        }
+                    }
+                };
+            }
+        }
+    }
+
+    if (upd.clear_rules) {
+        current.allow_workspace_edits = false;
+        for (current.allowed_commands.items) |cmd| gpa.free(cmd);
+        current.allowed_commands.clearRetainingCapacity();
+    }
+    if (upd.set_mode) |m| {
+        if (current.approval_mode) |old| gpa.free(old);
+        current.approval_mode = if (m.len > 0) try gpa.dupe(u8, m) else null;
+    }
+    if (upd.set_workspace_edits) |we| {
+        current.allow_workspace_edits = we;
+    }
+    if (upd.add_command) |cmd_raw| {
+        const trimmed = std.mem.trim(u8, cmd_raw, " \t");
+        if (trimmed.len > 0) {
+            var exists = false;
+            for (current.allowed_commands.items) |existing_cmd| {
+                if (std.mem.eql(u8, existing_cmd, trimmed)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                try current.allowed_commands.append(gpa, try gpa.dupe(u8, trimmed));
+            }
+        }
+    }
+
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
 
@@ -272,32 +329,30 @@ pub fn savePwdApprovals(
     try jw.beginObject();
 
     if (existing_parsed) |ep| {
-        if (ep.value == .object) {
-            var it = ep.value.object.iterator();
-            while (it.next()) |kv| {
-                if (std.mem.eql(u8, kv.key_ptr.*, key)) continue;
-                try jw.objectField(kv.key_ptr.*);
-                try jw.write(kv.value_ptr.*);
-            }
+        var it = ep.value.object.iterator();
+        while (it.next()) |kv| {
+            if (std.mem.eql(u8, kv.key_ptr.*, key)) continue;
+            try jw.objectField(kv.key_ptr.*);
+            try jw.write(kv.value_ptr.*);
         }
     }
 
-    const has_mode = if (approval_mode) |am| am.len > 0 else false;
-    if (has_mode or allow_workspace_edits or allowed_commands.len > 0) {
+    const has_mode = if (current.approval_mode) |am| am.len > 0 else false;
+    if (has_mode or current.allow_workspace_edits or current.allowed_commands.items.len > 0) {
         try jw.objectField(key);
         try jw.beginObject();
-        if (approval_mode) |am| {
+        if (current.approval_mode) |am| {
             if (am.len > 0) {
                 try jw.objectField("approval_mode");
                 try jw.write(am);
             }
         }
         try jw.objectField("allow_workspace_edits");
-        try jw.write(allow_workspace_edits);
-        if (allowed_commands.len > 0) {
+        try jw.write(current.allow_workspace_edits);
+        if (current.allowed_commands.items.len > 0) {
             try jw.objectField("allowed_commands");
             try jw.beginArray();
-            for (allowed_commands) |cmd| {
+            for (current.allowed_commands.items) |cmd| {
                 if (cmd.len > 0) try jw.write(cmd);
             }
             try jw.endArray();
@@ -764,7 +819,7 @@ test "saveGlobalConfig preserves existing allowed_commands" {
     try std.testing.expectEqualStrings("npm test", reloaded.allowed_commands.items[1]);
 }
 
-test "savePwdApprovals and loadPwdApprovals isolate rules per workspace directory" {
+test "updatePwdApprovals and loadPwdApprovals isolate rules per workspace directory" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -780,22 +835,24 @@ test "savePwdApprovals and loadPwdApprovals isolate rules per workspace director
     try Io.Dir.cwd().createDirPath(io, dir_b);
     try Io.Dir.cwd().symLink(io, dir_a, "/tmp/badger-pwd-approvals-test/proj-a-link", .{ .is_directory = true });
 
-    const cmds_a = [_][]const u8{ "zig build", "npm test" };
-    const cmds_b = [_][]const u8{"cargo test"};
+    // Adding a command prefix or workspace edit merges without freezing approval_mode
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .add_command = "zig build" });
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .add_command = "npm test" });
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .set_workspace_edits = true });
 
-    try savePwdApprovals(gpa, io, fake_home, dir_a, "smart", true, &cmds_a);
-    try savePwdApprovals(gpa, io, fake_home, dir_b, "strict", false, &cmds_b);
+    try updatePwdApprovals(gpa, io, fake_home, dir_b, .{ .set_mode = "strict" });
+    try updatePwdApprovals(gpa, io, fake_home, dir_b, .{ .add_command = "cargo test" });
 
     // Loading via symlink alias of proj-a resolves to the same canonical pwd entry
     var loaded_a = try loadPwdApprovals(gpa, io, fake_home, "/tmp/badger-pwd-approvals-test/proj-a-link");
     defer loaded_a.deinit(gpa);
-    try std.testing.expectEqualStrings("smart", loaded_a.approval_mode.?);
+    try std.testing.expect(loaded_a.approval_mode == null);
     try std.testing.expect(loaded_a.allow_workspace_edits);
     try std.testing.expectEqual(@as(usize, 2), loaded_a.allowed_commands.items.len);
     try std.testing.expectEqualStrings("zig build", loaded_a.allowed_commands.items[0]);
     try std.testing.expectEqualStrings("npm test", loaded_a.allowed_commands.items[1]);
 
-    // proj-b has its own independent rules
+    // proj-b has its own independent rules and explicit mode
     var loaded_b = try loadPwdApprovals(gpa, io, fake_home, dir_b);
     defer loaded_b.deinit(gpa);
     try std.testing.expectEqualStrings("strict", loaded_b.approval_mode.?);
@@ -803,15 +860,17 @@ test "savePwdApprovals and loadPwdApprovals isolate rules per workspace director
     try std.testing.expectEqual(@as(usize, 1), loaded_b.allowed_commands.items.len);
     try std.testing.expectEqualStrings("cargo test", loaded_b.allowed_commands.items[0]);
 
-    // Clearing proj-a preserves proj-b
-    try savePwdApprovals(gpa, io, fake_home, dir_a, "smart", false, &.{});
+    // Clearing proj-a preserves proj-b and leaves approval_mode unset
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .clear_rules = true });
     var cleared_a = try loadPwdApprovals(gpa, io, fake_home, dir_a);
     defer cleared_a.deinit(gpa);
+    try std.testing.expect(cleared_a.approval_mode == null);
     try std.testing.expect(!cleared_a.allow_workspace_edits);
     try std.testing.expectEqual(@as(usize, 0), cleared_a.allowed_commands.items.len);
 
     var still_b = try loadPwdApprovals(gpa, io, fake_home, dir_b);
     defer still_b.deinit(gpa);
+    try std.testing.expectEqualStrings("strict", still_b.approval_mode.?);
     try std.testing.expectEqual(@as(usize, 1), still_b.allowed_commands.items.len);
     try std.testing.expectEqualStrings("cargo test", still_b.allowed_commands.items[0]);
 }

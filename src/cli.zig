@@ -770,13 +770,13 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         if (it.next()) |arg| {
             if (std.ascii.eqlIgnoreCase(arg, "clear")) {
                 cli.approval_policy.clearSessionRules();
-                persistPwdApprovals(cli);
+                persistPwdApprovals(cli, .{ .clear_rules = true });
                 cli.printStdout("  {s}Cleared saved approval rules for this directory.{s}\n\n", .{ md.FG_DIM, md.RESET });
                 return true;
             } else if (approvals.ApprovalMode.fromString(arg)) |mode| {
                 cli.approval_policy.mode = mode;
                 cli.approvals_enabled = (mode != .off);
-                persistPwdApprovals(cli);
+                persistPwdApprovals(cli, .{ .set_mode = mode.asString() });
             } else {
                 cli.printStdout("  {s}Usage: /approvals [smart|strict|off|clear]{s}\n\n", .{ md.FG_DIM, md.RESET });
                 return true;
@@ -2191,11 +2191,11 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
             switch (eval.allow_scope) {
                 .workspace_edits => {
                     cli.approval_policy.allow_workspace_edits = true;
-                    persistPwdApprovals(cli);
+                    persistPwdApprovals(cli, .{ .set_workspace_edits = true });
                 },
                 .command_prefix => |prefix| {
                     cli.approval_policy.addAllowedPrefix(prefix) catch {};
-                    persistPwdApprovals(cli);
+                    persistPwdApprovals(cli, .{ .add_command = prefix });
                 },
                 .none => {},
             }
@@ -2505,17 +2505,9 @@ fn matchingSlashCommands(text: []const u8, dismissed: bool, out_buf: *[SLASH_COM
     return out_buf[0..n];
 }
 
-fn persistPwdApprovals(cli: *CliContext) void {
+fn persistPwdApprovals(cli: *CliContext, upd: config.PwdApprovalUpdate) void {
     const home = if (cli.env) |e| e.get("HOME") else null;
-    config.savePwdApprovals(
-        cli.gpa,
-        cli.io,
-        home,
-        cli.hub.cwd,
-        cli.approval_policy.mode.asString(),
-        cli.approval_policy.allow_workspace_edits,
-        cli.approval_policy.allowed_prefixes.items,
-    ) catch {};
+    config.updatePwdApprovals(cli.gpa, cli.io, home, cli.hub.cwd, upd) catch {};
 }
 
 fn persistGlobalSettings(cli: *CliContext) void {
