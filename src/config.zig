@@ -8,12 +8,17 @@ pub const UserConfig = struct {
     model: ?[]u8 = null,
     api_version: ?[]u8 = null,
     approvals: ?bool = null,
+    approval_mode: ?[]u8 = null,
+    allowed_commands: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *UserConfig, gpa: std.mem.Allocator) void {
         if (self.provider) |v| gpa.free(v);
         if (self.base_url) |v| gpa.free(v);
         if (self.model) |v| gpa.free(v);
         if (self.api_version) |v| gpa.free(v);
+        if (self.approval_mode) |v| gpa.free(v);
+        for (self.allowed_commands.items) |c| gpa.free(c);
+        self.allowed_commands.deinit(gpa);
         self.* = .{};
     }
 };
@@ -76,6 +81,17 @@ pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *Use
     if (obj.get("approvals")) |v| if (v == .bool) {
         cfg.approvals = v.bool;
     };
+    if (obj.get("approval_mode")) |v| if (v == .string and v.string.len > 0) {
+        if (cfg.approval_mode) |old| gpa.free(old);
+        cfg.approval_mode = try gpa.dupe(u8, v.string);
+    };
+    if (obj.get("allowed_commands")) |v| if (v == .array) {
+        for (v.array.items) |item| {
+            if (item == .string and item.string.len > 0) {
+                try cfg.allowed_commands.append(gpa, try gpa.dupe(u8, item.string));
+            }
+        }
+    };
 }
 
 /// Persists non-secret runtime settings (provider, base_url, model, api_version, approvals)
@@ -86,6 +102,7 @@ pub fn saveGlobalConfig(
     home_dir: ?[]const u8,
     provider_cfg: types.ProviderConfig,
     approvals: bool,
+    approval_mode: ?[]const u8,
 ) !void {
     const home = home_dir orelse return;
     const dir_path = try std.fmt.allocPrint(gpa, "{s}/.badger", .{home});
@@ -118,6 +135,12 @@ pub fn saveGlobalConfig(
     }
     try jw.objectField("approvals");
     try jw.write(approvals);
+    if (approval_mode) |am| {
+        if (am.len > 0) {
+            try jw.objectField("approval_mode");
+            try jw.write(am);
+        }
+    }
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
@@ -516,6 +539,21 @@ test "parseConfigJson parses provider, model, base_url, approvals" {
     try std.testing.expectEqualStrings("kimi-k2.5", cfg.model.?);
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1", cfg.base_url.?);
     try std.testing.expectEqual(false, cfg.approvals.?);
+}
+
+test "parseConfigJson parses approval_mode and allowed_commands" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+
+    try parseConfigJson(gpa,
+        \\{"approval_mode":"smart","allowed_commands":["zig build","npm test"]}
+    , &cfg);
+
+    try std.testing.expectEqualStrings("smart", cfg.approval_mode.?);
+    try std.testing.expectEqual(@as(usize, 2), cfg.allowed_commands.items.len);
+    try std.testing.expectEqualStrings("zig build", cfg.allowed_commands.items[0]);
+    try std.testing.expectEqualStrings("npm test", cfg.allowed_commands.items[1]);
 }
 
 test "parseSkillMarkdown parses YAML frontmatter and body" {

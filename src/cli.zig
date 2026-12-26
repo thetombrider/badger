@@ -7,6 +7,7 @@ const hub_mod = @import("hub.zig");
 const md = @import("markdown.zig");
 const session = @import("session.zig");
 const hooks = @import("hooks.zig");
+const approvals = @import("approvals.zig");
 const config = @import("config.zig");
 const auth = @import("auth.zig");
 const ui = @import("ui.zig");
@@ -27,6 +28,7 @@ pub const CliContext = struct {
     approval_active: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
     approvals_enabled: bool = true,
+    approval_policy: approvals.ApprovalPolicy,
     stream_to_stdout: bool = true,
     json_mode: bool = false,
     stream_json: bool = false,
@@ -36,6 +38,7 @@ pub const CliContext = struct {
     turn_active: bool = false,
     tool_approval: ?bool = null,
     approval_overlay: ?[]u8 = null,
+    approval_frame_rows: usize = 4,
     working_input: bool = false,
     working_total_tokens: u64 = 0,
     working_draft: std.ArrayList(u8) = .empty,
@@ -62,6 +65,7 @@ pub const CliContext = struct {
             .agent = agent,
             .hub = hub,
             .is_tty = is_tty,
+            .approval_policy = approvals.ApprovalPolicy.init(gpa),
             .json_mode = json_mode,
             .renderer = md.StreamRenderer.init(gpa, is_tty and !json_mode),
         };
@@ -81,6 +85,7 @@ pub const CliContext = struct {
         self.workspace_files.deinit(self.gpa);
         for (self.skills.items) |*sk| sk.deinit(self.gpa);
         self.skills.deinit(self.gpa);
+        self.approval_policy.deinit();
         self.renderer.deinit();
     }
 
@@ -335,7 +340,7 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
         CliContext.writeStdoutUnlocked(approval_erase, cli.io);
         Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
         CliContext.writeStdoutUnlocked(frame, cli.io);
-        drawComposerBelowModalLocked(cli, approval_frame_rows);
+        drawComposerBelowModalLocked(cli, cli.approval_frame_rows);
         return;
     }
 
@@ -527,34 +532,9 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
         cli.hub.shutdownChildren();
     }
 
-    // Minimal fx.sh-style header directly in native scrollback
+    // Minimal fx.sh-style full-width header directly in native scrollback
     if (cli.is_tty) {
-        const a_col = md.agentColor(cli.agent.name);
-        cli.printStdout(
-            "\n  {s}{s}badger{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s} {s}(pid {d}){s}  {s}·{s}  {s}{s}{s}\n  {s}────────────────────────────────────────────────────────────{s}\n\n",
-            .{
-                md.BOLD,
-                md.FG_HEADING,
-                md.RESET,
-                md.FG_DIM,
-                md.RESET,
-                md.FG_DIM,
-                md.RESET,
-                a_col,
-                cli.agent.name,
-                md.RESET,
-                md.FG_DIM,
-                hub_mod.currentPid(),
-                md.RESET,
-                md.FG_DIM,
-                md.RESET,
-                md.FG_SECONDARY,
-                cli.agent.provider_config.model,
-                md.RESET,
-                md.FG_DIM,
-                md.RESET,
-            },
-        );
+        printHeader(cli);
     }
 
     if (initial_prompt) |p| {
@@ -744,7 +724,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/provider [preset] [url] [model]{s}   Hot-swap provider (openrouter|opencode-go|azure-foundry|openai|ollama|custom)
             \\    {s}/apikey <key>{s}                      Hot-swap & persist API key (OS keychain / auth.json)
             \\    {s}/login [provider] [headless]{s}       Authenticate via OAuth PKCE (OpenRouter) & save key
-            \\    {s}/approvals [on|off]{s}               Toggle interactive Accept/Deny tool approval cards
+            \\    {s}/approvals [smart|strict|off|clear]{s}  Configure smart tool approvals & session rules
             \\    {s}/agents{s}                            List sibling peer processes on the bus
             \\    {s}/plugins [enable|disable <name>]{s}   List or toggle built-in and external plugins
             \\    {s}/skills{s}                            List workspace, global, plugin, and built-in skills
@@ -788,19 +768,41 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     if (std.mem.eql(u8, head, "/approvals")) {
         if (it.next()) |arg| {
-            if (std.ascii.eqlIgnoreCase(arg, "on")) {
-                cli.approvals_enabled = true;
-                persistGlobalSettings(cli);
-            } else if (std.ascii.eqlIgnoreCase(arg, "off")) {
-                cli.approvals_enabled = false;
+            if (std.ascii.eqlIgnoreCase(arg, "clear")) {
+                cli.approval_policy.clearSessionRules();
+                cli.printStdout("  {s}Cleared session approval rules.{s}\n\n", .{ md.FG_DIM, md.RESET });
+                return true;
+            } else if (approvals.ApprovalMode.fromString(arg)) |mode| {
+                cli.approval_policy.mode = mode;
+                cli.approvals_enabled = (mode != .off);
                 persistGlobalSettings(cli);
             } else {
-                cli.printStdout("  {s}Usage: /approvals [on|off]{s}\n\n", .{ md.FG_DIM, md.RESET });
+                cli.printStdout("  {s}Usage: /approvals [smart|strict|off|clear]{s}\n\n", .{ md.FG_DIM, md.RESET });
                 return true;
             }
         }
-        const st = if (cli.approvals_enabled) "on (prompts on bash, write_file, edit_file, or ask hooks)" else "off (auto-approve unless a hook blocks)";
-        cli.printStdout("  {s}Tool approvals:{s} {s}\n\n", .{ md.FG_DIM, md.RESET, st });
+        const st = switch (cli.approval_policy.mode) {
+            .smart => "smart (auto-allows read-only bash; prompts on edits/mutating bash with session allow; always guards destructive/outside-workspace)",
+            .strict => "strict (prompts on all bash, write_file, edit_file unless allowed for session)",
+            .off => "off (auto-approve unless a hook blocks or asks)",
+        };
+        cli.printStdout("  {s}Tool approvals:{s} {s}\n", .{ md.FG_DIM, md.RESET, st });
+        if (cli.approval_policy.allow_workspace_edits or cli.approval_policy.allowed_prefixes.items.len > 0) {
+            var rules_aw: Io.Writer.Allocating = .init(cli.gpa);
+            defer rules_aw.deinit();
+            var first_rule = true;
+            if (cli.approval_policy.allow_workspace_edits) {
+                rules_aw.writer.writeAll("workspace edits") catch {};
+                first_rule = false;
+            }
+            for (cli.approval_policy.allowed_prefixes.items) |p| {
+                if (!first_rule) rules_aw.writer.writeAll(", ") catch {};
+                rules_aw.writer.print("\"{s}\"", .{p}) catch {};
+                first_rule = false;
+            }
+            cli.printStdout("  {s}Session allows:{s} {s}\n", .{ md.FG_DIM, md.RESET, rules_aw.written() });
+        }
+        cli.printStdout("\n", .{});
         return true;
     }
 
@@ -1331,7 +1333,19 @@ fn printRecentDetails(cli: *CliContext, count: usize) void {
     }
 
     const start = if (total > count) total - count else 0;
-    cli.printStdout("\n  {s}╭─ Full tool output (last {d}) ─────────────────────────────{s}\n", .{ md.FG_DIM, total - start, md.RESET });
+    const cols = termCols();
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const content_w = if (cols > 8) cols - 8 else 12;
+
+    var hdr_aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer hdr_aw.deinit();
+    var title_buf: [64]u8 = undefined;
+    const title_txt = std.fmt.bufPrint(&title_buf, "Full tool output (last {d})", .{total - start}) catch "Full tool output";
+    hdr_aw.writer.print("\n  {s}", .{md.FG_DIM}) catch {};
+    writeCardTopRule(&hdr_aw.writer, title_txt, card_w) catch {};
+    hdr_aw.writer.print("{s}\n", .{md.RESET}) catch {};
+    cli.writeStdout(hdr_aw.written());
+
     for (cli.hub.traces.items[start..]) |t| {
         const a_col = md.agentColor(t.agent_name);
         cli.printStdout("  {s}│{s} {s}{s}{s} {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, a_col, t.agent_name, md.RESET, md.FG_HEADING, t.summary, md.RESET });
@@ -1342,12 +1356,22 @@ fn printRecentDetails(cli: *CliContext, count: usize) void {
                 cli.printStdout("  {s}│   … (output trimmed in detail preview){s}\n", .{ md.FG_DIM, md.RESET });
                 break;
             }
-            cli.printStdout("  {s}│{s}   {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, md.FG_SECONDARY, l, md.RESET });
+            var wrapped = wrapTextUtf8(cli.gpa, l, content_w) catch break;
+            defer wrapped.deinit(cli.gpa);
+            for (wrapped.items) |wl| {
+                cli.printStdout("  {s}│{s}   {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, md.FG_SECONDARY, wl, md.RESET });
+            }
             shown += 1;
         }
         cli.printStdout("  {s}│{s}\n", .{ md.FG_DIM, md.RESET });
     }
-    cli.printStdout("  {s}╰───────────────────────────────────────────────────────────{s}\n\n", .{ md.FG_DIM, md.RESET });
+
+    var ftr_aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer ftr_aw.deinit();
+    ftr_aw.writer.print("  {s}", .{md.FG_DIM}) catch {};
+    writeCardBottomRule(&ftr_aw.writer, card_w) catch {};
+    ftr_aw.writer.print("{s}\n\n", .{md.RESET}) catch {};
+    cli.writeStdout(ftr_aw.written());
 }
 
 const InputAction = union(enum) {
@@ -1626,6 +1650,207 @@ fn termCols() usize {
     return 80;
 }
 
+fn utf8DisplayCols(s: []const u8) usize {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + seq_len > s.len) break;
+        i += seq_len;
+        cols += 1;
+    }
+    return cols;
+}
+
+fn writeRule(w: *Io.Writer, count: usize) !void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) try w.writeAll("─");
+}
+
+fn writeCardTopRule(w: *Io.Writer, title: []const u8, total_width: usize) !void {
+    try w.writeAll("╭─ ");
+    const max_title = if (total_width > 6) total_width - 6 else 1;
+    const clipped = truncateUtf8Safe(title, max_title);
+    try w.writeAll(clipped);
+    try w.writeByte(' ');
+    const used = 4 + utf8DisplayCols(clipped);
+    const rem = total_width -| used;
+    try writeRule(w, rem);
+}
+
+fn writeCardBottomRule(w: *Io.Writer, total_width: usize) !void {
+    try w.writeAll("╰");
+    try writeRule(w, total_width -| 1);
+}
+
+/// Word-wraps UTF-8 text into slices fitting within `max_cols` display columns.
+/// Splits on explicit `\n` and prefers breaking on spaces; hard-wraps long tokens at UTF-8 boundaries.
+fn wrapTextUtf8(gpa: std.mem.Allocator, text: []const u8, max_cols_raw: usize) !std.ArrayList([]const u8) {
+    const max_cols = @max(max_cols_raw, 1);
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    if (text.len == 0) {
+        try out.append(gpa, "");
+        return out;
+    }
+
+    var lines_it = std.mem.splitScalar(u8, text, '\n');
+    while (lines_it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) {
+            try out.append(gpa, "");
+            continue;
+        }
+        var start: usize = 0;
+        while (start < line.len) {
+            var i: usize = start;
+            var cols: usize = 0;
+            var last_space: ?usize = null;
+            while (i < line.len) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+                if (i + seq_len > line.len) break;
+                if (cols + 1 > max_cols) break;
+                if (line[i] == ' ') last_space = i;
+                i += seq_len;
+                cols += 1;
+            }
+            if (i >= line.len) {
+                try out.append(gpa, line[start..line.len]);
+                break;
+            }
+            if (last_space) |sp| {
+                if (sp > start) {
+                    try out.append(gpa, line[start..sp]);
+                    start = sp + 1;
+                    while (start < line.len and line[start] == ' ') start += 1;
+                    if (start >= line.len) break;
+                    continue;
+                }
+            }
+            if (i == start) {
+                // Guarantee progress on malformed byte
+                i += 1;
+            }
+            try out.append(gpa, line[start..i]);
+            start = i;
+        }
+    }
+    return out;
+}
+
+const ComposerLayout = struct {
+    lines: std.ArrayList([]const u8) = .empty,
+    cur_row: usize = 0,
+    cur_col: usize = 5, // 1-based ANSI column after "  ┃ "
+
+    fn deinit(self: *ComposerLayout, gpa: std.mem.Allocator) void {
+        self.lines.deinit(gpa);
+    }
+};
+
+fn layoutComposerText(gpa: std.mem.Allocator, text: []const u8, cursor_raw: usize, content_width_raw: usize, prefix_cols: usize) !ComposerLayout {
+    const content_width = @max(content_width_raw, 1);
+    const cursor = @min(cursor_raw, text.len);
+    var res: ComposerLayout = .{ .cur_col = prefix_cols + 1 };
+    errdefer res.deinit(gpa);
+
+    var line_start: usize = 0;
+    var col: usize = 0;
+    var i: usize = 0;
+    var placed_cursor = false;
+
+    while (i < text.len) {
+        if (text[i] == '\n') {
+            if (!placed_cursor and i == cursor) {
+                res.cur_row = res.lines.items.len;
+                res.cur_col = prefix_cols + col + 1;
+                placed_cursor = true;
+            }
+            try res.lines.append(gpa, text[line_start..i]);
+            i += 1;
+            line_start = i;
+            col = 0;
+            continue;
+        }
+        if (col >= content_width) {
+            try res.lines.append(gpa, text[line_start..i]);
+            line_start = i;
+            col = 0;
+        }
+        if (!placed_cursor and i == cursor) {
+            res.cur_row = res.lines.items.len;
+            res.cur_col = prefix_cols + col + 1;
+            placed_cursor = true;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const step = if (i + seq_len <= text.len) seq_len else 1;
+        i += step;
+        col += 1;
+    }
+
+    if (!placed_cursor) {
+        if (col >= content_width and text.len > 0 and text[text.len - 1] != '\n') {
+            try res.lines.append(gpa, text[line_start..text.len]);
+            try res.lines.append(gpa, "");
+            res.cur_row = res.lines.items.len - 1;
+            res.cur_col = prefix_cols + 1;
+            return res;
+        }
+        res.cur_row = res.lines.items.len;
+        res.cur_col = prefix_cols + col + 1;
+    }
+    try res.lines.append(gpa, text[line_start..text.len]);
+    return res;
+}
+
+fn printHeader(cli: *CliContext) void {
+    const cols = termCols();
+    const avail = if (cols > 4) cols - 4 else 16;
+    const a_col = md.agentColor(cli.agent.name);
+
+    var plain_aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer plain_aw.deinit();
+    plain_aw.writer.print("badger v0.1.0  ·  {s} (pid {d})  ·  {s}", .{
+        cli.agent.name,
+        hub_mod.currentPid(),
+        cli.agent.provider_config.model,
+    }) catch return;
+
+    var out: Io.Writer.Allocating = .init(cli.gpa);
+    defer out.deinit();
+    out.writer.writeByte('\n') catch return;
+
+    if (utf8DisplayCols(plain_aw.written()) <= avail) {
+        out.writer.print(
+            "  {s}{s}badger{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s} {s}(pid {d}){s}  {s}·{s}  {s}{s}{s}\n",
+            .{
+                md.BOLD,       md.FG_HEADING,                   md.RESET,
+                md.FG_DIM,     md.RESET,                        md.FG_DIM,
+                md.RESET,      a_col,                           cli.agent.name,
+                md.RESET,      md.FG_DIM,                       hub_mod.currentPid(),
+                md.RESET,      md.FG_DIM,                       md.RESET,
+                md.FG_SECONDARY, cli.agent.provider_config.model, md.RESET,
+            },
+        ) catch return;
+    } else {
+        var wrapped = wrapTextUtf8(cli.gpa, plain_aw.written(), avail) catch return;
+        defer wrapped.deinit(cli.gpa);
+        for (wrapped.items, 0..) |wl, idx| {
+            if (idx == 0) {
+                out.writer.print("  {s}{s}{s}{s}\n", .{ md.BOLD, md.FG_HEADING, wl, md.RESET }) catch return;
+            } else {
+                out.writer.print("  {s}{s}{s}\n", .{ md.FG_SECONDARY, wl, md.RESET }) catch return;
+            }
+        }
+    }
+
+    out.writer.print("  {s}", .{md.FG_DIM}) catch return;
+    writeRule(&out.writer, avail) catch return;
+    out.writer.print("{s}\n\n", .{md.RESET}) catch return;
+    cli.writeStdout(out.written());
+}
+
 fn renderInlinePrompt(cli: *CliContext, text: []const u8, cursor: usize) void {
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
@@ -1682,7 +1907,6 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
         cli.gpa.dupe(u8, footer_base) catch return;
     defer cli.gpa.free(footer_raw);
     const max_footer = if (cols > 4) cols - 4 else 16;
-    const footer_txt = truncateUtf8Safe(footer_raw, max_footer);
 
     const a_col = md.agentColor(cli.agent.name);
 
@@ -1705,9 +1929,12 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
             }
             const max_wline = if (cols > 6) cols - 6 else 16;
             for (wlines) |wl| {
-                const clipped = truncateUtf8Safe(wl, max_wline);
-                aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, md.FG_SECONDARY, clipped, md.RESET }) catch {};
-                card_rows += 1;
+                var wrapped = wrapTextUtf8(cli.gpa, wl, max_wline) catch continue;
+                defer wrapped.deinit(cli.gpa);
+                for (wrapped.items) |part| {
+                    aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, md.FG_SECONDARY, part, md.RESET }) catch {};
+                    card_rows += 1;
+                }
             }
         } else |_| {}
     }
@@ -1717,18 +1944,25 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
         const max_vis: usize = 7;
         const vis_count: usize = @min(menu.items.items.len, max_vis);
         const win_start = if (sel >= vis_count) sel - vis_count + 1 else 0;
+        const card_w = if (cols > 4) cols - 4 else 16;
+        const inner_w = if (cols > 8) cols - 8 else 12;
 
-        aw.writer.print("  {s}╭─ {s} ", .{ md.FG_ACCENT, menu.title }) catch {};
-        const title_used = menu.title.len + 4;
-        const rule_len = if (title_used < 58) 58 - title_used else 4;
-        var r_i: usize = 0;
-        while (r_i < rule_len) : (r_i += 1) aw.writer.writeAll("─") catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardTopRule(&aw.writer, menu.title, card_w) catch {};
         aw.writer.print("{s}\n", .{md.RESET}) catch {};
+        card_rows += 1;
 
         for (menu.items.items[win_start .. win_start + vis_count], win_start..) |item, match_i| {
             const is_sel = (match_i == sel);
-            const label_col: usize = if (menu.kind == .file) 28 else 14;
-            const pad_len = if (item.label.len < label_col) label_col - item.label.len else 1;
+            const label_col: usize = if (menu.kind == .file) @min(@as(usize, 28), inner_w / 2) else @min(@as(usize, 14), inner_w / 2);
+            const lbl_cols = utf8DisplayCols(item.label);
+            const pad_len = if (lbl_cols < label_col) label_col - lbl_cols else 1;
+            const desc_col_start = lbl_cols + pad_len;
+            const desc_avail = if (inner_w > desc_col_start + 2) inner_w - desc_col_start - 2 else @max(inner_w / 2, 8);
+            var desc_lines = wrapTextUtf8(cli.gpa, item.desc, desc_avail) catch continue;
+            defer desc_lines.deinit(cli.gpa);
+
+            const first_desc = if (desc_lines.items.len > 0) desc_lines.items[0] else "";
             if (is_sel) {
                 aw.writer.print("  {s}│{s} {s}{s}› {s}{s}", .{
                     md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, item.label, md.RESET,
@@ -1736,59 +1970,78 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
                 aw.writer.print("{s}", .{md.BG_SURFACE}) catch {};
                 var p: usize = 0;
                 while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
-                aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, item.desc, md.RESET }) catch {};
+                aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, first_desc, md.RESET }) catch {};
             } else {
                 aw.writer.print("  {s}│{s}   {s}{s}{s}", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, item.label, md.RESET }) catch {};
                 var p: usize = 0;
                 while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
-                aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, item.desc, md.RESET }) catch {};
+                aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, first_desc, md.RESET }) catch {};
+            }
+            card_rows += 1;
+
+            for (desc_lines.items[1..]) |cont| {
+                aw.writer.print("  {s}│{s}   ", .{ md.FG_ACCENT, md.RESET }) catch {};
+                var p: usize = 0;
+                while (p < desc_col_start) : (p += 1) aw.writer.writeByte(' ') catch {};
+                const cont_col = if (is_sel) md.FG_HEADING else md.FG_DIM;
+                aw.writer.print("{s}{s}{s}\n", .{ cont_col, cont, md.RESET }) catch {};
+                card_rows += 1;
             }
         }
-        aw.writer.print("  {s}╰──────────────────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
-        card_rows = vis_count + 2;
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardBottomRule(&aw.writer, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
+        card_rows += 1;
     }
 
-    const active_footer = if (menu.items.items.len > 0)
-        truncateUtf8Safe(
-            if (menu.kind == .slash)
-                "↑/↓ navigate · Tab complete · Enter run · Esc close"
-            else
-                "↑/↓ navigate · Tab/Enter insert · Esc close",
-            max_footer,
-        )
+    const active_footer_raw = if (menu.items.items.len > 0)
+        (if (menu.kind == .slash)
+            "↑/↓ navigate · Tab complete · Enter run · Esc close"
+        else
+            "↑/↓ navigate · Tab/Enter insert · Esc close")
     else
-        footer_txt;
+        footer_raw;
+
+    const rule_w = if (cols > 4) cols - 4 else 16;
+
+    // Top full-width composer rule
+    aw.writer.print("  {s}", .{md.FG_DIM}) catch {};
+    writeRule(&aw.writer, rule_w) catch {};
+    aw.writer.print("{s}\n", .{md.RESET}) catch {};
+    card_rows += 1;
 
     // Prefix "  ┃ " occupies 4 display columns
-    const total_chars = 4 + text.len;
-    const last_text_row: usize = if (total_chars == 0) 0 else (total_chars - 1) / cols;
-    const cur_pos = 4 + cursor;
-    const cur_row: usize = if (cur_pos > 0 and cur_pos == total_chars and (cur_pos % cols) == 0)
-        last_text_row
-    else
-        @min(cur_pos / cols, last_text_row);
-    const cur_col: usize = if (cur_pos > 0 and cur_pos == total_chars and (cur_pos % cols) == 0)
-        cols
-    else
-        (cur_pos % cols) + 1; // 1-based ANSI column
+    const content_w = if (cols > 4) cols - 4 else 1;
+    var comp_layout = layoutComposerText(cli.gpa, text, cursor, content_w, 4) catch return;
+    defer comp_layout.deinit(cli.gpa);
 
-    // Print card (optional) + prompt + footer (on row card_rows + last_text_row + 1), then move cursor back up to cur_row
-    const up_rows = (last_text_row + 1) - cur_row;
-    aw.writer.print(
-        "  {s}┃{s} {s}{s}{s}\n  {s}{s}{s}\x1b[{d}A\r\x1b[{d}G",
-        .{
-            a_col,
-            md.RESET,
-            md.FG_HEADING,
-            text,
-            md.RESET,
-            md.FG_DIM,
-            active_footer,
-            md.RESET,
-            up_rows,
-            cur_col,
-        },
-    ) catch return;
+    for (comp_layout.lines.items) |cline| {
+        aw.writer.print("  {s}┃{s} {s}{s}{s}\n", .{ a_col, md.RESET, md.FG_HEADING, cline, md.RESET }) catch return;
+    }
+
+    // Bottom full-width composer rule
+    aw.writer.print("  {s}", .{md.FG_DIM}) catch {};
+    writeRule(&aw.writer, rule_w) catch {};
+    aw.writer.print("{s}\n", .{md.RESET}) catch {};
+
+    // Wrapped full-width footer
+    var footer_lines = wrapTextUtf8(cli.gpa, active_footer_raw, max_footer) catch return;
+    defer footer_lines.deinit(cli.gpa);
+    for (footer_lines.items, 0..) |fl, fi| {
+        if (fi + 1 < footer_lines.items.len) {
+            aw.writer.print("  {s}{s}{s}\n", .{ md.FG_DIM, fl, md.RESET }) catch return;
+        } else {
+            aw.writer.print("  {s}{s}{s}", .{ md.FG_DIM, fl, md.RESET }) catch return;
+        }
+    }
+
+    const last_text_row: usize = if (comp_layout.lines.items.len > 0) comp_layout.lines.items.len - 1 else 0;
+    const footer_rows: usize = footer_lines.items.len;
+    // Cursor is currently on the last footer line (which has no trailing '\n').
+    // Rows between cur_row and last footer line = (last_text_row - cur_row) + 1 (bottom rule) + footer_rows.
+    const up_rows = (last_text_row - comp_layout.cur_row) + 1 + footer_rows;
+    const cur_col = @min(comp_layout.cur_col, cols);
+    aw.writer.print("\x1b[{d}A\r\x1b[{d}G", .{ up_rows, cur_col }) catch return;
 
     if (redraw) aw.writer.writeAll(sync_update_end) catch return;
     // Keep an owned snapshot for bus events that repaint from another thread.
@@ -1797,7 +2050,7 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     cli.prompt_text = snapshot;
     cli.prompt_cursor = cursor;
     cli.prompt_active = true;
-    cli.prompt_cursor_row = card_rows + cur_row;
+    cli.prompt_cursor_row = card_rows + comp_layout.cur_row;
     CliContext.writeStdoutUnlocked(aw.written(), cli.io);
 }
 
@@ -1915,57 +2168,155 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
     if (!cli.hub.plugin_mgr.isPluginEnabled("approvals") and !payload.ask_requested) return .{ .allow = true };
 
     const tool_name = payload.tool_name orelse return .{ .allow = true };
-    const should_ask = payload.ask_requested or (cli.approvals_enabled and toolRequiresDefaultApproval(tool_name));
-    if (!should_ask) return .{ .allow = true };
+    // Keep cli.approvals_enabled in sync if toggled directly
+    if (!cli.approvals_enabled and !payload.ask_requested) return .{ .allow = true };
 
-    const approved = promptApprovalCardTty(cli, tool_name, payload.tool_args, payload.ask_reason);
-    if (approved) {
+    const cwd = if (cli.hub.cwd.len > 0) cli.hub.cwd else "";
+    var eval = cli.approval_policy.evaluate(tool_name, payload.tool_args, cwd, payload.ask_requested) catch {
         return .{ .allow = true };
+    };
+    defer eval.deinit(gpa);
+
+    if (!eval.needs_prompt) return .{ .allow = true };
+
+    const choice = promptApprovalCardTty(cli, tool_name, payload.tool_args, payload.ask_reason, &eval);
+    switch (choice) {
+        .approve_once => return .{ .allow = true },
+        .approve_session => {
+            switch (eval.allow_scope) {
+                .workspace_edits => cli.approval_policy.allow_workspace_edits = true,
+                .command_prefix => |prefix| cli.approval_policy.addAllowedPrefix(prefix) catch {},
+                .none => {},
+            }
+            return .{ .allow = true };
+        },
+        .deny => return .{
+            .allow = false,
+            .reason = gpa.dupe(u8, "denied by user") catch null,
+        },
     }
-    return .{
-        .allow = false,
-        .reason = gpa.dupe(u8, "denied by user") catch null,
+}
+
+const ApprovalChoice = enum {
+    approve_once,
+    approve_session,
+    deny,
+};
+
+const approval_erase = "\r\x1b[J";
+const approval_max_lines_per_page: usize = 8;
+
+fn formatAllowScopeLabel(buf: []u8, scope: approvals.AllowScope, max_w: usize) []const u8 {
+    return switch (scope) {
+        .none => "",
+        .workspace_edits => if (max_w >= 58) "[a] Always allow workspace edits" else "[a] Always allow edits",
+        .command_prefix => |prefix| blk: {
+            const clipped = truncateUtf8Safe(prefix, 24);
+            if (max_w >= 58) {
+                break :blk std.fmt.bufPrint(buf, "[a] Always allow \"{s}\"", .{clipped}) catch "[a] Always allow";
+            }
+            break :blk "[a] Always allow";
+        },
     };
 }
 
-const approval_erase = "\r\x1b[J";
-const approval_max_width = 76;
-const approval_frame_rows = 4;
-
-fn renderApprovalCard(cli: *CliContext, tool_name: []const u8, detail: []const u8, width: usize, page: usize, page_count: usize, selected: u8, redraw: bool) bool {
+fn renderApprovalCard(
+    cli: *CliContext,
+    tool_name: []const u8,
+    detail_lines: []const []const u8,
+    card_w: usize,
+    page: usize,
+    page_count: usize,
+    selected: u8,
+    eval: *const approvals.Evaluation,
+    redraw: bool,
+) bool {
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
     const show_composer = cli.working_input;
+    const has_session_opt = (eval.allow_scope != .none);
+    const accent = if (eval.risk == .dangerous) md.FG_RED else md.FG_WARN;
 
     const shell = std.mem.eql(u8, tool_name, "bash");
-    const title = if (!shell) "Allow tool: " else if (width >= 20) "Run shell command?" else "Run command?";
-    const tool_label = if (shell) "" else truncateUtf8Safe(tool_name, (width -| title.len) / 2);
-    var page_buf: [32]u8 = undefined;
-    const page_label = if (page_count > 1 and width >= 34) std.fmt.bufPrint(&page_buf, "  {d}/{d}", .{ page + 1, page_count }) catch "" else "";
-    const approve = if (width >= 39) "[y] Approve once" else if (width >= 26) "[y] Allow" else "[y]";
-    const deny = if (width >= 26) "[n] Deny" else "[n]";
-    const page_keys = if (page_count <= 1) "" else if (width >= 39) "  [ / ] Page" else "  [/]";
-    const rule_chars: [approval_max_width]["─".len]u8 = @splat("─".*);
-    const rule = std.mem.asBytes(&rule_chars);
-    const title_rule = width -| (title.len + tool_label.len + page_label.len + 2);
-    const out = std.fmt.allocPrint(cli.gpa, "{s}  {s}╭─ {s}{s}{s}{s} {s}{s}{s}\n" ++
-        "  {s}│{s} {s}{s}{s}\n" ++
-        "  {s}│{s} {s}{s}{s}  {s}{s}{s}{s}\n" ++
-        "  {s}╰─{s}{s}{s}", .{
-        "\r", md.FG_WARN,                          md.BOLD,                                                         title,      tool_label, page_label,
-        md.RESET ++ md.FG_WARN,
-        rule[0 .. title_rule * "─".len],
-        md.RESET,                                                  md.FG_WARN,                          md.RESET,                                                        md.FG_TEXT, detail,     md.RESET,
-        md.FG_WARN,                                                md.RESET,                            if (selected == 0) md.BOLD ++ md.FG_ACCENT else md.FG_SECONDARY, approve,    md.RESET,   if (selected == 1) md.BOLD ++ md.FG_RED else md.FG_SECONDARY,
-        deny,                                                      md.RESET,                            page_keys,                                                       md.FG_WARN,
-        rule[0 .. width * "─".len],
-        md.RESET, if (show_composer) "\n" else "\x1b[3F",
+    const base_title = if (!shell) "Allow tool: " else if (card_w >= 24) "Run shell command?" else "Run command?";
+    const tool_label = if (shell) "" else truncateUtf8Safe(tool_name, (card_w -| base_title.len) / 2);
+
+    var header_aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer header_aw.deinit();
+    header_aw.writer.writeAll(base_title) catch return false;
+    header_aw.writer.writeAll(tool_label) catch return false;
+    if (eval.warning) |w| {
+        header_aw.writer.print("  [{s}]", .{w}) catch return false;
+    }
+    if (page_count > 1) {
+        header_aw.writer.print("  {d}/{d}", .{ page + 1, page_count }) catch return false;
+    }
+
+    var allow_buf: [64]u8 = undefined;
+    const allow_label = formatAllowScopeLabel(&allow_buf, eval.allow_scope, card_w);
+    const approve = if (card_w >= 36) "[y] Approve once" else if (card_w >= 24) "[y] Allow" else "[y]";
+    const deny = if (card_w >= 24) "[n] Deny" else "[n]";
+    const page_keys = if (page_count <= 1) "" else if (card_w >= 44) "  [ / ] Page" else "  [/]";
+
+    // Total rows = 1 (top border) + detail_lines.len + 1 (actions row) + 1 (bottom border)
+    const frame_rows: usize = 3 + @max(detail_lines.len, 1);
+
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+    aw.writer.print("\r  {s}{s}", .{ accent, md.BOLD }) catch return false;
+    writeCardTopRule(&aw.writer, header_aw.written(), card_w) catch return false;
+    aw.writer.print("{s}\n", .{md.RESET}) catch return false;
+
+    if (detail_lines.len == 0) {
+        aw.writer.print("  {s}│{s}\n", .{ accent, md.RESET }) catch return false;
+    } else {
+        for (detail_lines) |dl| {
+            aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ accent, md.RESET, md.FG_TEXT, dl, md.RESET }) catch return false;
+        }
+    }
+
+    const sel_approve = (selected == 0);
+    const sel_session = (has_session_opt and selected == 1);
+    const sel_deny = if (has_session_opt) (selected == 2) else (selected == 1);
+
+    aw.writer.print("  {s}│{s} {s}{s}{s}", .{
+        accent,
+        md.RESET,
+        if (sel_approve) md.BOLD ++ md.FG_ACCENT else md.FG_SECONDARY,
+        approve,
+        md.RESET,
     }) catch return false;
+    if (has_session_opt) {
+        aw.writer.print("  {s}{s}{s}", .{
+            if (sel_session) md.BOLD ++ md.FG_GREEN else md.FG_SECONDARY,
+            allow_label,
+            md.RESET,
+        }) catch return false;
+    }
+    aw.writer.print("  {s}{s}{s}{s}\n", .{
+        if (sel_deny) md.BOLD ++ md.FG_RED else md.FG_SECONDARY,
+        deny,
+        md.RESET,
+        page_keys,
+    }) catch return false;
+
+    aw.writer.print("  {s}", .{accent}) catch return false;
+    writeCardBottomRule(&aw.writer, card_w) catch return false;
+    aw.writer.writeAll(md.RESET) catch return false;
+    if (show_composer) {
+        aw.writer.writeByte('\n') catch return false;
+    } else {
+        aw.writer.print("\x1b[{d}F", .{frame_rows - 1}) catch return false;
+    }
+
+    const out = aw.toOwnedSlice() catch return false;
     defer if (!show_composer) cli.gpa.free(out);
     if (show_composer) {
         if (cli.approval_overlay) |old| cli.gpa.free(old);
         cli.approval_overlay = out;
     }
+    cli.approval_frame_rows = frame_rows;
+
     const sync = redraw or show_composer;
     if (sync) CliContext.writeStdoutUnlocked(sync_update_begin, cli.io);
     defer if (sync) CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
@@ -1976,15 +2327,21 @@ fn renderApprovalCard(cli: *CliContext, tool_name: []const u8, detail: []const u
         cli.flushMarkdownLocked();
     }
     CliContext.writeStdoutUnlocked(out, cli.io);
-    if (show_composer) drawComposerBelowModalLocked(cli, approval_frame_rows);
+    if (show_composer) drawComposerBelowModalLocked(cli, frame_rows);
     return true;
 }
 
-fn promptApprovalCardTty(cli: *CliContext, tool_name: []const u8, tool_args: ?[]const u8, reason: ?[]const u8) bool {
+fn promptApprovalCardTty(
+    cli: *CliContext,
+    tool_name: []const u8,
+    tool_args: ?[]const u8,
+    reason: ?[]const u8,
+    eval: *const approvals.Evaluation,
+) ApprovalChoice {
     const nested = beginModalInput(cli);
     defer endModalInput(cli, nested);
     const fd = Io.File.stdin().handle;
-    const orig_termios = std.posix.tcgetattr(fd) catch return true;
+    const orig_termios = std.posix.tcgetattr(fd) catch return .approve_once;
     var raw = orig_termios;
     raw.lflag.ICANON = false;
     raw.lflag.ECHO = false;
@@ -1994,69 +2351,95 @@ fn promptApprovalCardTty(cli: *CliContext, tool_name: []const u8, tool_args: ?[]
     raw.cc[@backingInt(std.posix.V.MIN)] = 1;
     raw.cc[@backingInt(std.posix.V.TIME)] = 0;
 
-    std.posix.tcsetattr(fd, .FLUSH, raw) catch return true;
+    std.posix.tcsetattr(fd, .FLUSH, raw) catch return .approve_once;
     defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
 
-    const detail = approvalDetail(cli.gpa, tool_name, tool_args, reason) catch return false;
+    const detail = approvalDetail(cli.gpa, tool_name, tool_args, reason) catch return .deny;
     defer cli.gpa.free(detail);
-    const width = @min(termCols() - 5, approval_max_width);
-    var pages: std.ArrayList([]const u8) = .empty;
-    defer pages.deinit(cli.gpa);
-    var start: usize = 0;
-    while (start < detail.len) {
-        const end = approvalPageEnd(detail, start, width);
-        pages.append(cli.gpa, detail[start..end]) catch return false;
-        start = end;
-    }
+
+    const cols = termCols();
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const content_w = if (cols > 6) cols - 6 else 14;
+    var wrapped = wrapTextUtf8(cli.gpa, detail, content_w) catch return .deny;
+    defer wrapped.deinit(cli.gpa);
+
+    const total_lines = @max(wrapped.items.len, 1);
+    const page_count = (total_lines + approval_max_lines_per_page - 1) / approval_max_lines_per_page;
+    const has_session_opt = (eval.allow_scope != .none);
+    const opt_count: u8 = if (has_session_opt) 3 else 2;
 
     var page: usize = 0;
     var selected: u8 = 0;
-    if (!renderApprovalCard(cli, tool_name, pages.items[page], width, page, pages.items.len, selected, false)) return false;
+    const first_slice = wrapped.items[0..@min(wrapped.items.len, approval_max_lines_per_page)];
+    if (!renderApprovalCard(cli, tool_name, first_slice, card_w, page, page_count, selected, eval, false)) return .deny;
 
     var byte_buf: [1]u8 = undefined;
     var r = Io.File.stdin().reader(cli.io, &byte_buf);
 
-    var approved: bool = false;
+    var choice: ApprovalChoice = .deny;
     while (true) {
         const b = r.interface.takeByte() catch {
-            approved = false;
+            choice = .deny;
             break;
         };
+        const page_start = page * approval_max_lines_per_page;
+        const page_end = @min(page_start + approval_max_lines_per_page, wrapped.items.len);
         switch (b) {
             '\r', '\n', ' ' => {
-                approved = (selected == 0);
+                if (selected == 0) {
+                    choice = .approve_once;
+                } else if (has_session_opt and selected == 1) {
+                    choice = .approve_session;
+                } else {
+                    choice = .deny;
+                }
                 break;
             },
             'y', 'Y' => {
-                approved = true;
+                choice = .approve_once;
                 break;
+            },
+            'a', 'A' => {
+                if (has_session_opt) {
+                    choice = .approve_session;
+                    break;
+                }
             },
             'n', 'N', 3, 4 => {
-                approved = false;
+                choice = .deny;
                 break;
             },
-            '\t', 'h', 'l', 'H', 'L' => {
-                selected = 1 - selected;
-                _ = renderApprovalCard(cli, tool_name, pages.items[page], width, page, pages.items.len, selected, true);
+            '\t', 'l', 'L' => {
+                selected = (selected + 1) % opt_count;
+                _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
+            },
+            'h', 'H' => {
+                selected = if (selected == 0) opt_count - 1 else selected - 1;
+                _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
             },
             '[', ']' => {
-                page = if (b == '[') page -| 1 else @min(page + 1, pages.items.len - 1);
-                _ = renderApprovalCard(cli, tool_name, pages.items[page], width, page, pages.items.len, selected, true);
+                page = if (b == '[') page -| 1 else @min(page + 1, page_count - 1);
+                const ps = page * approval_max_lines_per_page;
+                const pe = @min(ps + approval_max_lines_per_page, wrapped.items.len);
+                _ = renderApprovalCard(cli, tool_name, wrapped.items[ps..pe], card_w, page, page_count, selected, eval, true);
             },
             27 => {
                 // Escape sequence (Left/Right arrow) or bare Esc to deny
                 var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
                 const has_more = (std.posix.poll(&fds, 30) catch 0) > 0;
                 if (!has_more) {
-                    approved = false;
+                    choice = .deny;
                     break;
                 }
                 const b1 = r.interface.takeByte() catch continue;
                 if (b1 == '[') {
                     const b2 = r.interface.takeByte() catch continue;
-                    if (b2 == 'C' or b2 == 'D') {
-                        selected = 1 - selected;
-                        _ = renderApprovalCard(cli, tool_name, pages.items[page], width, page, pages.items.len, selected, true);
+                    if (b2 == 'C') {
+                        selected = (selected + 1) % opt_count;
+                        _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
+                    } else if (b2 == 'D') {
+                        selected = if (selected == 0) opt_count - 1 else selected - 1;
+                        _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
                     }
                 }
             },
@@ -2069,9 +2452,9 @@ fn promptApprovalCardTty(cli: *CliContext, tool_name: []const u8, tool_args: ?[]
     CliContext.writeStdoutUnlocked(approval_erase, cli.io);
     if (cli.approval_overlay) |frame| cli.gpa.free(frame);
     cli.approval_overlay = null;
-    cli.tool_approval = approved;
+    cli.tool_approval = (choice != .deny);
 
-    return approved;
+    return choice;
 }
 
 const SlashCmd = struct {
@@ -2113,7 +2496,14 @@ fn matchingSlashCommands(text: []const u8, dismissed: bool, out_buf: *[SLASH_COM
 
 fn persistGlobalSettings(cli: *CliContext) void {
     const home = if (cli.env) |e| e.get("HOME") else null;
-    config.saveGlobalConfig(cli.gpa, cli.io, home, cli.agent.provider_config, cli.approvals_enabled) catch {};
+    config.saveGlobalConfig(
+        cli.gpa,
+        cli.io,
+        home,
+        cli.agent.provider_config,
+        cli.approvals_enabled,
+        cli.approval_policy.mode.asString(),
+    ) catch {};
 }
 
 fn applyModelHotSwap(cli: *CliContext, new_model: []const u8) !void {
@@ -2199,28 +2589,37 @@ fn pickerFirstVisible(item_count: usize, selected: usize) usize {
     return @min(selected -| (visible_count / 2), item_count - visible_count);
 }
 
-fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerItem, selected: usize, redraw: bool) void {
+fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerItem, selected: usize, prev_up_rows: usize, redraw: bool) usize {
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
+
+    const cols = termCols();
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const inner_w = if (cols > 8) cols - 8 else 12;
 
     const visible_count = @min(items.len, picker_max_visible_rows);
     const first = pickerFirstVisible(items.len, selected);
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
-    // Header, card bottom, and instructions each add one row above the footer.
-    if (redraw) beginInlineRedraw(&aw.writer, visible_count + 3) catch return;
+    if (redraw) beginInlineRedraw(&aw.writer, prev_up_rows) catch return prev_up_rows;
 
-    aw.writer.print("  {s}╭─ {s} ", .{ md.FG_ACCENT, title }) catch {};
-    const title_used = title.len + 4;
-    const rule_len = if (title_used < 58) 58 - title_used else 4;
-    var r_i: usize = 0;
-    while (r_i < rule_len) : (r_i += 1) aw.writer.writeAll("─") catch {};
+    aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+    writeCardTopRule(&aw.writer, title, card_w) catch {};
     aw.writer.print("{s}\n", .{md.RESET}) catch {};
+    var body_rows: usize = 1;
 
     for (items[first..][0..visible_count], first..) |item, idx| {
         const is_sel = (idx == selected);
         const dot = if (item.active) "●" else " ";
-        const pad_len = if (item.label.len < 16) 16 - item.label.len else 1;
+        const label_col: usize = @min(@as(usize, 16), inner_w / 2);
+        const lbl_cols = utf8DisplayCols(item.label);
+        const pad_len = if (lbl_cols < label_col) label_col - lbl_cols else 1;
+        const detail_offset = 2 + lbl_cols + pad_len; // dot + space + label + pad
+        const detail_avail = if (inner_w > detail_offset + 2) inner_w - detail_offset - 2 else @max(inner_w / 2, 8);
+        var det_lines = wrapTextUtf8(cli.gpa, item.detail, detail_avail) catch continue;
+        defer det_lines.deinit(cli.gpa);
+
+        const first_det = if (det_lines.items.len > 0) det_lines.items[0] else "";
         if (is_sel) {
             aw.writer.print("  {s}│{s} {s}{s}› {s} {s}{s}", .{
                 md.FG_ACCENT, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, dot, item.label, md.RESET,
@@ -2228,7 +2627,7 @@ fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerIt
             aw.writer.print("{s}", .{md.BG_SURFACE}) catch {};
             var p: usize = 0;
             while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
-            aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, item.detail, md.RESET }) catch {};
+            aw.writer.print("{s}{s} {s}\n", .{ md.FG_HEADING, first_det, md.RESET }) catch {};
         } else {
             const dot_col = if (item.active) md.FG_ACCENT else md.FG_DIM;
             aw.writer.print("  {s}│{s}   {s}{s}{s} {s}{s}{s}", .{
@@ -2236,27 +2635,42 @@ fn renderPickerCard(cli: *CliContext, title: []const u8, items: []const PickerIt
             }) catch {};
             var p: usize = 0;
             while (p < pad_len) : (p += 1) aw.writer.writeByte(' ') catch {};
-            aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, item.detail, md.RESET }) catch {};
+            aw.writer.print("{s}{s}{s}\n", .{ md.FG_DIM, first_det, md.RESET }) catch {};
+        }
+        body_rows += 1;
+
+        for (det_lines.items[1..]) |cont| {
+            aw.writer.print("  {s}│{s}   ", .{ md.FG_ACCENT, md.RESET }) catch {};
+            var p: usize = 0;
+            while (p < detail_offset) : (p += 1) aw.writer.writeByte(' ') catch {};
+            const cont_col = if (is_sel) md.FG_HEADING else md.FG_DIM;
+            aw.writer.print("{s}{s}{s}\n", .{ cont_col, cont, md.RESET }) catch {};
+            body_rows += 1;
         }
     }
 
+    aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+    writeCardBottomRule(&aw.writer, card_w) catch {};
+    aw.writer.print("{s}\n", .{md.RESET}) catch {};
+    body_rows += 1;
+
     aw.writer.print(
-        "  {s}╰──────────────────────────────────────────────────────────{s}\n" ++
-            "  {s}┃{s} {s}↑/↓ to choose · Enter to switch · Esc to cancel{s}\n" ++
+        "  {s}┃{s} {s}↑/↓ to choose · Enter to switch · Esc to cancel{s}\n" ++
             "  {s}{s} · {s}",
         .{
-            md.FG_ACCENT,                                md.RESET,
-            md.FG_ACCENT,                                md.RESET,
-            md.FG_DIM,                                   md.RESET,
-            md.FG_DIM,                                   cli.agent.name,
+            md.FG_ACCENT, md.RESET,
+            md.FG_DIM,    md.RESET,
+            md.FG_DIM,    cli.agent.name,
             cli.agent.provider_config.preset.asString(),
         },
-    ) catch return;
-    if (items.len > visible_count) aw.writer.print(" · {d}/{d}", .{ selected + 1, items.len }) catch return;
-    aw.writer.writeAll(md.RESET) catch return;
-    if (redraw) aw.writer.writeAll(sync_update_end) catch return;
+    ) catch return body_rows + 1;
+    if (items.len > visible_count) aw.writer.print(" · {d}/{d}", .{ selected + 1, items.len }) catch return body_rows + 1;
+    aw.writer.writeAll(md.RESET) catch return body_rows + 1;
+    if (redraw) aw.writer.writeAll(sync_update_end) catch return body_rows + 1;
 
     CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+    // Cursor sits on footer line (1 line below the instructions line, so total up_rows = body_rows + 1)
+    return body_rows + 1;
 }
 
 fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const PickerItem, initial_idx: usize) ?usize {
@@ -2276,7 +2690,7 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
     defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
 
     var selected: usize = @min(initial_idx, items.len - 1);
-    renderPickerCard(cli, title, items, selected, false);
+    var drawn_up_rows = renderPickerCard(cli, title, items, selected, 0, false);
 
     var byte_buf: [1]u8 = undefined;
     var r = Io.File.stdin().reader(cli.io, &byte_buf);
@@ -2295,11 +2709,11 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
             },
             'j', 'J', '\t' => {
                 selected = (selected + 1) % items.len;
-                renderPickerCard(cli, title, items, selected, true);
+                drawn_up_rows = renderPickerCard(cli, title, items, selected, drawn_up_rows, true);
             },
             'k', 'K' => {
                 selected = if (selected == 0) items.len - 1 else selected - 1;
-                renderPickerCard(cli, title, items, selected, true);
+                drawn_up_rows = renderPickerCard(cli, title, items, selected, drawn_up_rows, true);
             },
             27 => {
                 var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -2313,10 +2727,10 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
                     const b2 = r.interface.takeByte() catch continue;
                     if (b2 == 'A') {
                         selected = if (selected == 0) items.len - 1 else selected - 1;
-                        renderPickerCard(cli, title, items, selected, true);
+                        drawn_up_rows = renderPickerCard(cli, title, items, selected, drawn_up_rows, true);
                     } else if (b2 == 'B') {
                         selected = (selected + 1) % items.len;
-                        renderPickerCard(cli, title, items, selected, true);
+                        drawn_up_rows = renderPickerCard(cli, title, items, selected, drawn_up_rows, true);
                     }
                 }
             },
@@ -2327,9 +2741,8 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
     // Clear the picker card + composer cleanly
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
-    const up_rows = @min(items.len, picker_max_visible_rows) + 3;
     var seq_buf: [32]u8 = undefined;
-    const seq = std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{up_rows}) catch "\r\x1b[J";
+    const seq = std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{drawn_up_rows}) catch "\r\x1b[J";
     CliContext.writeStdoutUnlocked(seq, cli.io);
 
     return chosen;
@@ -3112,26 +3525,35 @@ fn uiConfirmTty(ctx_ptr: ?*anyopaque, title: []const u8, message: []const u8) ?b
     var selected: usize = 0; // 0 = Yes, 1 = No
     var drawn_rows: usize = 0;
     const cols = termCols();
-    const max_w = if (cols > 8) cols - 8 else 24;
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const max_w = if (cols > 6) cols - 6 else 14;
 
     while (true) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
         defer aw.deinit();
         const redraw = drawn_rows > 0;
         if (redraw) beginInlineRedraw(&aw.writer, drawn_rows) catch break;
-        const t = truncateUtf8Safe(title, max_w);
-        const m = truncateUtf8Safe(message, max_w);
-        aw.writer.print("  {s}╭─ {s}{s}{s}\n", .{ md.FG_ACCENT, md.FG_HEADING, t, md.RESET }) catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardTopRule(&aw.writer, title, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
         var rows: usize = 1;
-        if (m.len > 0) {
-            aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, m, md.RESET }) catch {};
-            rows += 1;
+        if (message.len > 0) {
+            var mlines = wrapTextUtf8(cli.gpa, message, max_w) catch break;
+            defer mlines.deinit(cli.gpa);
+            for (mlines.items) |ml| {
+                aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, ml, md.RESET }) catch {};
+                rows += 1;
+            }
         }
         const yes_pill = if (selected == 0) "\x1b[7m  Yes  \x1b[27m" else "  Yes  ";
         const no_pill = if (selected == 1) "\x1b[7m  No  \x1b[27m" else "  No  ";
-        aw.writer.print("  {s}╰─{s} {s}{s}{s}  {s}{s}{s}   {s}(←/→, Enter, y/n, Esc){s}\n", .{
+        aw.writer.print("  {s}│{s} {s}{s}{s}  {s}{s}{s}   {s}(←/→, Enter, y/n, Esc){s}\n", .{
             md.FG_ACCENT, md.RESET, md.FG_GREEN, yes_pill, md.RESET, md.FG_RED, no_pill, md.RESET, md.FG_DIM, md.RESET,
         }) catch {};
+        rows += 1;
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardBottomRule(&aw.writer, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
         rows += 1;
         if (redraw and !cli.working_input) aw.writer.writeAll(sync_update_end) catch break;
         CliContext.writeStdoutUnlocked(aw.written(), cli.io);
@@ -3194,27 +3616,34 @@ fn uiSelectTty(ctx_ptr: ?*anyopaque, title: []const u8, options: []const []const
     var cancelled = false;
     var drawn_rows: usize = 0;
     const cols = termCols();
-    const max_w = if (cols > 10) cols - 10 else 24;
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const max_w = if (cols > 8) cols - 8 else 12;
 
     while (true) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
         defer aw.deinit();
         const redraw = drawn_rows > 0;
         if (redraw) beginInlineRedraw(&aw.writer, drawn_rows) catch break;
-        aw.writer.print("  {s}╭─ {s}{s}{s}  {s}(↑/↓, Enter, Esc){s}\n", .{
-            md.FG_ACCENT, md.FG_HEADING, truncateUtf8Safe(title, max_w), md.RESET, md.FG_DIM, md.RESET,
-        }) catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardTopRule(&aw.writer, title, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
         var rows: usize = 1;
         for (options, 0..) |opt, idx| {
-            const clipped = truncateUtf8Safe(opt, max_w);
-            if (idx == selected) {
-                aw.writer.print("  {s}│{s} {s}▸ {s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, clipped, md.RESET }) catch {};
-            } else {
-                aw.writer.print("  {s}│{s}   {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, clipped, md.RESET }) catch {};
+            var olines = wrapTextUtf8(cli.gpa, opt, max_w) catch break;
+            defer olines.deinit(cli.gpa);
+            for (olines.items, 0..) |ol, oi| {
+                if (idx == selected) {
+                    const marker = if (oi == 0) "▸ " else "  ";
+                    aw.writer.print("  {s}│{s} {s}{s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, marker, ol, md.RESET }) catch {};
+                } else {
+                    aw.writer.print("  {s}│{s}   {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, ol, md.RESET }) catch {};
+                }
+                rows += 1;
             }
-            rows += 1;
         }
-        aw.writer.print("  {s}╰──────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardBottomRule(&aw.writer, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
         rows += 1;
         if (redraw and !cli.working_input) aw.writer.writeAll(sync_update_end) catch break;
         CliContext.writeStdoutUnlocked(aw.written(), cli.io);
@@ -3277,26 +3706,46 @@ fn uiInputTty(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, title: []const u8, p
     var cancelled = false;
     var drawn_rows: usize = 0;
     const cols = termCols();
-    const max_w = if (cols > 10) cols - 10 else 24;
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const max_w = if (cols > 8) cols - 8 else 12;
 
     while (true) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
         defer aw.deinit();
         const redraw = drawn_rows > 0;
         if (redraw) beginInlineRedraw(&aw.writer, drawn_rows) catch break;
-        aw.writer.print("  {s}╭─ {s}{s}{s}  {s}(Enter submit · Esc cancel){s}\n", .{
-            md.FG_ACCENT, md.FG_HEADING, truncateUtf8Safe(title, max_w), md.RESET, md.FG_DIM, md.RESET,
-        }) catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardTopRule(&aw.writer, title, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
+        var rows: usize = 1;
         if (text.items.len == 0) {
-            aw.writer.print("  {s}╰─{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_DIM, truncateUtf8Safe(placeholder, max_w), md.RESET }) catch {};
+            var plines = wrapTextUtf8(cli.gpa, placeholder, max_w) catch break;
+            defer plines.deinit(cli.gpa);
+            for (plines.items) |pl| {
+                aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_DIM, pl, md.RESET }) catch {};
+                rows += 1;
+            }
         } else {
-            aw.writer.print("  {s}╰─{s} {s}{s}{s}█\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, truncateUtf8Safe(text.items, max_w), md.RESET }) catch {};
+            var tlines = wrapTextUtf8(cli.gpa, text.items, max_w) catch break;
+            defer tlines.deinit(cli.gpa);
+            for (tlines.items, 0..) |tl, ti| {
+                if (ti + 1 == tlines.items.len) {
+                    aw.writer.print("  {s}│{s} {s}{s}{s}█\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, tl, md.RESET }) catch {};
+                } else {
+                    aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, tl, md.RESET }) catch {};
+                }
+                rows += 1;
+            }
         }
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardBottomRule(&aw.writer, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
+        rows += 1;
         if (redraw and !cli.working_input) aw.writer.writeAll(sync_update_end) catch break;
         CliContext.writeStdoutUnlocked(aw.written(), cli.io);
         if (cli.working_input) drawComposerBelowModalLocked(cli, 0);
         if (redraw and cli.working_input) CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
-        drawn_rows = 2;
+        drawn_rows = rows;
 
         var kbuf: [8]u8 = undefined;
         const key = readUiKeyTty(fd, &kbuf) orelse continue;
@@ -3369,7 +3818,8 @@ fn uiCustomCardTty(
     var drawn_rows: usize = 0;
     var final_result: ?[]u8 = null;
     const cols = termCols();
-    const card_width = if (cols > 8) cols - 8 else 24;
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const card_width = if (cols > 6) cols - 6 else 14;
 
     while (true) {
         if (drawn_rows > 0) {
@@ -3379,13 +3829,21 @@ fn uiCustomCardTty(
         }
         var aw: Io.Writer.Allocating = .init(cli.gpa);
         defer aw.deinit();
-        aw.writer.print("  {s}╭─ {s}{s}{s}\n", .{ md.FG_ACCENT, md.FG_HEADING, truncateUtf8Safe(title, card_width), md.RESET }) catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardTopRule(&aw.writer, title, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
         var rows: usize = 1;
         for (cur_lines.items) |l| {
-            aw.writer.print("  {s}│{s} {s}{s}\n", .{ md.FG_ACCENT, md.RESET, truncateUtf8Safe(l, card_width), md.RESET }) catch {};
-            rows += 1;
+            var wlines = wrapTextUtf8(cli.gpa, l, card_width) catch break;
+            defer wlines.deinit(cli.gpa);
+            for (wlines.items) |wl| {
+                aw.writer.print("  {s}│{s} {s}{s}\n", .{ md.FG_ACCENT, md.RESET, wl, md.RESET }) catch {};
+                rows += 1;
+            }
         }
-        aw.writer.print("  {s}╰──────────────────────────────────────────────{s}\n", .{ md.FG_ACCENT, md.RESET }) catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardBottomRule(&aw.writer, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
         rows += 1;
         CliContext.writeStdoutUnlocked(aw.written(), cli.io);
         if (cli.working_input) drawComposerBelowModalLocked(cli, 0);
@@ -3446,4 +3904,34 @@ test "replaceTokenRange replaces @file and $skill tokens cleanly" {
 
     try std.testing.expect(containsIgnoreCase("src/config.zig", "CONF"));
     try std.testing.expect(!containsIgnoreCase("src/config.zig", "xyz"));
+}
+
+test "wrapTextUtf8 word-wraps and respects UTF-8 codepoint boundaries" {
+    const gpa = std.testing.allocator;
+    var lines = try wrapTextUtf8(gpa, "hello café world from badger", 11);
+    defer lines.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), lines.items.len);
+    try std.testing.expectEqualStrings("hello café", lines.items[0]);
+    try std.testing.expectEqualStrings("world from", lines.items[1]);
+    try std.testing.expectEqualStrings("badger", lines.items[2]);
+
+    var hard = try wrapTextUtf8(gpa, "abcdefghij", 4);
+    defer hard.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), hard.items.len);
+    try std.testing.expectEqualStrings("abcd", hard.items[0]);
+    try std.testing.expectEqualStrings("efgh", hard.items[1]);
+    try std.testing.expectEqualStrings("ij", hard.items[2]);
+}
+
+test "layoutComposerText wraps text and tracks cursor row/col across UTF-8" {
+    const gpa = std.testing.allocator;
+    // "café12" = 6 display cols; width 4 -> ["café", "12"]
+    // cursor at byte 5 ("café" is 5 bytes) -> row 1, col 4 + 0 + 1 = 5
+    var lay = try layoutComposerText(gpa, "café12", 5, 4, 4);
+    defer lay.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), lay.lines.items.len);
+    try std.testing.expectEqualStrings("café", lay.lines.items[0]);
+    try std.testing.expectEqualStrings("12", lay.lines.items[1]);
+    try std.testing.expectEqual(@as(usize, 1), lay.cur_row);
+    try std.testing.expectEqual(@as(usize, 5), lay.cur_col);
 }

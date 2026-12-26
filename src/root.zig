@@ -5,6 +5,7 @@ pub const swarm = @import("swarm.zig");
 pub const provider = @import("provider.zig");
 pub const tools = @import("tools.zig");
 pub const hooks = @import("hooks.zig");
+pub const approvals = @import("approvals.zig");
 pub const mcp = @import("mcp.zig");
 pub const ui = @import("ui.zig");
 pub const plugins = @import("plugins.zig");
@@ -22,6 +23,7 @@ test {
     _ = provider;
     _ = tools;
     _ = hooks;
+    _ = approvals;
     _ = mcp;
     _ = ui;
     _ = plugins;
