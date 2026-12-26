@@ -389,25 +389,24 @@ fn checkResolvedPathDepth(gpa: std.mem.Allocator, io: Io, path: []const u8, real
 }
 
 pub fn isPathInsideWorkspace(path: []const u8, workspace_cwd: []const u8) bool {
-    const trimmed = std.mem.trim(u8, path, " \t");
-    if (trimmed.len == 0) return false;
-    if (trimmed[0] == '~') return false;
+    if (path.len == 0) return false;
+    if (path[0] == '~') return false;
 
-    if (trimmed[0] == '/') {
+    if (path[0] == '/') {
         if (workspace_cwd.len == 0 or workspace_cwd[0] != '/') return false;
         const clean_cwd = std.mem.trimEnd(u8, workspace_cwd, "/");
         if (clean_cwd.len == 0) {
-            return relativePathStaysInside(trimmed[1..]);
+            return relativePathStaysInside(path[1..]);
         }
-        if (std.mem.eql(u8, trimmed, clean_cwd)) return true;
-        if (!std.mem.startsWith(u8, trimmed, clean_cwd) or trimmed[clean_cwd.len] != '/') {
+        if (std.mem.eql(u8, path, clean_cwd)) return true;
+        if (!std.mem.startsWith(u8, path, clean_cwd) or path[clean_cwd.len] != '/') {
             return false;
         }
-        const rel = trimmed[clean_cwd.len + 1 ..];
+        const rel = path[clean_cwd.len + 1 ..];
         return relativePathStaysInside(rel);
     }
 
-    return relativePathStaysInside(trimmed);
+    return relativePathStaysInside(path);
 }
 
 fn relativePathStaysInside(rel: []const u8) bool {
@@ -1175,4 +1174,6 @@ test "workspace edit policy blocks in-workspace symlink escaping outside workspa
     // Root directory "/" is a valid workspace root for containment checks
     try std.testing.expect(isPathInsideWorkspace("/tmp/foo.txt", "/"));
     try std.testing.expect(isPathInsideWorkspace("/", "/"));
+    // Sibling directory differing only by trailing whitespace must NOT match workspace
+    try std.testing.expect(!isPathInsideWorkspace("/tmp/ws ", "/tmp/ws"));
 }
