@@ -213,11 +213,38 @@ pub const SseAccumulator = struct {
     }
 };
 
+pub fn usesMaxCompletionTokens(config: types.ProviderConfig) bool {
+    if (config.preset == .azure_foundry or
+        config.preset == .openai or
+        std.mem.indexOf(u8, config.base_url, ".azure.com") != null)
+    {
+        return true;
+    }
+    const base_name = if (std.mem.lastIndexOfScalar(u8, config.model, '/')) |idx|
+        config.model[idx + 1 ..]
+    else
+        config.model;
+    return std.ascii.startsWithIgnoreCase(base_name, "o1") or
+        std.ascii.startsWithIgnoreCase(base_name, "o3") or
+        std.ascii.startsWithIgnoreCase(base_name, "o4") or
+        std.ascii.startsWithIgnoreCase(base_name, "gpt-5");
+}
+
 pub fn buildRequestBody(
     gpa: std.mem.Allocator,
     config: types.ProviderConfig,
     messages: []const types.Message,
     tools: []const types.ToolDef,
+) ![]u8 {
+    return buildRequestBodyWithTokenParam(gpa, config, messages, tools, usesMaxCompletionTokens(config));
+}
+
+fn buildRequestBodyWithTokenParam(
+    gpa: std.mem.Allocator,
+    config: types.ProviderConfig,
+    messages: []const types.Message,
+    tools: []const types.ToolDef,
+    use_max_completion_tokens: bool,
 ) ![]u8 {
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -228,7 +255,7 @@ pub fn buildRequestBody(
     try jw.write(config.model);
     try jw.objectField("stream");
     try jw.write(true);
-    try jw.objectField("max_tokens");
+    try jw.objectField(if (use_max_completion_tokens) "max_completion_tokens" else "max_tokens");
     try jw.write(config.max_tokens);
 
     // Ask OpenAI-compatible servers for usage stats in the final stream chunk
@@ -245,7 +272,32 @@ pub fn buildRequestBody(
         try jw.objectField("role");
         try jw.write(msg.role.asString());
 
-        if (msg.content) |c| {
+        if (msg.images.len > 0) {
+            try jw.objectField("content");
+            try jw.beginArray();
+            if (msg.content) |c| {
+                if (c.len > 0) {
+                    try jw.beginObject();
+                    try jw.objectField("type");
+                    try jw.write("text");
+                    try jw.objectField("text");
+                    try jw.write(c);
+                    try jw.endObject();
+                }
+            }
+            for (msg.images) |img| {
+                try jw.beginObject();
+                try jw.objectField("type");
+                try jw.write("image_url");
+                try jw.objectField("image_url");
+                try jw.beginObject();
+                try jw.objectField("url");
+                try jw.write(img.data_url);
+                try jw.endObject();
+                try jw.endObject();
+            }
+            try jw.endArray();
+        } else if (msg.content) |c| {
             try jw.objectField("content");
             try jw.write(c);
         } else if (msg.tool_calls.len > 0) {
@@ -364,10 +416,24 @@ pub fn streamCompletion(
     tools: []const types.ToolDef,
     callbacks: StreamCallbacks,
 ) !CompletionResult {
+    const initial_mct = usesMaxCompletionTokens(config);
+    return streamCompletionWithTokenParam(gpa, io, config, messages, tools, callbacks, initial_mct, true);
+}
+
+fn streamCompletionWithTokenParam(
+    gpa: std.mem.Allocator,
+    io: Io,
+    config: types.ProviderConfig,
+    messages: []const types.Message,
+    tools: []const types.ToolDef,
+    callbacks: StreamCallbacks,
+    use_max_completion_tokens: bool,
+    allow_param_retry: bool,
+) !CompletionResult {
     const url = try chatCompletionsUrl(gpa, config);
     defer gpa.free(url);
 
-    const payload = try buildRequestBody(gpa, config, messages, tools);
+    const payload = try buildRequestBodyWithTokenParam(gpa, config, messages, tools, use_max_completion_tokens);
     defer gpa.free(payload);
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
@@ -460,6 +526,13 @@ pub fn streamCompletion(
         defer err_aw.deinit();
         _ = reader.streamRemaining(&err_aw.writer) catch {};
         const err_body = err_aw.written();
+        if (allow_param_retry and status == .bad_request and
+            std.mem.indexOf(u8, err_body, "unsupported_parameter") != null and
+            ((!use_max_completion_tokens and std.mem.indexOf(u8, err_body, "max_completion_tokens") != null) or
+                (use_max_completion_tokens and std.mem.indexOf(u8, err_body, "max_tokens") != null)))
+        {
+            return streamCompletionWithTokenParam(gpa, io, config, messages, tools, callbacks, !use_max_completion_tokens, false);
+        }
         const preview = if (err_body.len > 600) err_body[0..600] else err_body;
         std.debug.print("\n[provider error {d}] {s}\n", .{ @intFromEnum(status), preview });
         return error.ProviderHttpError;
@@ -570,4 +643,38 @@ test "chatCompletionsUrl handles OpenCode Go and Azure AI Foundry deployment URL
     });
     defer gpa.free(url4);
     try std.testing.expectEqualStrings("https://my-foundry.services.ai.azure.com/models/chat/completions", url4);
+}
+
+test "buildRequestBody uses max_completion_tokens for Azure/OpenAI/reasoning and serializes images" {
+    const gpa = std.testing.allocator;
+
+    var img_slice = [_]types.ImageAttachment{.{
+        .mime_type = @constCast("image/png"),
+        .data_url = @constCast("data:image/png;base64,AAAA"),
+        .label = @constCast("clip.png"),
+    }};
+    const msgs = [_]types.Message{.{
+        .role = .user,
+        .content = @constCast("describe this"),
+        .images = &img_slice,
+    }};
+
+    const az_body = try buildRequestBody(gpa, .{
+        .preset = .azure_foundry,
+        .base_url = "https://my-foundry.openai.azure.com",
+        .model = "gpt-5",
+    }, &msgs, &.{});
+    defer gpa.free(az_body);
+    try std.testing.expect(std.mem.indexOf(u8, az_body, "\"max_completion_tokens\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, az_body, "\"max_tokens\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, az_body, "\"type\":\"image_url\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, az_body, "data:image/png;base64,AAAA") != null);
+
+    const or_body = try buildRequestBody(gpa, .{
+        .preset = .openrouter,
+        .base_url = "https://openrouter.ai/api/v1",
+        .model = "anthropic/claude-sonnet-4.5",
+    }, &msgs, &.{});
+    defer gpa.free(or_body);
+    try std.testing.expect(std.mem.indexOf(u8, or_body, "\"max_tokens\"") != null);
 }
