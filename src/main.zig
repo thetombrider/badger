@@ -386,7 +386,7 @@ pub fn main(init: std.process.Init) !void {
             };
             if (target_preset != .openrouter) {
                 std.debug.print(
-                    "Provider '{s}' does not currently expose a public OAuth PKCE flow.\nRun badger and use `/apikey <key>` (persists to OS keychain / ~/.badger/auth.json) or set {s}.\n",
+                    "Provider '{s}' uses API key authentication.\nRun `badger` and use `/login` to configure it (persists to ~/.badger/config.json), or set {s}.\n",
                     .{ target_preset.asString(), target_preset.defaultEnvKey() },
                 );
                 return;
@@ -397,9 +397,13 @@ pub fn main(init: std.process.Init) !void {
             };
             defer gpa.free(key);
             const backend = try badger.auth.saveApiKey(gpa, io, home_dir, target_preset.asString(), key);
+            badger.config.saveProviderConfig(gpa, io, home_dir, target_preset, .{
+                .base_url = target_preset.defaultBaseUrl(),
+                .api_key = key,
+            }, true) catch {};
             const ok_msg = try std.fmt.allocPrint(
                 gpa,
-                "  ✓ Authenticated with {s} — saved to {s}.\n",
+                "  ✓ Authenticated with {s} — saved to ~/.badger/config.json & {s}.\n",
                 .{ target_preset.asString(), backend.label() },
             );
             defer gpa.free(ok_msg);
@@ -415,6 +419,7 @@ pub fn main(init: std.process.Init) !void {
                 break :blk .openrouter;
             };
             badger.auth.deleteApiKey(gpa, io, home_dir, target_preset.asString());
+            badger.config.deleteProviderApiKey(gpa, io, home_dir, target_preset);
             const ok_msg = try std.fmt.allocPrint(
                 gpa,
                 "  ✓ Removed saved credential for {s}.\n",
@@ -553,30 +558,41 @@ pub fn main(init: std.process.Init) !void {
         break :blk .openrouter;
     };
 
+    const saved_provider = user_cfg.getProviderConfig(preset);
+    const same_top_provider = user_cfg.provider != null and std.ascii.eqlIgnoreCase(user_cfg.provider.?, preset.asString());
+
     const base_url = parsed.base_url orelse
         (if (env.get("BADGER_BASE_URL")) |u| u else null) orelse
-        (if (user_cfg.provider != null and std.ascii.eqlIgnoreCase(user_cfg.provider.?, preset.asString())) user_cfg.base_url else null) orelse
+        (if (saved_provider) |sp| sp.base_url else null) orelse
+        (if (same_top_provider) user_cfg.base_url else null) orelse
         preset.resolveBaseUrlFromEnv(env);
     const model = parsed.model orelse
         env.get("BADGER_MODEL") orelse
-        (if (user_cfg.provider != null and std.ascii.eqlIgnoreCase(user_cfg.provider.?, preset.asString())) user_cfg.model else null) orelse
+        (if (saved_provider) |sp| sp.model else null) orelse
+        (if (same_top_provider) user_cfg.model else null) orelse
         preset.resolveModelFromEnv(env);
     const env_key = preset.resolveApiKeyFromEnv(env);
     var saved_cred: ?badger.auth.LoadedCredential = null;
     defer if (saved_cred) |*sc| sc.deinit(gpa);
     const api_key: []const u8 = parsed.api_key orelse blk: {
         if (env_key.len > 0) break :blk env_key;
+        if (saved_provider) |sp| {
+            if (sp.api_key) |k| if (k.len > 0) break :blk k;
+        }
         if (badger.auth.loadApiKey(gpa, io, home_dir, preset.asString())) |sc| {
             saved_cred = sc;
             break :blk saved_cred.?.key;
         }
         break :blk "";
     };
-    const api_version = parsed.api_version orelse env.get("AZURE_OPENAI_API_VERSION") orelse user_cfg.api_version;
+    const api_version = parsed.api_version orelse
+        env.get("AZURE_OPENAI_API_VERSION") orelse
+        (if (saved_provider) |sp| sp.api_version else null) orelse
+        (if (same_top_provider) user_cfg.api_version else null);
 
     if (base_url.len == 0) {
         std.debug.print(
-            "Missing endpoint URL for provider '{s}'. Set AZURE_AI_FOUNDRY_ENDPOINT (or pass --base-url <url>).\n",
+            "Missing endpoint URL for provider '{s}'. Set AZURE_AI_FOUNDRY_ENDPOINT, pass --base-url <url>, or configure via `/login`.\n",
             .{preset.asString()},
         );
         std.process.exit(1);
@@ -590,7 +606,7 @@ pub fn main(init: std.process.Init) !void {
             );
         } else {
             std.debug.print(
-                "Missing API key for provider '{s}'. Set {s} (or BADGER_API_KEY), pass --api-key, or save via `/apikey <key>`.\n",
+                "Missing API key for provider '{s}'. Set {s} (or BADGER_API_KEY), pass --api-key, or configure via `/login`.\n",
                 .{ preset.asString(), preset.defaultEnvKey() },
             );
         }
