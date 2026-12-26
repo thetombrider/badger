@@ -722,8 +722,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\  {s}Commands{s}
             \\    {s}/model [id]{s}                        Hot-swap active model (or Azure deployment)
             \\    {s}/provider [preset] [url] [model]{s}   Hot-swap provider (openrouter|opencode-go|azure-foundry|openai|ollama|custom)
-            \\    {s}/apikey <key>{s}                      Hot-swap & persist API key (OS keychain / auth.json)
-            \\    {s}/login [provider] [headless]{s}       Authenticate via OAuth PKCE (OpenRouter) & save key
+            \\    {s}/login [provider] [headless]{s}       Configure & authenticate any provider (OAuth / API key / Azure)
             \\    {s}/approvals [smart|strict|off|clear]{s}  Configure smart tool approvals & session rules
             \\    {s}/agents{s}                            List sibling peer processes on the bus
             \\    {s}/plugins [enable|disable <name>]{s}   List or toggle built-in and external plugins
@@ -732,7 +731,6 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\
         , .{
             md.BOLD ++ md.FG_HEADING, md.RESET,
-            md.FG_LINK,               md.RESET,
             md.FG_LINK,               md.RESET,
             md.FG_LINK,               md.RESET,
             md.FG_LINK,               md.RESET,
@@ -1203,64 +1201,31 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         return true;
     }
 
-    if (std.mem.eql(u8, head, "/apikey")) {
-        if (it.next()) |new_key| {
-            const key_dup = try cli.dupeCfg(new_key);
-            cli.agent.provider_config.api_key = key_dup;
-            cli.hub.provider_config.api_key = key_dup;
-            const home = if (cli.env) |e| e.get("HOME") else null;
-            if (auth.saveApiKey(cli.gpa, cli.io, home, cli.agent.provider_config.preset.asString(), key_dup)) |backend| {
-                cli.printStdout("  {s}API key updated for{s} {s}{s}{s} {s}(saved to {s}){s}\n\n", .{
-                    md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.preset.asString(), md.RESET, md.FG_DIM, backend.label(), md.RESET,
-                });
-            } else |_| {
-                cli.printStdout("  {s}API key updated in memory for{s} {s}{s}{s}\n\n", .{
-                    md.FG_DIM, md.RESET, md.FG_HEADING, cli.agent.provider_config.preset.asString(), md.RESET,
-                });
-            }
-        } else {
-            const status_s = if (cli.agent.provider_config.api_key.len > 0) "configured" else "not set";
-            cli.printStdout("  {s}API key ({s}):{s} {s}\n\n", .{
-                md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET, status_s,
-            });
-        }
-        return true;
-    }
-
-    if (std.mem.eql(u8, head, "/login")) {
-        var target_preset = cli.agent.provider_config.preset;
+    if (std.mem.eql(u8, head, "/login") or std.mem.eql(u8, head, "/apikey")) {
+        var target_preset: ?types.ProviderPreset = null;
         var headless = false;
+        var unknown_arg: ?[]const u8 = null;
         while (it.next()) |arg| {
             if (std.ascii.eqlIgnoreCase(arg, "headless") or std.ascii.eqlIgnoreCase(arg, "--headless")) {
                 headless = true;
             } else if (types.ProviderPreset.fromString(arg)) |pr| {
                 target_preset = pr;
+            } else {
+                unknown_arg = arg;
             }
         }
-        if (target_preset != .openrouter) {
+        if (target_preset) |pr| {
+            try runProviderLoginFlow(cli, pr, headless);
+        } else if (unknown_arg != null and std.mem.eql(u8, head, "/login")) {
             cli.printStdout(
-                "  {s}Provider '{s}' does not expose OAuth PKCE — save its key with /apikey <key> (stored in OS keychain / auth.json).{s}\n\n",
-                .{ md.FG_DIM, target_preset.asString(), md.RESET },
+                "  {s}Unknown provider '{s}'. Use: openrouter | opencode-go | azure-foundry | openai | ollama | custom{s}\n\n",
+                .{ md.FG_RED, unknown_arg.?, md.RESET },
             );
-            return true;
+        } else if (cli.is_tty and !cli.json_mode) {
+            try runLoginMenu(cli, headless);
+        } else {
+            try printProviderStatusList(cli);
         }
-        const key = auth.runOpenRouterPkceLogin(cli.gpa, cli.io, headless) catch |err| {
-            cli.printStdout("  {s}✗ OAuth PKCE login failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
-            return true;
-        };
-        defer cli.gpa.free(key);
-        const key_dup = try cli.dupeCfg(key);
-        cli.agent.provider_config.preset = .openrouter;
-        cli.agent.provider_config.base_url = types.ProviderPreset.openrouter.defaultBaseUrl();
-        cli.agent.provider_config.api_key = key_dup;
-        cli.hub.provider_config = cli.agent.provider_config;
-
-        const home = if (cli.env) |e| e.get("HOME") else null;
-        const backend = auth.saveApiKey(cli.gpa, cli.io, home, "openrouter", key_dup) catch .auth_file;
-        persistGlobalSettings(cli);
-        cli.printStdout("  {s}✓ Authenticated with openrouter{s} {s}(saved to {s}){s}\n\n", .{
-            md.FG_GREEN, md.RESET, md.FG_DIM, backend.label(), md.RESET,
-        });
         return true;
     }
 
@@ -2479,8 +2444,7 @@ const SlashCmd = struct {
 const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/provider", .desc = "Hot-swap provider preset & endpoint" },
     .{ .name = "/model", .desc = "Hot-swap active model or Azure deployment" },
-    .{ .name = "/apikey", .desc = "Hot-swap & persist API key (keychain/auth.json)" },
-    .{ .name = "/login", .desc = "Authenticate via OAuth PKCE (OpenRouter)" },
+    .{ .name = "/login", .desc = "Configure & authenticate providers (OAuth / API key)" },
     .{ .name = "/approvals", .desc = "Toggle Accept/Deny tool approval cards" },
     .{ .name = "/agents", .desc = "List sibling peer processes on the bus" },
     .{ .name = "/plugins", .desc = "List or toggle built-in & external plugins" },
@@ -2549,22 +2513,37 @@ fn applyProviderHotSwap(
     model_arg: ?[]const u8,
     key_arg: ?[]const u8,
 ) !void {
-    const resolved_url = url_arg orelse (if (cli.env) |e| preset.resolveBaseUrlFromEnv(e) else preset.defaultBaseUrl());
+    const home = if (cli.env) |e| e.get("HOME") else null;
+    var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
+    defer user_cfg.deinit(cli.gpa);
+    const saved = user_cfg.getProviderConfig(preset);
+
+    const resolved_url = url_arg orelse
+        (if (saved) |sp| sp.base_url else null) orelse
+        (if (cli.env) |e| preset.resolveBaseUrlFromEnv(e) else preset.defaultBaseUrl());
     if (resolved_url.len == 0) {
+        if (cli.is_tty and !cli.json_mode) {
+            try runProviderLoginFlow(cli, preset, false);
+            return;
+        }
         cli.printStdout(
-            "  {s}Endpoint URL required for {s}. Usage: /provider {s} <endpoint_url> [model/deployment] [api_key]{s}\n\n",
-            .{ md.FG_RED, preset.asString(), preset.asString(), md.RESET },
+            "  {s}Endpoint URL required for {s}. Run /login {s} or /provider {s} <endpoint_url> [model/deployment] [api_key]{s}\n\n",
+            .{ md.FG_RED, preset.asString(), preset.asString(), preset.asString(), md.RESET },
         );
         return;
     }
 
-    const home = if (cli.env) |e| e.get("HOME") else null;
-    const resolved_model = model_arg orelse (if (cli.env) |e| preset.resolveModelFromEnv(e) else preset.defaultModel());
+    const resolved_model = model_arg orelse
+        (if (saved) |sp| sp.model else null) orelse
+        (if (cli.env) |e| preset.resolveModelFromEnv(e) else preset.defaultModel());
     const env_key = if (cli.env) |e| preset.resolveApiKeyFromEnv(e) else "";
     var loaded_cred: ?auth.LoadedCredential = null;
     defer if (loaded_cred) |*lc| lc.deinit(cli.gpa);
     const resolved_key: []const u8 = key_arg orelse blk: {
         if (env_key.len > 0) break :blk env_key;
+        if (saved) |sp| {
+            if (sp.api_key) |k| if (k.len > 0) break :blk k;
+        }
         if (auth.loadApiKey(cli.gpa, cli.io, home, preset.asString())) |lc| {
             loaded_cred = lc;
             break :blk loaded_cred.?.key;
@@ -2577,6 +2556,11 @@ fn applyProviderHotSwap(
     const key_dup = try cli.dupeCfg(resolved_key);
     if (key_arg != null and key_dup.len > 0) {
         _ = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch {};
+        config.saveProviderConfig(cli.gpa, cli.io, home, preset, .{
+            .base_url = url_dup,
+            .model = model_dup,
+            .api_key = key_dup,
+        }, false) catch {};
     }
 
     cli.agent.provider_config.preset = preset;
@@ -2584,9 +2568,9 @@ fn applyProviderHotSwap(
     cli.agent.provider_config.model = model_dup;
     cli.agent.provider_config.api_key = key_dup;
     if (preset == .azure_foundry) {
-        if (cli.env) |e| {
-            cli.agent.provider_config.api_version = e.get("AZURE_OPENAI_API_VERSION");
-        }
+        const resolved_ver = (if (cli.env) |e| e.get("AZURE_OPENAI_API_VERSION") else null) orelse
+            (if (saved) |sp| sp.api_version else null);
+        cli.agent.provider_config.api_version = if (resolved_ver) |v| try cli.dupeCfg(v) else null;
     } else {
         cli.agent.provider_config.api_version = null;
     }
@@ -2595,7 +2579,7 @@ fn applyProviderHotSwap(
     cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
     persistGlobalSettings(cli);
 
-    const key_note = if (key_dup.len > 0 or preset == .ollama) "key ok" else "no key — run /apikey <key>";
+    const key_note = if (key_dup.len > 0 or preset == .ollama) "key ok" else "no key — run /login";
     cli.printStdout("  {s}Provider hot-swapped:{s} {s}{s}{s} · {s} · {s} {s}({s}){s}\n\n", .{
         md.FG_DIM, md.RESET, md.FG_HEADING, preset.asString(), md.RESET, model_dup, url_dup, md.FG_DIM, key_note, md.RESET,
     });
@@ -2773,38 +2757,687 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
     return chosen;
 }
 
-fn runProviderPicker(cli: *CliContext) !void {
-    const presets = [_]types.ProviderPreset{
-        .openrouter,
-        .opencode_go,
-        .azure_foundry,
-        .openai,
-        .ollama,
-        .custom,
-    };
-    const details = [_][]const u8{
-        "https://openrouter.ai/api/v1",
-        "https://opencode.ai/inference/go/openai/v1",
-        "Azure AI Foundry deployment",
-        "https://api.openai.com/v1",
-        "http://127.0.0.1:11434/v1",
-        "Custom OpenAI-compatible URL",
-    };
+const ALL_PROVIDER_PRESETS = [_]types.ProviderPreset{
+    .openrouter,
+    .opencode_go,
+    .azure_foundry,
+    .openai,
+    .ollama,
+    .custom,
+};
 
-    var items: [presets.len]PickerItem = undefined;
+fn providerHasKey(cli: *CliContext, user_cfg: *const config.UserConfig, home: ?[]const u8, preset: types.ProviderPreset) bool {
+    if (cli.agent.provider_config.preset == preset and cli.agent.provider_config.api_key.len > 0) return true;
+    if (cli.env) |e| {
+        if (preset.resolveApiKeyFromEnv(e).len > 0) return true;
+    }
+    if (user_cfg.getProviderConfig(preset)) |sp| {
+        if (sp.api_key) |k| if (k.len > 0) return true;
+    }
+    if (auth.loadApiKey(cli.gpa, cli.io, home, preset.asString())) |lc_val| {
+        var lc = lc_val;
+        lc.deinit(cli.gpa);
+        return true;
+    }
+    return false;
+}
+
+fn providerResolvedUrl(cli: *CliContext, user_cfg: *const config.UserConfig, preset: types.ProviderPreset) []const u8 {
+    if (user_cfg.getProviderConfig(preset)) |sp| {
+        if (sp.base_url) |u| if (u.len > 0) return u;
+    }
+    if (cli.agent.provider_config.preset == preset and cli.agent.provider_config.base_url.len > 0) {
+        return cli.agent.provider_config.base_url;
+    }
+    if (cli.env) |e| {
+        const u = preset.resolveBaseUrlFromEnv(e);
+        if (u.len > 0) return u;
+    }
+    return preset.defaultBaseUrl();
+}
+
+fn providerResolvedModel(cli: *CliContext, user_cfg: *const config.UserConfig, preset: types.ProviderPreset) []const u8 {
+    if (user_cfg.getProviderConfig(preset)) |sp| {
+        if (sp.model) |m| if (m.len > 0) return m;
+    }
+    if (cli.agent.provider_config.preset == preset and cli.agent.provider_config.model.len > 0) {
+        return cli.agent.provider_config.model;
+    }
+    if (cli.env) |e| return preset.resolveModelFromEnv(e);
+    return preset.defaultModel();
+}
+
+fn formatProviderStatusAlloc(
+    cli: *CliContext,
+    user_cfg: *const config.UserConfig,
+    home: ?[]const u8,
+    preset: types.ProviderPreset,
+) ![]u8 {
+    const has_key = providerHasKey(cli, user_cfg, home, preset);
+    const url = providerResolvedUrl(cli, user_cfg, preset);
+    const model = providerResolvedModel(cli, user_cfg, preset);
+
+    return switch (preset) {
+        .openrouter => if (has_key)
+            cli.gpa.dupe(u8, "connected · OAuth PKCE / API key")
+        else
+            cli.gpa.dupe(u8, "not logged in · OAuth PKCE"),
+        .opencode_go => if (has_key)
+            cli.gpa.dupe(u8, "connected · API key")
+        else
+            cli.gpa.dupe(u8, "not logged in · API key"),
+        .openai => if (has_key)
+            cli.gpa.dupe(u8, "connected · API key")
+        else
+            cli.gpa.dupe(u8, "not logged in · API key"),
+        .azure_foundry => blk: {
+            if (url.len > 0 and has_key) {
+                break :blk std.fmt.allocPrint(cli.gpa, "connected · {s} · {s}", .{ model, url });
+            }
+            if (url.len > 0 or has_key) {
+                break :blk cli.gpa.dupe(u8, "incomplete · needs endpoint, deployment, key");
+            }
+            break :blk cli.gpa.dupe(u8, "not configured · endpoint, deployment, version, key");
+        },
+        .ollama => std.fmt.allocPrint(cli.gpa, "local · {s} · {s}", .{ model, url }),
+        .custom => blk: {
+            const saved = user_cfg.getProviderConfig(.custom);
+            const has_saved_url = (saved != null and saved.?.base_url != null and saved.?.base_url.?.len > 0);
+            if (has_key and has_saved_url) {
+                break :blk std.fmt.allocPrint(cli.gpa, "connected · {s} · {s}", .{ model, url });
+            }
+            if (has_key) {
+                break :blk std.fmt.allocPrint(cli.gpa, "connected · {s}", .{url});
+            }
+            break :blk cli.gpa.dupe(u8, "not configured · base URL, model, API key");
+        },
+    };
+}
+
+fn promptInputCardTty(
+    cli: *CliContext,
+    title: []const u8,
+    placeholder: []const u8,
+    initial_value: []const u8,
+    secret: bool,
+    hint: []const u8,
+) ?[]u8 {
+    const fd = Io.File.stdin().handle;
+    const orig_termios = std.posix.tcgetattr(fd) catch return null;
+    var raw = orig_termios;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.iflag.ICRNL = false;
+    raw.iflag.IXON = false;
+    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
+
+    std.posix.tcsetattr(fd, .FLUSH, raw) catch return null;
+    defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(cli.gpa);
+    if (initial_value.len > 0) {
+        text.appendSlice(cli.gpa, initial_value) catch return null;
+    }
+
+    var cancelled = false;
+    var drawn_rows: usize = 0;
+    var in_paste = false;
+
+    while (true) {
+        const cols = termCols();
+        const card_w = if (cols > 4) cols - 4 else 16;
+        const max_w = if (cols > 8) cols - 8 else 12;
+
+        cli.out_mutex.lockUncancelable(cli.io);
+        var aw: Io.Writer.Allocating = .init(cli.gpa);
+        const redraw = drawn_rows > 0;
+        if (redraw) beginInlineRedraw(&aw.writer, drawn_rows) catch {};
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardTopRule(&aw.writer, title, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
+        var rows: usize = 1;
+
+        if (text.items.len == 0) {
+            if (wrapTextUtf8(cli.gpa, placeholder, max_w)) |plines_val| {
+                var plines = plines_val;
+                defer plines.deinit(cli.gpa);
+                for (plines.items, 0..) |pl, pi| {
+                    if (pi == 0) {
+                        aw.writer.print("  {s}│{s} █{s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_DIM, pl, md.RESET }) catch {};
+                    } else {
+                        aw.writer.print("  {s}│{s}  {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_DIM, pl, md.RESET }) catch {};
+                    }
+                    rows += 1;
+                }
+            } else |_| {}
+        } else {
+            var masked_buf: std.ArrayList(u8) = .empty;
+            defer masked_buf.deinit(cli.gpa);
+            const display_text: []const u8 = if (secret) blk: {
+                const count = utf8DisplayCols(text.items);
+                var m: usize = 0;
+                while (m < count) : (m += 1) masked_buf.append(cli.gpa, '*') catch break;
+                break :blk masked_buf.items;
+            } else text.items;
+
+            if (wrapTextUtf8(cli.gpa, display_text, max_w)) |tlines_val| {
+                var tlines = tlines_val;
+                defer tlines.deinit(cli.gpa);
+                for (tlines.items, 0..) |tl, ti| {
+                    if (ti + 1 == tlines.items.len) {
+                        aw.writer.print("  {s}│{s} {s}{s}{s}█\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, tl, md.RESET }) catch {};
+                    } else {
+                        aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, tl, md.RESET }) catch {};
+                    }
+                    rows += 1;
+                }
+            } else |_| {}
+        }
+
+        if (hint.len > 0) {
+            if (wrapTextUtf8(cli.gpa, hint, max_w)) |hlines_val| {
+                var hlines = hlines_val;
+                defer hlines.deinit(cli.gpa);
+                for (hlines.items) |hl| {
+                    aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_DIM, hl, md.RESET }) catch {};
+                    rows += 1;
+                }
+            } else |_| {}
+        }
+
+        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
+        writeCardBottomRule(&aw.writer, card_w) catch {};
+        aw.writer.print("{s}\n", .{md.RESET}) catch {};
+        rows += 1;
+        if (redraw) aw.writer.writeAll(sync_update_end) catch {};
+        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+        aw.deinit();
+        cli.out_mutex.unlock(cli.io);
+        drawn_rows = rows;
+
+        var b: [1]u8 = undefined;
+        const n = std.posix.read(fd, &b) catch {
+            cancelled = true;
+            break;
+        };
+        if (n == 0) {
+            cancelled = true;
+            break;
+        }
+        switch (b[0]) {
+            3 => {
+                cancelled = true;
+                break;
+            },
+            21 => { // Ctrl+U clear line
+                text.clearRetainingCapacity();
+            },
+            '\r', '\n' => {
+                if (!in_paste) break;
+            },
+            127, 8 => {
+                if (text.items.len > 0) {
+                    var prev = text.items.len - 1;
+                    while (prev > 0 and (text.items[prev] & 0xC0) == 0x80) prev -= 1;
+                    text.shrinkRetainingCapacity(prev);
+                }
+            },
+            27 => {
+                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&pfd, 25) catch 0) <= 0) {
+                    cancelled = true;
+                    break;
+                }
+                var seq: [8]u8 = undefined;
+                var slen: usize = 0;
+                while (slen < seq.len) {
+                    if ((std.posix.poll(&pfd, 10) catch 0) <= 0) break;
+                    var sb: [1]u8 = undefined;
+                    if ((std.posix.read(fd, &sb) catch 0) != 1) break;
+                    seq[slen] = sb[0];
+                    slen += 1;
+                    if (sb[0] == '~' or (sb[0] >= 0x40 and sb[0] <= 0x7e and sb[0] != '[')) break;
+                }
+                if (std.mem.eql(u8, seq[0..slen], "[200~")) {
+                    in_paste = true;
+                } else if (std.mem.eql(u8, seq[0..slen], "[201~")) {
+                    in_paste = false;
+                }
+            },
+            else => {
+                if (b[0] >= 32 and b[0] != 127) {
+                    text.append(cli.gpa, b[0]) catch {};
+                }
+            },
+        }
+    }
+
+    if (drawn_rows > 0) {
+        cli.out_mutex.lockUncancelable(cli.io);
+        defer cli.out_mutex.unlock(cli.io);
+        var cbuf: [32]u8 = undefined;
+        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
+        CliContext.writeStdoutUnlocked(clr, cli.io);
+    }
+
+    if (cancelled) return null;
+    return text.toOwnedSlice(cli.gpa) catch null;
+}
+
+fn printProviderStatusList(cli: *CliContext) !void {
+    const home = if (cli.env) |e| e.get("HOME") else null;
+    var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
+    defer user_cfg.deinit(cli.gpa);
+
+    cli.printStdout("  {s}Providers{s}\n", .{ md.BOLD ++ md.FG_HEADING, md.RESET });
+    for (ALL_PROVIDER_PRESETS) |p| {
+        const status = try formatProviderStatusAlloc(cli, &user_cfg, home, p);
+        defer cli.gpa.free(status);
+        const marker = if (cli.agent.provider_config.preset == p) "●" else " ";
+        cli.printStdout("  {s} {s}{s:<15}{s} {s}{s}{s}\n", .{
+            marker, md.FG_HEADING, p.asString(), md.RESET, md.FG_DIM, status, md.RESET,
+        });
+    }
+    cli.printStdout("\n", .{});
+}
+
+fn promptProviderSubmenu(cli: *CliContext, title: []const u8) !?types.ProviderPreset {
+    const home = if (cli.env) |e| e.get("HOME") else null;
+    var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
+    defer user_cfg.deinit(cli.gpa);
+
+    var status_strs: [ALL_PROVIDER_PRESETS.len][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (status_strs[0..initialized]) |s| cli.gpa.free(s);
+
+    var items: [ALL_PROVIDER_PRESETS.len]PickerItem = undefined;
     var initial_idx: usize = 0;
-    for (presets, 0..) |p, idx| {
+    for (ALL_PROVIDER_PRESETS, 0..) |p, idx| {
+        status_strs[idx] = try formatProviderStatusAlloc(cli, &user_cfg, home, p);
+        initialized += 1;
         const active = (cli.agent.provider_config.preset == p);
         if (active) initial_idx = idx;
         items[idx] = .{
             .label = p.asString(),
-            .detail = details[idx],
+            .detail = status_strs[idx],
             .active = active,
         };
     }
 
-    if (promptPickerCardTty(cli, "Select provider", &items, initial_idx)) |sel| {
-        try applyProviderHotSwap(cli, presets[sel], null, null, null);
+    if (promptPickerCardTty(cli, title, &items, initial_idx)) |sel| {
+        return ALL_PROVIDER_PRESETS[sel];
+    }
+    return null;
+}
+
+fn runLoginMenu(cli: *CliContext, headless: bool) !void {
+    if (try promptProviderSubmenu(cli, "Login — select provider")) |preset| {
+        try runProviderLoginFlow(cli, preset, headless);
+    }
+}
+
+fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless: bool) !void {
+    const home = if (cli.env) |e| e.get("HOME") else null;
+    var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
+    defer user_cfg.deinit(cli.gpa);
+
+    switch (preset) {
+        .openrouter => {
+            const key = auth.runOpenRouterPkceLogin(cli.gpa, cli.io, headless) catch |err| {
+                cli.printStdout("  {s}✗ OAuth PKCE login failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
+                return;
+            };
+            defer cli.gpa.free(key);
+            const key_dup = try cli.dupeCfg(key);
+            const model_dup = try cli.dupeCfg(providerResolvedModel(cli, &user_cfg, .openrouter));
+            const url_dup = try cli.dupeCfg(types.ProviderPreset.openrouter.defaultBaseUrl());
+
+            cli.agent.provider_config.preset = .openrouter;
+            cli.agent.provider_config.base_url = url_dup;
+            cli.agent.provider_config.model = model_dup;
+            cli.agent.provider_config.api_key = key_dup;
+            cli.agent.provider_config.api_version = null;
+            cli.hub.provider_config = cli.agent.provider_config;
+            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+
+            _ = auth.saveApiKey(cli.gpa, cli.io, home, "openrouter", key_dup) catch {};
+            config.saveProviderConfig(cli.gpa, cli.io, home, .openrouter, .{
+                .base_url = url_dup,
+                .model = model_dup,
+                .api_key = key_dup,
+            }, true) catch |err| {
+                cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
+            };
+            cli.printStdout("  {s}✓ Authenticated with openrouter{s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
+                md.FG_GREEN, md.RESET, md.FG_DIM, md.RESET,
+            });
+        },
+        .opencode_go, .openai => {
+            if (!cli.is_tty or cli.json_mode) {
+                cli.printStdout("  {s}Interactive TTY required to enter API key for {s}.{s}\n\n", .{ md.FG_DIM, preset.asString(), md.RESET });
+                return;
+            }
+            const title = try std.fmt.allocPrint(cli.gpa, "Login — {s} API Key", .{preset.asString()});
+            defer cli.gpa.free(title);
+            const raw_key = promptInputCardTty(
+                cli,
+                title,
+                "Paste API key",
+                "",
+                true,
+                "Enter to save · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_key);
+            const trimmed = std.mem.trim(u8, raw_key, " \t\r\n");
+            if (trimmed.len == 0) {
+                cli.printStdout("  {s}Cancelled: API key cannot be empty.{s}\n\n", .{ md.FG_DIM, md.RESET });
+                return;
+            }
+
+            const key_dup = try cli.dupeCfg(trimmed);
+            const url_dup = try cli.dupeCfg(providerResolvedUrl(cli, &user_cfg, preset));
+            const model_dup = try cli.dupeCfg(providerResolvedModel(cli, &user_cfg, preset));
+
+            cli.agent.provider_config.preset = preset;
+            cli.agent.provider_config.base_url = url_dup;
+            cli.agent.provider_config.model = model_dup;
+            cli.agent.provider_config.api_key = key_dup;
+            cli.agent.provider_config.api_version = null;
+            cli.hub.provider_config = cli.agent.provider_config;
+            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+
+            _ = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch {};
+            config.saveProviderConfig(cli.gpa, cli.io, home, preset, .{
+                .base_url = url_dup,
+                .model = model_dup,
+                .api_key = key_dup,
+            }, true) catch |err| {
+                cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
+            };
+            cli.printStdout("  {s}✓ Logged in to {s}{s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
+                md.FG_GREEN, preset.asString(), md.RESET, md.FG_DIM, md.RESET,
+            });
+        },
+        .azure_foundry => {
+            if (!cli.is_tty or cli.json_mode) {
+                cli.printStdout("  {s}Interactive TTY required to configure azure-foundry.{s}\n\n", .{ md.FG_DIM, md.RESET });
+                return;
+            }
+            const cur_url = providerResolvedUrl(cli, &user_cfg, .azure_foundry);
+            const cur_model = providerResolvedModel(cli, &user_cfg, .azure_foundry);
+            const cur_ver: []const u8 = blk: {
+                if (user_cfg.getProviderConfig(.azure_foundry)) |sp| {
+                    if (sp.api_version) |v| if (v.len > 0) break :blk v;
+                }
+                if (cli.agent.provider_config.preset == .azure_foundry) {
+                    if (cli.agent.provider_config.api_version) |v| if (v.len > 0) break :blk v;
+                }
+                if (cli.env) |e| {
+                    if (e.get("AZURE_OPENAI_API_VERSION")) |v| if (v.len > 0) break :blk v;
+                }
+                break :blk "2024-10-21";
+            };
+            const had_existing_key = providerHasKey(cli, &user_cfg, home, .azure_foundry);
+
+            const raw_url = promptInputCardTty(
+                cli,
+                "Azure AI Foundry — Endpoint URL (1/4)",
+                "https://<resource>.openai.azure.com or .../models",
+                cur_url,
+                false,
+                "Enter to continue · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_url);
+            const url_trim = std.mem.trim(u8, raw_url, " \t\r\n");
+            if (url_trim.len == 0) {
+                cli.printStdout("  {s}Cancelled: Azure endpoint URL is required.{s}\n\n", .{ md.FG_RED, md.RESET });
+                return;
+            }
+
+            const raw_model = promptInputCardTty(
+                cli,
+                "Azure AI Foundry — Deployment / Model (2/4)",
+                "e.g. gpt-4o",
+                cur_model,
+                false,
+                "Enter to continue · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_model);
+            const model_trim = std.mem.trim(u8, raw_model, " \t\r\n");
+            if (model_trim.len == 0) {
+                cli.printStdout("  {s}Cancelled: Azure deployment / model is required.{s}\n\n", .{ md.FG_RED, md.RESET });
+                return;
+            }
+
+            const raw_ver = promptInputCardTty(
+                cli,
+                "Azure AI Foundry — API Version (3/4)",
+                "e.g. 2024-10-21 (leave blank for default)",
+                cur_ver,
+                false,
+                "Enter to continue · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_ver);
+            const ver_trim = std.mem.trim(u8, raw_ver, " \t\r\n");
+
+            const key_placeholder = if (had_existing_key) "Paste new API key (or Enter to keep current)" else "Paste Azure API key";
+            const raw_key = promptInputCardTty(
+                cli,
+                "Azure AI Foundry — API Key (4/4)",
+                key_placeholder,
+                "",
+                true,
+                "Enter to save · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_key);
+            const key_trim = std.mem.trim(u8, raw_key, " \t\r\n");
+
+            var loaded_cred: ?auth.LoadedCredential = null;
+            defer if (loaded_cred) |*lc| lc.deinit(cli.gpa);
+            const final_key: []const u8 = if (key_trim.len > 0) key_trim else blk: {
+                if (user_cfg.getProviderConfig(.azure_foundry)) |sp| {
+                    if (sp.api_key) |k| if (k.len > 0) break :blk k;
+                }
+                if (cli.agent.provider_config.preset == .azure_foundry and cli.agent.provider_config.api_key.len > 0) {
+                    break :blk cli.agent.provider_config.api_key;
+                }
+                if (cli.env) |e| {
+                    const ek = types.ProviderPreset.azure_foundry.resolveApiKeyFromEnv(e);
+                    if (ek.len > 0) break :blk ek;
+                }
+                if (auth.loadApiKey(cli.gpa, cli.io, home, "azure-foundry")) |lc| {
+                    loaded_cred = lc;
+                    break :blk loaded_cred.?.key;
+                }
+                break :blk "";
+            };
+            if (final_key.len == 0) {
+                cli.printStdout("  {s}Cancelled: Azure API key is required.{s}\n\n", .{ md.FG_RED, md.RESET });
+                return;
+            }
+
+            const url_dup = try cli.dupeCfg(url_trim);
+            const model_dup = try cli.dupeCfg(model_trim);
+            const ver_dup: ?[]const u8 = if (ver_trim.len > 0) try cli.dupeCfg(ver_trim) else null;
+            const key_dup = try cli.dupeCfg(final_key);
+
+            cli.agent.provider_config.preset = .azure_foundry;
+            cli.agent.provider_config.base_url = url_dup;
+            cli.agent.provider_config.model = model_dup;
+            cli.agent.provider_config.api_version = ver_dup;
+            cli.agent.provider_config.api_key = key_dup;
+            cli.hub.provider_config = cli.agent.provider_config;
+            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+
+            _ = auth.saveApiKey(cli.gpa, cli.io, home, "azure-foundry", key_dup) catch {};
+            config.saveProviderConfig(cli.gpa, cli.io, home, .azure_foundry, .{
+                .base_url = url_dup,
+                .model = model_dup,
+                .api_version = ver_dup,
+                .api_key = key_dup,
+                .clear_api_version = (ver_dup == null),
+            }, true) catch |err| {
+                cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
+            };
+            cli.printStdout("  {s}✓ Configured azure-foundry{s} · {s} · {s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
+                md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, md.RESET,
+            });
+        },
+        .ollama => {
+            if (!cli.is_tty or cli.json_mode) {
+                cli.printStdout("  {s}Interactive TTY required to configure ollama.{s}\n\n", .{ md.FG_DIM, md.RESET });
+                return;
+            }
+            const cur_url = providerResolvedUrl(cli, &user_cfg, .ollama);
+            const cur_model = providerResolvedModel(cli, &user_cfg, .ollama);
+
+            const raw_url = promptInputCardTty(
+                cli,
+                "Ollama — Base URL (1/2)",
+                "http://127.0.0.1:11434/v1",
+                cur_url,
+                false,
+                "Enter to continue · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_url);
+            const url_trim = std.mem.trim(u8, raw_url, " \t\r\n");
+            const final_url = if (url_trim.len > 0) url_trim else types.ProviderPreset.ollama.defaultBaseUrl();
+
+            const raw_model = promptInputCardTty(
+                cli,
+                "Ollama — Model (2/2)",
+                "e.g. qwen2.5-coder:14b",
+                cur_model,
+                false,
+                "Enter to save · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_model);
+            const model_trim = std.mem.trim(u8, raw_model, " \t\r\n");
+            const final_model = if (model_trim.len > 0) model_trim else types.ProviderPreset.ollama.defaultModel();
+
+            const url_dup = try cli.dupeCfg(final_url);
+            const model_dup = try cli.dupeCfg(final_model);
+
+            cli.agent.provider_config.preset = .ollama;
+            cli.agent.provider_config.base_url = url_dup;
+            cli.agent.provider_config.model = model_dup;
+            cli.agent.provider_config.api_key = "";
+            cli.agent.provider_config.api_version = null;
+            cli.hub.provider_config = cli.agent.provider_config;
+            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+
+            config.saveProviderConfig(cli.gpa, cli.io, home, .ollama, .{
+                .base_url = url_dup,
+                .model = model_dup,
+            }, true) catch |err| {
+                cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
+            };
+            cli.printStdout("  {s}✓ Configured ollama{s} · {s} · {s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
+                md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, md.RESET,
+            });
+        },
+        .custom => {
+            if (!cli.is_tty or cli.json_mode) {
+                cli.printStdout("  {s}Interactive TTY required to configure custom provider.{s}\n\n", .{ md.FG_DIM, md.RESET });
+                return;
+            }
+            const cur_url = providerResolvedUrl(cli, &user_cfg, .custom);
+            const cur_model = providerResolvedModel(cli, &user_cfg, .custom);
+            const had_existing_key = providerHasKey(cli, &user_cfg, home, .custom);
+
+            const raw_url = promptInputCardTty(
+                cli,
+                "Custom Provider — Base URL (1/3)",
+                "https://your-endpoint/v1",
+                cur_url,
+                false,
+                "Enter to continue · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_url);
+            const url_trim = std.mem.trim(u8, raw_url, " \t\r\n");
+            if (url_trim.len == 0) {
+                cli.printStdout("  {s}Cancelled: Base URL is required.{s}\n\n", .{ md.FG_RED, md.RESET });
+                return;
+            }
+
+            const raw_model = promptInputCardTty(
+                cli,
+                "Custom Provider — Model (2/3)",
+                "e.g. gpt-4o",
+                cur_model,
+                false,
+                "Enter to continue · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_model);
+            const model_trim = std.mem.trim(u8, raw_model, " \t\r\n");
+            if (model_trim.len == 0) {
+                cli.printStdout("  {s}Cancelled: Model is required.{s}\n\n", .{ md.FG_RED, md.RESET });
+                return;
+            }
+
+            const key_placeholder = if (had_existing_key) "Paste new API key (or Enter to keep current)" else "Paste API key";
+            const raw_key = promptInputCardTty(
+                cli,
+                "Custom Provider — API Key (3/3)",
+                key_placeholder,
+                "",
+                true,
+                "Enter to save · Ctrl+U clear · Esc to cancel",
+            ) orelse return;
+            defer cli.gpa.free(raw_key);
+            const key_trim = std.mem.trim(u8, raw_key, " \t\r\n");
+
+            var loaded_cred: ?auth.LoadedCredential = null;
+            defer if (loaded_cred) |*lc| lc.deinit(cli.gpa);
+            const final_key: []const u8 = if (key_trim.len > 0) key_trim else blk: {
+                if (user_cfg.getProviderConfig(.custom)) |sp| {
+                    if (sp.api_key) |k| if (k.len > 0) break :blk k;
+                }
+                if (cli.agent.provider_config.preset == .custom and cli.agent.provider_config.api_key.len > 0) {
+                    break :blk cli.agent.provider_config.api_key;
+                }
+                if (auth.loadApiKey(cli.gpa, cli.io, home, "custom")) |lc| {
+                    loaded_cred = lc;
+                    break :blk loaded_cred.?.key;
+                }
+                break :blk "";
+            };
+
+            const url_dup = try cli.dupeCfg(url_trim);
+            const model_dup = try cli.dupeCfg(model_trim);
+            const key_dup = try cli.dupeCfg(final_key);
+
+            cli.agent.provider_config.preset = .custom;
+            cli.agent.provider_config.base_url = url_dup;
+            cli.agent.provider_config.model = model_dup;
+            cli.agent.provider_config.api_key = key_dup;
+            cli.agent.provider_config.api_version = null;
+            cli.hub.provider_config = cli.agent.provider_config;
+            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
+
+            if (key_dup.len > 0) {
+                _ = auth.saveApiKey(cli.gpa, cli.io, home, "custom", key_dup) catch {};
+            }
+            config.saveProviderConfig(cli.gpa, cli.io, home, .custom, .{
+                .base_url = url_dup,
+                .model = model_dup,
+                .api_key = if (key_dup.len > 0) key_dup else null,
+            }, true) catch |err| {
+                cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
+            };
+            cli.printStdout("  {s}✓ Configured custom provider{s} · {s} · {s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
+                md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, md.RESET,
+            });
+        },
+    }
+}
+
+fn runProviderPicker(cli: *CliContext) !void {
+    if (try promptProviderSubmenu(cli, "Select provider")) |preset| {
+        try applyProviderHotSwap(cli, preset, null, null, null);
     }
 }
 
@@ -2904,6 +3537,13 @@ test "matchingSlashCommands filters prefix and respects dismissed flag" {
 
     const with_arg = matchingSlashCommands("/model gpt-4o", false, &buf);
     try std.testing.expectEqual(@as(usize, 0), with_arg.len);
+
+    // /apikey was collapsed into /login
+    const api = matchingSlashCommands("/apikey", false, &buf);
+    try std.testing.expectEqual(@as(usize, 0), api.len);
+    const log = matchingSlashCommands("/log", false, &buf);
+    try std.testing.expectEqual(@as(usize, 1), log.len);
+    try std.testing.expectEqualStrings("/login", SLASH_COMMANDS[log[0]].name);
 }
 
 const MenuKind = enum { none, slash, file, skill };
