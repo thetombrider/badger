@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 
 pub const ApprovalMode = enum {
     smart,
@@ -91,6 +92,17 @@ pub const ApprovalPolicy = struct {
         workspace_cwd: []const u8,
         hook_requested_ask: bool,
     ) !Evaluation {
+        return self.evaluateWithIo(null, tool_name, tool_args, workspace_cwd, hook_requested_ask);
+    }
+
+    pub fn evaluateWithIo(
+        self: *const ApprovalPolicy,
+        io_opt: ?Io,
+        tool_name: []const u8,
+        tool_args: ?[]const u8,
+        workspace_cwd: []const u8,
+        hook_requested_ask: bool,
+    ) !Evaluation {
         if (hook_requested_ask) {
             return .{
                 .needs_prompt = true,
@@ -106,7 +118,7 @@ pub const ApprovalPolicy = struct {
         }
 
         if (std.mem.eql(u8, tool_name, "write_file") or std.mem.eql(u8, tool_name, "edit_file")) {
-            return self.evaluateFileWrite(tool_args, workspace_cwd);
+            return self.evaluateFileWrite(io_opt, tool_args, workspace_cwd);
         }
 
         if (std.mem.eql(u8, tool_name, "bash")) {
@@ -119,7 +131,7 @@ pub const ApprovalPolicy = struct {
         };
     }
 
-    fn evaluateFileWrite(self: *const ApprovalPolicy, tool_args: ?[]const u8, workspace_cwd: []const u8) Evaluation {
+    fn evaluateFileWrite(self: *const ApprovalPolicy, io_opt: ?Io, tool_args: ?[]const u8, workspace_cwd: []const u8) Evaluation {
         const raw = tool_args orelse return .{ .needs_prompt = true, .risk = .normal_mutating };
         var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch {
             return .{ .needs_prompt = true, .risk = .normal_mutating };
@@ -151,6 +163,24 @@ pub const ApprovalPolicy = struct {
                 .warning = "outside workspace",
                 .allow_scope = .none,
             };
+        }
+
+        if (io_opt) |io| {
+            switch (checkResolvedSymlinkTarget(self.gpa, io, target, workspace_cwd)) {
+                .ok => {},
+                .outside_workspace => return .{
+                    .needs_prompt = true,
+                    .risk = .outside_workspace,
+                    .warning = "symlink outside workspace",
+                    .allow_scope = .none,
+                },
+                .sensitive => return .{
+                    .needs_prompt = true,
+                    .risk = .dangerous,
+                    .warning = "sensitive file",
+                    .allow_scope = .none,
+                },
+            }
         }
 
         if (self.allow_workspace_edits) {
@@ -290,6 +320,33 @@ pub fn isSensitivePath(path: []const u8) bool {
         return true;
     }
     return false;
+}
+
+const ResolvedCheck = enum { ok, outside_workspace, sensitive };
+
+fn checkResolvedSymlinkTarget(gpa: std.mem.Allocator, io: Io, target: []const u8, workspace_cwd: []const u8) ResolvedCheck {
+    const ws_probe = if (workspace_cwd.len > 0) workspace_cwd else ".";
+    const real_ws = Io.Dir.cwd().realPathFileAlloc(io, ws_probe, gpa) catch return .ok;
+    defer gpa.free(real_ws);
+
+    const candidate_owned: ?[]u8 = if (target.len > 0 and target[0] != '/' and workspace_cwd.len > 0)
+        std.fmt.allocPrint(gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, workspace_cwd, "/"), target }) catch return .outside_workspace
+    else
+        null;
+    defer if (candidate_owned) |c| gpa.free(c);
+
+    var probe: []const u8 = candidate_owned orelse target;
+    while (probe.len > 0) {
+        if (Io.Dir.cwd().realPathFileAlloc(io, probe, gpa)) |real_probe| {
+            defer gpa.free(real_probe);
+            if (isSensitivePath(real_probe)) return .sensitive;
+            if (!isPathInsideWorkspace(real_probe, real_ws)) return .outside_workspace;
+            return .ok;
+        } else |_| {
+            probe = std.fs.path.dirname(probe) orelse break;
+        }
+    }
+    return .ok;
 }
 
 pub fn isPathInsideWorkspace(path: []const u8, workspace_cwd: []const u8) bool {
@@ -1001,4 +1058,29 @@ test "workspace edit policy protects sensitive and outside-workspace files" {
     try std.testing.expect(ev_env.needs_prompt);
     try std.testing.expectEqual(RiskLevel.dangerous, ev_env.risk);
     try std.testing.expect(ev_env.allow_scope == .none);
+}
+
+test "workspace edit policy blocks in-workspace symlink escaping outside workspace" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = "/tmp/badger-approval-symlink-test";
+    const ws = "/tmp/badger-approval-symlink-test/ws";
+    const outside = "/tmp/badger-approval-symlink-test/outside";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, ws);
+    try Io.Dir.cwd().createDirPath(io, outside);
+    try Io.Dir.cwd().symLink(io, outside, "/tmp/badger-approval-symlink-test/ws/escape", .{ .is_directory = true });
+
+    var policy = ApprovalPolicy.init(gpa);
+    defer policy.deinit();
+    policy.allow_workspace_edits = true;
+
+    var ev = try policy.evaluateWithIo(io, "write_file", "{\"path\":\"escape/pwn.txt\"}", ws, false);
+    defer ev.deinit(gpa);
+    try std.testing.expect(ev.needs_prompt);
+    try std.testing.expectEqual(RiskLevel.outside_workspace, ev.risk);
+    try std.testing.expect(ev.allow_scope == .none);
 }

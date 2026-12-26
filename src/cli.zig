@@ -2172,7 +2172,7 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
     if (!cli.approvals_enabled and !payload.ask_requested) return .{ .allow = true };
 
     const cwd = if (cli.hub.cwd.len > 0) cli.hub.cwd else "";
-    var eval = cli.approval_policy.evaluate(tool_name, payload.tool_args, cwd, payload.ask_requested) catch {
+    var eval = cli.approval_policy.evaluateWithIo(cli.io, tool_name, payload.tool_args, cwd, payload.ask_requested) catch {
         return .{ .allow = true };
     };
     defer eval.deinit(gpa);
