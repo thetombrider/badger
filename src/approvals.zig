@@ -265,13 +265,22 @@ pub const ApprovalPolicy = struct {
         const cleaned = stripLeadingEnvVars(segment);
         if (cleaned.len == 0) return false;
         for (self.allowed_prefixes.items) |prefix| {
-            if (std.mem.eql(u8, cleaned, prefix)) return true;
-            if (cleaned.len > prefix.len and
-                std.mem.startsWith(u8, cleaned, prefix) and
-                (cleaned[prefix.len] == ' ' or cleaned[prefix.len] == '\t'))
-            {
-                return true;
+            var pi = WordIterator.init(prefix);
+            var si = WordIterator.init(cleaned);
+            var matched_any = false;
+            var all_match = true;
+            while (pi.next()) |pw| {
+                matched_any = true;
+                const sw = si.next() orelse {
+                    all_match = false;
+                    break;
+                };
+                if (!std.mem.eql(u8, pw, sw)) {
+                    all_match = false;
+                    break;
+                }
             }
+            if (matched_any and all_match) return true;
         }
         return false;
     }
@@ -1035,6 +1044,10 @@ test "session command prefix allow matches subcommands and safe chains" {
     var ev_strict_ro = try policy.evaluate("bash", "{\"command\":\"git status\"}", "/repo", false);
     defer ev_strict_ro.deinit(gpa);
     try std.testing.expect(ev_strict_ro.needs_prompt);
+
+    var ev_spaces = try policy.evaluate("bash", "{\"command\":\"zig   build\ttest\"}", "/repo", false);
+    defer ev_spaces.deinit(gpa);
+    try std.testing.expect(!ev_spaces.needs_prompt);
 
     var ev_strict_ok = try policy.evaluate("bash", "{\"command\":\"zig build test\"}", "/repo", false);
     defer ev_strict_ok.deinit(gpa);
