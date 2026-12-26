@@ -237,7 +237,7 @@ pub const ApprovalPolicy = struct {
             };
         }
 
-        const suggested = try suggestCommandPrefix(self.gpa, command);
+        const suggested = try suggestCommandPrefixForMode(self.gpa, command, self.mode);
         return .{
             .needs_prompt = true,
             .risk = .normal_mutating,
@@ -933,6 +933,10 @@ fn isSafeReadOnlyGit(wi: *WordIterator) bool {
 /// Suggests a concise command prefix for `[a] Always allow "<prefix>"` on the approval card.
 /// Returns null if the command has unsafe shell constructs or multiple non-readonly segments.
 pub fn suggestCommandPrefix(gpa: std.mem.Allocator, cmd: []const u8) !?[]u8 {
+    return suggestCommandPrefixForMode(gpa, cmd, .smart);
+}
+
+pub fn suggestCommandPrefixForMode(gpa: std.mem.Allocator, cmd: []const u8, mode: ApprovalMode) !?[]u8 {
     if (hasUnsafeShellConstructs(cmd)) return null;
 
     var candidate: ?[]const u8 = null;
@@ -940,8 +944,8 @@ pub fn suggestCommandPrefix(gpa: std.mem.Allocator, cmd: []const u8) !?[]u8 {
     while (iter.next()) |raw_seg| {
         const trimmed = std.mem.trim(u8, raw_seg, " \t\r\n");
         if (trimmed.len == 0) continue;
-        if (isSafeReadOnlySegment(trimmed)) continue;
-        if (candidate != null) return null; // multiple distinct mutating segments
+        if (mode == .smart and isSafeReadOnlySegment(trimmed)) continue;
+        if (candidate != null) return null; // multiple distinct segments requiring approval
         candidate = trimmed;
     }
     const seg = stripLeadingEnvVars(candidate orelse return null);
@@ -1079,6 +1083,12 @@ test "session command prefix allow matches subcommands and safe chains" {
     var ev_strict_ok = try policy.evaluate("bash", "{\"command\":\"zig build test\"}", "/repo", false);
     defer ev_strict_ok.deinit(gpa);
     try std.testing.expect(!ev_strict_ok.needs_prompt);
+
+    // In strict mode, a chain with a read-only segment must not offer an ineffective single prefix
+    var ev_strict_chain = try policy.evaluate("bash", "{\"command\":\"git status && npm test\"}", "/repo", false);
+    defer ev_strict_chain.deinit(gpa);
+    try std.testing.expect(ev_strict_chain.needs_prompt);
+    try std.testing.expect(ev_strict_chain.allow_scope == .none);
 }
 
 test "workspace edit policy protects sensitive and outside-workspace files" {
