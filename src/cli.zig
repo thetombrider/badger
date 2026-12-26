@@ -1593,13 +1593,17 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                         },
                         'C' => {
                             if (cursor < buf.items.len) {
-                                cursor += 1;
+                                const seq_len = std.unicode.utf8ByteSequenceLength(buf.items[cursor]) catch 1;
+                                cursor = @min(buf.items.len, cursor + seq_len);
                                 renderInlinePrompt(cli, buf.items, cursor);
                             }
                         },
                         'D' => {
                             if (cursor > 0) {
                                 cursor -= 1;
+                                while (cursor > 0 and (buf.items[cursor] & 0xC0) == 0x80) {
+                                    cursor -= 1;
+                                }
                                 renderInlinePrompt(cli, buf.items, cursor);
                             }
                         },
@@ -1778,13 +1782,13 @@ fn layoutComposerText(gpa: std.mem.Allocator, text: []const u8, cursor_raw: usiz
             line_start = i;
             col = 0;
         }
-        if (!placed_cursor and i == cursor) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const step = if (i + seq_len <= text.len) seq_len else 1;
+        if (!placed_cursor and cursor >= i and cursor < i + step) {
             res.cur_row = res.lines.items.len;
             res.cur_col = prefix_cols + col + 1;
             placed_cursor = true;
         }
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const step = if (i + seq_len <= text.len) seq_len else 1;
         i += step;
         col += 1;
     }
@@ -3934,4 +3938,10 @@ test "layoutComposerText wraps text and tracks cursor row/col across UTF-8" {
     try std.testing.expectEqualStrings("12", lay.lines.items[1]);
     try std.testing.expectEqual(@as(usize, 1), lay.cur_row);
     try std.testing.expectEqual(@as(usize, 5), lay.cur_col);
+
+    // Mid-codepoint cursor inside 'é' (bytes 3..5) must stay on row 0 col 8 instead of jumping to end
+    var lay_mid = try layoutComposerText(gpa, "café12", 4, 4, 4);
+    defer lay_mid.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), lay_mid.cur_row);
+    try std.testing.expectEqual(@as(usize, 8), lay_mid.cur_col);
 }
