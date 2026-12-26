@@ -770,23 +770,24 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         if (it.next()) |arg| {
             if (std.ascii.eqlIgnoreCase(arg, "clear")) {
                 cli.approval_policy.clearSessionRules();
-                cli.printStdout("  {s}Cleared session approval rules.{s}\n\n", .{ md.FG_DIM, md.RESET });
+                persistPwdApprovals(cli);
+                cli.printStdout("  {s}Cleared saved approval rules for this directory.{s}\n\n", .{ md.FG_DIM, md.RESET });
                 return true;
             } else if (approvals.ApprovalMode.fromString(arg)) |mode| {
                 cli.approval_policy.mode = mode;
                 cli.approvals_enabled = (mode != .off);
-                persistGlobalSettings(cli);
+                persistPwdApprovals(cli);
             } else {
                 cli.printStdout("  {s}Usage: /approvals [smart|strict|off|clear]{s}\n\n", .{ md.FG_DIM, md.RESET });
                 return true;
             }
         }
         const st = switch (cli.approval_policy.mode) {
-            .smart => "smart (auto-allows read-only bash; prompts on edits/mutating bash with session allow; always guards destructive/outside-workspace)",
-            .strict => "strict (prompts on all bash, write_file, edit_file unless allowed for session)",
+            .smart => "smart (auto-allows read-only bash; prompts on edits/mutating bash with per-directory allow; always guards destructive/outside-workspace)",
+            .strict => "strict (prompts on all bash, write_file, edit_file unless allowed for this directory)",
             .off => "off (auto-approve unless a hook blocks or asks)",
         };
-        cli.printStdout("  {s}Tool approvals:{s} {s}\n", .{ md.FG_DIM, md.RESET, st });
+        cli.printStdout("  {s}Tool approvals (this dir):{s} {s}\n", .{ md.FG_DIM, md.RESET, st });
         if (cli.approval_policy.allow_workspace_edits or cli.approval_policy.allowed_prefixes.items.len > 0) {
             var rules_aw: Io.Writer.Allocating = .init(cli.gpa);
             defer rules_aw.deinit();
@@ -800,7 +801,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                 rules_aw.writer.print("\"{s}\"", .{p}) catch {};
                 first_rule = false;
             }
-            cli.printStdout("  {s}Session allows:{s} {s}\n", .{ md.FG_DIM, md.RESET, rules_aw.written() });
+            cli.printStdout("  {s}Saved allows (this dir):{s} {s}\n", .{ md.FG_DIM, md.RESET, rules_aw.written() });
         }
         cli.printStdout("\n", .{});
         return true;
@@ -2188,8 +2189,14 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
         .approve_once => return .{ .allow = true },
         .approve_session => {
             switch (eval.allow_scope) {
-                .workspace_edits => cli.approval_policy.allow_workspace_edits = true,
-                .command_prefix => |prefix| cli.approval_policy.addAllowedPrefix(prefix) catch {},
+                .workspace_edits => {
+                    cli.approval_policy.allow_workspace_edits = true;
+                    persistPwdApprovals(cli);
+                },
+                .command_prefix => |prefix| {
+                    cli.approval_policy.addAllowedPrefix(prefix) catch {};
+                    persistPwdApprovals(cli);
+                },
                 .none => {},
             }
             return .{ .allow = true };
@@ -2498,6 +2505,19 @@ fn matchingSlashCommands(text: []const u8, dismissed: bool, out_buf: *[SLASH_COM
     return out_buf[0..n];
 }
 
+fn persistPwdApprovals(cli: *CliContext) void {
+    const home = if (cli.env) |e| e.get("HOME") else null;
+    config.savePwdApprovals(
+        cli.gpa,
+        cli.io,
+        home,
+        cli.hub.cwd,
+        cli.approval_policy.mode.asString(),
+        cli.approval_policy.allow_workspace_edits,
+        cli.approval_policy.allowed_prefixes.items,
+    ) catch {};
+}
+
 fn persistGlobalSettings(cli: *CliContext) void {
     const home = if (cli.env) |e| e.get("HOME") else null;
     config.saveGlobalConfig(
@@ -2505,8 +2525,8 @@ fn persistGlobalSettings(cli: *CliContext) void {
         cli.io,
         home,
         cli.agent.provider_config,
-        cli.approvals_enabled,
-        cli.approval_policy.mode.asString(),
+        null,
+        null,
     ) catch {};
 }
 

@@ -376,7 +376,7 @@ fn checkResolvedPathDepth(gpa: std.mem.Allocator, io: Io, path: []const u8, real
                 else blk: {
                     const parent = std.fs.path.dirname(probe) orelse ".";
                     const real_parent = Io.Dir.cwd().realPathFileAlloc(io, parent, gpa) catch
-                        (gpa.dupe(u8, parent) catch return .outside_workspace);
+                        (gpa.dupeSentinel(u8, parent, 0) catch return .outside_workspace);
                     defer gpa.free(real_parent);
                     break :blk std.fmt.allocPrint(gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, real_parent, "/"), link_target }) catch return .outside_workspace;
                 };

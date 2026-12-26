@@ -791,6 +791,20 @@ pub fn main(init: std.process.Init) !void {
     for (user_cfg.allowed_commands.items) |cmd_prefix| {
         cli_ctx.approval_policy.addAllowedPrefix(cmd_prefix) catch {};
     }
+    var pwd_approvals = badger.config.loadPwdApprovals(gpa, io, home_dir, hub.cwd) catch badger.config.PwdApprovals{};
+    defer pwd_approvals.deinit(gpa);
+    if (pwd_approvals.approval_mode) |am| {
+        if (badger.approvals.ApprovalMode.fromString(am)) |m| {
+            cli_ctx.approval_policy.mode = m;
+            cli_ctx.approvals_enabled = (m != .off);
+        }
+    }
+    if (pwd_approvals.allow_workspace_edits) {
+        cli_ctx.approval_policy.allow_workspace_edits = true;
+    }
+    for (pwd_approvals.allowed_commands.items) |cmd_prefix| {
+        cli_ctx.approval_policy.addAllowedPrefix(cmd_prefix) catch {};
+    }
     defer cli_ctx.deinit();
 
     switch (parsed.mode) {
