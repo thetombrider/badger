@@ -78,8 +78,13 @@ pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *Use
         if (cfg.api_version) |old| gpa.free(old);
         cfg.api_version = try gpa.dupe(u8, v.string);
     };
+    const has_explicit_mode = if (obj.get("approval_mode")) |mv| (mv == .string and mv.string.len > 0) else false;
     if (obj.get("approvals")) |v| if (v == .bool) {
         cfg.approvals = v.bool;
+        if (!has_explicit_mode) {
+            if (cfg.approval_mode) |old| gpa.free(old);
+            cfg.approval_mode = try gpa.dupe(u8, if (v.bool) "smart" else "off");
+        }
     };
     if (obj.get("approval_mode")) |v| if (v == .string and v.string.len > 0) {
         if (cfg.approval_mode) |old| gpa.free(old);
@@ -554,6 +559,19 @@ test "parseConfigJson parses approval_mode and allowed_commands" {
     try std.testing.expectEqual(@as(usize, 2), cfg.allowed_commands.items.len);
     try std.testing.expectEqualStrings("zig build", cfg.allowed_commands.items[0]);
     try std.testing.expectEqualStrings("npm test", cfg.allowed_commands.items[1]);
+}
+
+test "project approvals: true overrides global approval_mode: off" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+
+    try parseConfigJson(gpa, "{\"approval_mode\":\"off\"}", &cfg);
+    try std.testing.expectEqualStrings("off", cfg.approval_mode.?);
+
+    try parseConfigJson(gpa, "{\"approvals\":true}", &cfg);
+    try std.testing.expectEqual(true, cfg.approvals.?);
+    try std.testing.expectEqualStrings("smart", cfg.approval_mode.?);
 }
 
 test "parseSkillMarkdown parses YAML frontmatter and body" {
