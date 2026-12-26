@@ -360,6 +360,9 @@ fn checkResolvedPathDepth(gpa: std.mem.Allocator, io: Io, path: []const u8, real
             if (probe.len < path.len) {
                 const suffix = path[probe.len..];
                 if (!relativePathStaysInside(suffix)) return .outside_workspace;
+                const full_dest = std.fmt.allocPrint(gpa, "{s}{s}", .{ std.mem.trimEnd(u8, real_probe, "/"), suffix }) catch return .outside_workspace;
+                defer gpa.free(full_dest);
+                if (isSensitivePath(full_dest)) return .sensitive;
             }
             return .ok;
         } else |_| {
@@ -1170,6 +1173,14 @@ test "workspace edit policy blocks in-workspace symlink escaping outside workspa
     var ev_alias = try policy.evaluateWithIo(io, "write_file", "{\"path\":\"in_alias\"}", ws, false);
     defer ev_alias.deinit(gpa);
     try std.testing.expect(!ev_alias.needs_prompt);
+
+    // Directory alias to .git/hooks must still trigger sensitive-path check for new files inside it
+    try Io.Dir.cwd().createDirPath(io, "/tmp/badger-approval-symlink-test/ws/.git/hooks");
+    try Io.Dir.cwd().symLink(io, ".git/hooks", "/tmp/badger-approval-symlink-test/ws/hooks_alias", .{ .is_directory = true });
+    var ev_hooks = try policy.evaluateWithIo(io, "write_file", "{\"path\":\"hooks_alias/pre-commit\"}", ws, false);
+    defer ev_hooks.deinit(gpa);
+    try std.testing.expect(ev_hooks.needs_prompt);
+    try std.testing.expectEqual(RiskLevel.dangerous, ev_hooks.risk);
 
     // Root directory "/" is a valid workspace root for containment checks
     try std.testing.expect(isPathInsideWorkspace("/tmp/foo.txt", "/"));
