@@ -854,12 +854,18 @@ fn isSafeReadOnlyGit(wi: *WordIterator) bool {
     };
     for (readonly_git_subs) |r| {
         if (std.mem.eql(u8, sc, r)) {
-            while (wi.next()) |arg| {
-                if (std.mem.eql(u8, arg, "--output") or
-                    std.mem.startsWith(u8, arg, "--output=") or
-                    std.mem.eql(u8, arg, "--ext-diff"))
-                {
-                    return false;
+            const checks_diff_flags = std.mem.eql(u8, sc, "diff") or
+                std.mem.eql(u8, sc, "log") or
+                std.mem.eql(u8, sc, "show");
+            if (checks_diff_flags) {
+                while (wi.next()) |arg| {
+                    if (std.mem.eql(u8, arg, "--")) break;
+                    if (std.mem.eql(u8, arg, "--output") or
+                        std.mem.startsWith(u8, arg, "--output=") or
+                        std.mem.eql(u8, arg, "--ext-diff"))
+                    {
+                        return false;
+                    }
                 }
             }
             return true;
