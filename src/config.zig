@@ -117,6 +117,10 @@ pub fn saveGlobalConfig(
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
     defer gpa.free(cfg_path);
 
+    var existing: UserConfig = .{};
+    defer existing.deinit(gpa);
+    mergeConfigFile(gpa, io, cfg_path, &existing);
+
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
 
@@ -145,6 +149,14 @@ pub fn saveGlobalConfig(
             try jw.objectField("approval_mode");
             try jw.write(am);
         }
+    }
+    if (existing.allowed_commands.items.len > 0) {
+        try jw.objectField("allowed_commands");
+        try jw.beginArray();
+        for (existing.allowed_commands.items) |cmd| {
+            try jw.write(cmd);
+        }
+        try jw.endArray();
     }
     try jw.endObject();
     try aw.writer.writeByte('\n');
@@ -572,6 +584,37 @@ test "project approvals: true overrides global approval_mode: off" {
     try parseConfigJson(gpa, "{\"approvals\":true}", &cfg);
     try std.testing.expectEqual(true, cfg.approvals.?);
     try std.testing.expectEqualStrings("smart", cfg.approval_mode.?);
+}
+
+test "saveGlobalConfig preserves existing allowed_commands" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fake_home = "/tmp/badger-config-save-test";
+    Io.Dir.cwd().deleteTree(io, fake_home) catch {};
+    defer Io.Dir.cwd().deleteTree(io, fake_home) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, "/tmp/badger-config-save-test/.badger");
+    {
+        var f = try Io.Dir.cwd().createFile(io, "/tmp/badger-config-save-test/.badger/config.json", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"allowed_commands\":[\"zig build\",\"npm test\"]}\n");
+    }
+
+    const pcfg = types.ProviderConfig{
+        .preset = .anthropic,
+        .base_url = "https://api.anthropic.com",
+        .model = "claude-sonnet-4-6",
+        .api_key = "",
+    };
+    try saveGlobalConfig(gpa, io, fake_home, pcfg, true, "smart");
+
+    var reloaded: UserConfig = .{};
+    defer reloaded.deinit(gpa);
+    mergeConfigFile(gpa, io, "/tmp/badger-config-save-test/.badger/config.json", &reloaded);
+    try std.testing.expectEqual(@as(usize, 2), reloaded.allowed_commands.items.len);
+    try std.testing.expectEqualStrings("zig build", reloaded.allowed_commands.items[0]);
+    try std.testing.expectEqualStrings("npm test", reloaded.allowed_commands.items[1]);
 }
 
 test "parseSkillMarkdown parses YAML frontmatter and body" {
