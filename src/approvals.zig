@@ -1045,7 +1045,7 @@ test "session command prefix allow matches subcommands and safe chains" {
     defer ev_strict_ro.deinit(gpa);
     try std.testing.expect(ev_strict_ro.needs_prompt);
 
-    var ev_spaces = try policy.evaluate("bash", "{\"command\":\"zig   build\ttest\"}", "/repo", false);
+    var ev_spaces = try policy.evaluate("bash", "{\"command\":\"zig   build\\ttest\"}", "/repo", false);
     defer ev_spaces.deinit(gpa);
     try std.testing.expect(!ev_spaces.needs_prompt);
 

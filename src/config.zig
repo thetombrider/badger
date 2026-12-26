@@ -602,9 +602,9 @@ test "saveGlobalConfig preserves existing allowed_commands" {
     }
 
     const pcfg = types.ProviderConfig{
-        .preset = .anthropic,
-        .base_url = "https://api.anthropic.com",
-        .model = "claude-sonnet-4-6",
+        .preset = .openrouter,
+        .base_url = "https://openrouter.ai/api/v1",
+        .model = "anthropic/claude-sonnet-4.6",
         .api_key = "",
     };
     try saveGlobalConfig(gpa, io, fake_home, pcfg, true, "smart");
