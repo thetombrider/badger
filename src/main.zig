@@ -779,7 +779,32 @@ pub fn main(init: std.process.Init) !void {
     cli_ctx.env = env;
     cli_ctx.requested_skills = parsed.skillsSlice();
     cli_ctx.base_system_prompt = base_system_prompt orelse parsed.system_prompt;
-    if (user_cfg.approvals) |ap| cli_ctx.approvals_enabled = ap;
+    if (user_cfg.approval_mode) |am| {
+        if (badger.approvals.ApprovalMode.fromString(am)) |m| {
+            cli_ctx.approval_policy.mode = m;
+            cli_ctx.approvals_enabled = (m != .off);
+        }
+    } else if (user_cfg.approvals) |ap| {
+        cli_ctx.approvals_enabled = ap;
+        cli_ctx.approval_policy.mode = if (ap) .smart else .off;
+    }
+    for (user_cfg.allowed_commands.items) |cmd_prefix| {
+        cli_ctx.approval_policy.addAllowedPrefix(cmd_prefix) catch {};
+    }
+    var pwd_approvals = badger.config.loadPwdApprovals(gpa, io, home_dir, hub.cwd) catch badger.config.PwdApprovals{};
+    defer pwd_approvals.deinit(gpa);
+    if (pwd_approvals.approval_mode) |am| {
+        if (badger.approvals.ApprovalMode.fromString(am)) |m| {
+            cli_ctx.approval_policy.mode = m;
+            cli_ctx.approvals_enabled = (m != .off);
+        }
+    }
+    if (pwd_approvals.allow_workspace_edits) {
+        cli_ctx.approval_policy.allow_workspace_edits = true;
+    }
+    for (pwd_approvals.allowed_commands.items) |cmd_prefix| {
+        cli_ctx.approval_policy.addAllowedPrefix(cmd_prefix) catch {};
+    }
     defer cli_ctx.deinit();
 
     switch (parsed.mode) {

@@ -8,12 +8,17 @@ pub const UserConfig = struct {
     model: ?[]u8 = null,
     api_version: ?[]u8 = null,
     approvals: ?bool = null,
+    approval_mode: ?[]u8 = null,
+    allowed_commands: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *UserConfig, gpa: std.mem.Allocator) void {
         if (self.provider) |v| gpa.free(v);
         if (self.base_url) |v| gpa.free(v);
         if (self.model) |v| gpa.free(v);
         if (self.api_version) |v| gpa.free(v);
+        if (self.approval_mode) |v| gpa.free(v);
+        for (self.allowed_commands.items) |c| gpa.free(c);
+        self.allowed_commands.deinit(gpa);
         self.* = .{};
     }
 };
@@ -73,8 +78,24 @@ pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *Use
         if (cfg.api_version) |old| gpa.free(old);
         cfg.api_version = try gpa.dupe(u8, v.string);
     };
+    const has_explicit_mode = if (obj.get("approval_mode")) |mv| (mv == .string and mv.string.len > 0) else false;
     if (obj.get("approvals")) |v| if (v == .bool) {
         cfg.approvals = v.bool;
+        if (!has_explicit_mode) {
+            if (cfg.approval_mode) |old| gpa.free(old);
+            cfg.approval_mode = try gpa.dupe(u8, if (v.bool) "smart" else "off");
+        }
+    };
+    if (obj.get("approval_mode")) |v| if (v == .string and v.string.len > 0) {
+        if (cfg.approval_mode) |old| gpa.free(old);
+        cfg.approval_mode = try gpa.dupe(u8, v.string);
+    };
+    if (obj.get("allowed_commands")) |v| if (v == .array) {
+        for (v.array.items) |item| {
+            if (item == .string and item.string.len > 0) {
+                try cfg.allowed_commands.append(gpa, try gpa.dupe(u8, item.string));
+            }
+        }
     };
 }
 
@@ -85,7 +106,8 @@ pub fn saveGlobalConfig(
     io: Io,
     home_dir: ?[]const u8,
     provider_cfg: types.ProviderConfig,
-    approvals: bool,
+    approvals: ?bool,
+    approval_mode: ?[]const u8,
 ) !void {
     const home = home_dir orelse return;
     const dir_path = try std.fmt.allocPrint(gpa, "{s}/.badger", .{home});
@@ -94,6 +116,10 @@ pub fn saveGlobalConfig(
 
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
     defer gpa.free(cfg_path);
+
+    var existing: UserConfig = .{};
+    defer existing.deinit(gpa);
+    mergeConfigFile(gpa, io, cfg_path, &existing);
 
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -116,14 +142,236 @@ pub fn saveGlobalConfig(
             try jw.write(av);
         }
     }
-    try jw.objectField("approvals");
-    try jw.write(approvals);
+    if (approvals orelse existing.approvals) |ap| {
+        try jw.objectField("approvals");
+        try jw.write(ap);
+    }
+    if (approval_mode orelse existing.approval_mode) |am| {
+        if (am.len > 0) {
+            try jw.objectField("approval_mode");
+            try jw.write(am);
+        }
+    }
+    if (existing.allowed_commands.items.len > 0) {
+        try jw.objectField("allowed_commands");
+        try jw.beginArray();
+        for (existing.allowed_commands.items) |cmd| {
+            try jw.write(cmd);
+        }
+        try jw.endArray();
+    }
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
     var file = try Io.Dir.cwd().createFile(io, cfg_path, .{ .truncate = true });
     defer file.close(io);
     try file.writeStreamingAll(io, aw.written());
+}
+
+pub const PwdApprovals = struct {
+    approval_mode: ?[]u8 = null,
+    allow_workspace_edits: bool = false,
+    allowed_commands: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *PwdApprovals, gpa: std.mem.Allocator) void {
+        if (self.approval_mode) |v| gpa.free(v);
+        for (self.allowed_commands.items) |cmd| gpa.free(cmd);
+        self.allowed_commands.deinit(gpa);
+    }
+};
+
+fn resolvePwdKey(gpa: std.mem.Allocator, io: Io, cwd: []const u8) ![:0]u8 {
+    const probe = if (cwd.len > 0) cwd else ".";
+    return Io.Dir.cwd().realPathFileAlloc(io, probe, gpa) catch gpa.dupeSentinel(u8, probe, 0);
+}
+
+const MAX_APPROVALS_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Loads saved approval rules for the current workspace directory (`pwd`) from `~/.badger/approvals.json`.
+pub fn loadPwdApprovals(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8, cwd: []const u8) !PwdApprovals {
+    var out: PwdApprovals = .{};
+    errdefer out.deinit(gpa);
+
+    const home = home_dir orelse return out;
+    const path = try std.fmt.allocPrint(gpa, "{s}/.badger/approvals.json", .{home});
+    defer gpa.free(path);
+
+    const content = readFileAlloc(gpa, io, path, MAX_APPROVALS_FILE_BYTES) catch return out;
+    defer gpa.free(content);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, content, .{}) catch return out;
+    defer parsed.deinit();
+    if (parsed.value != .object) return out;
+
+    const key = try resolvePwdKey(gpa, io, cwd);
+    defer gpa.free(key);
+
+    const entry = parsed.value.object.get(key) orelse return out;
+    if (entry != .object) return out;
+    const obj = entry.object;
+
+    if (obj.get("approval_mode")) |v| if (v == .string and v.string.len > 0) {
+        out.approval_mode = try gpa.dupe(u8, v.string);
+    };
+    if (obj.get("allow_workspace_edits")) |v| if (v == .bool) {
+        out.allow_workspace_edits = v.bool;
+    };
+    if (obj.get("allowed_commands")) |v| if (v == .array) {
+        for (v.array.items) |item| {
+            if (item == .string and item.string.len > 0) {
+                try out.allowed_commands.append(gpa, try gpa.dupe(u8, item.string));
+            }
+        }
+    };
+
+    return out;
+}
+
+pub const PwdApprovalUpdate = struct {
+    set_mode: ?[]const u8 = null,
+    set_workspace_edits: ?bool = null,
+    add_command: ?[]const u8 = null,
+    clear_rules: bool = false,
+};
+
+/// Applies a targeted read-modify-write update to `cwd`'s entry in `~/.badger/approvals.json`.
+/// Preserves entries for all other directories, merges existing commands for `cwd` (so parallel
+/// sessions do not clobber each other), and only writes `approval_mode` when explicitly set.
+pub fn updatePwdApprovals(
+    gpa: std.mem.Allocator,
+    io: Io,
+    home_dir: ?[]const u8,
+    cwd: []const u8,
+    upd: PwdApprovalUpdate,
+) !void {
+    const home = home_dir orelse return;
+    const dir_path = try std.fmt.allocPrint(gpa, "{s}/.badger", .{home});
+    defer gpa.free(dir_path);
+    try Io.Dir.cwd().createDirPath(io, dir_path);
+
+    const path = try std.fmt.allocPrint(gpa, "{s}/.badger/approvals.json", .{home});
+    defer gpa.free(path);
+
+    const key = try resolvePwdKey(gpa, io, cwd);
+    defer gpa.free(key);
+
+    const existing_bytes: ?[]u8 = readFileAlloc(gpa, io, path, MAX_APPROVALS_FILE_BYTES) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (existing_bytes) |b| gpa.free(b);
+
+    var existing_parsed: ?std.json.Parsed(std.json.Value) = if (existing_bytes) |b| blk: {
+        const trimmed = std.mem.trim(u8, b, " \t\r\n");
+        if (trimmed.len == 0) break :blk null;
+        break :blk try std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{});
+    } else null;
+    defer if (existing_parsed) |*p| p.deinit();
+    if (existing_parsed) |ep| {
+        if (ep.value != .object) return error.InvalidApprovalsFile;
+    }
+
+    var current: PwdApprovals = .{};
+    defer current.deinit(gpa);
+    if (existing_parsed) |ep| {
+        if (ep.value.object.get(key)) |entry| {
+            if (entry == .object) {
+                const obj = entry.object;
+                if (obj.get("approval_mode")) |v| if (v == .string and v.string.len > 0) {
+                    current.approval_mode = try gpa.dupe(u8, v.string);
+                };
+                if (obj.get("allow_workspace_edits")) |v| if (v == .bool) {
+                    current.allow_workspace_edits = v.bool;
+                };
+                if (obj.get("allowed_commands")) |v| if (v == .array) {
+                    for (v.array.items) |item| {
+                        if (item == .string and item.string.len > 0) {
+                            try current.allowed_commands.append(gpa, try gpa.dupe(u8, item.string));
+                        }
+                    }
+                };
+            }
+        }
+    }
+
+    if (upd.clear_rules) {
+        current.allow_workspace_edits = false;
+        for (current.allowed_commands.items) |cmd| gpa.free(cmd);
+        current.allowed_commands.clearRetainingCapacity();
+    }
+    if (upd.set_mode) |m| {
+        const new_mode: ?[]u8 = if (m.len > 0) try gpa.dupe(u8, m) else null;
+        if (current.approval_mode) |old| gpa.free(old);
+        current.approval_mode = new_mode;
+    }
+    if (upd.set_workspace_edits) |we| {
+        current.allow_workspace_edits = we;
+    }
+    if (upd.add_command) |cmd_raw| {
+        const trimmed = std.mem.trim(u8, cmd_raw, " \t");
+        if (trimmed.len > 0) {
+            var exists = false;
+            for (current.allowed_commands.items) |existing_cmd| {
+                if (std.mem.eql(u8, existing_cmd, trimmed)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                try current.allowed_commands.append(gpa, try gpa.dupe(u8, trimmed));
+            }
+        }
+    }
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+
+    var jw: std.json.Stringify = .{ .writer = &aw.writer, .options = .{ .whitespace = .indent_2 } };
+    try jw.beginObject();
+
+    if (existing_parsed) |ep| {
+        var it = ep.value.object.iterator();
+        while (it.next()) |kv| {
+            if (std.mem.eql(u8, kv.key_ptr.*, key)) continue;
+            try jw.objectField(kv.key_ptr.*);
+            try jw.write(kv.value_ptr.*);
+        }
+    }
+
+    const has_mode = if (current.approval_mode) |am| am.len > 0 else false;
+    if (has_mode or current.allow_workspace_edits or current.allowed_commands.items.len > 0) {
+        try jw.objectField(key);
+        try jw.beginObject();
+        if (current.approval_mode) |am| {
+            if (am.len > 0) {
+                try jw.objectField("approval_mode");
+                try jw.write(am);
+            }
+        }
+        try jw.objectField("allow_workspace_edits");
+        try jw.write(current.allow_workspace_edits);
+        if (current.allowed_commands.items.len > 0) {
+            try jw.objectField("allowed_commands");
+            try jw.beginArray();
+            for (current.allowed_commands.items) |cmd| {
+                if (cmd.len > 0) try jw.write(cmd);
+            }
+            try jw.endArray();
+        }
+        try jw.endObject();
+    }
+
+    try jw.endObject();
+    try aw.writer.writeByte('\n');
+
+    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
+    defer gpa.free(tmp_path);
+    {
+        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, aw.written());
+    }
+    try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
 }
 
 /// Auto-loads `~/.badger/AGENTS.md`, `AGENTS.md`, and `BADGER.md` into a combined prompt appendix.
@@ -516,6 +764,121 @@ test "parseConfigJson parses provider, model, base_url, approvals" {
     try std.testing.expectEqualStrings("kimi-k2.5", cfg.model.?);
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1", cfg.base_url.?);
     try std.testing.expectEqual(false, cfg.approvals.?);
+}
+
+test "parseConfigJson parses approval_mode and allowed_commands" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+
+    try parseConfigJson(gpa,
+        \\{"approval_mode":"smart","allowed_commands":["zig build","npm test"]}
+    , &cfg);
+
+    try std.testing.expectEqualStrings("smart", cfg.approval_mode.?);
+    try std.testing.expectEqual(@as(usize, 2), cfg.allowed_commands.items.len);
+    try std.testing.expectEqualStrings("zig build", cfg.allowed_commands.items[0]);
+    try std.testing.expectEqualStrings("npm test", cfg.allowed_commands.items[1]);
+}
+
+test "project approvals: true overrides global approval_mode: off" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+
+    try parseConfigJson(gpa, "{\"approval_mode\":\"off\"}", &cfg);
+    try std.testing.expectEqualStrings("off", cfg.approval_mode.?);
+
+    try parseConfigJson(gpa, "{\"approvals\":true}", &cfg);
+    try std.testing.expectEqual(true, cfg.approvals.?);
+    try std.testing.expectEqualStrings("smart", cfg.approval_mode.?);
+}
+
+test "saveGlobalConfig preserves existing allowed_commands" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fake_home = "/tmp/badger-config-save-test";
+    Io.Dir.cwd().deleteTree(io, fake_home) catch {};
+    defer Io.Dir.cwd().deleteTree(io, fake_home) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, "/tmp/badger-config-save-test/.badger");
+    {
+        var f = try Io.Dir.cwd().createFile(io, "/tmp/badger-config-save-test/.badger/config.json", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"allowed_commands\":[\"zig build\",\"npm test\"]}\n");
+    }
+
+    const pcfg = types.ProviderConfig{
+        .preset = .openrouter,
+        .base_url = "https://openrouter.ai/api/v1",
+        .model = "anthropic/claude-sonnet-4.6",
+        .api_key = "",
+    };
+    try saveGlobalConfig(gpa, io, fake_home, pcfg, true, "smart");
+
+    var reloaded: UserConfig = .{};
+    defer reloaded.deinit(gpa);
+    mergeConfigFile(gpa, io, "/tmp/badger-config-save-test/.badger/config.json", &reloaded);
+    try std.testing.expectEqual(@as(usize, 2), reloaded.allowed_commands.items.len);
+    try std.testing.expectEqualStrings("zig build", reloaded.allowed_commands.items[0]);
+    try std.testing.expectEqualStrings("npm test", reloaded.allowed_commands.items[1]);
+}
+
+test "updatePwdApprovals and loadPwdApprovals isolate rules per workspace directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = "/tmp/badger-pwd-approvals-test";
+    const fake_home = "/tmp/badger-pwd-approvals-test/home";
+    const dir_a = "/tmp/badger-pwd-approvals-test/proj-a";
+    const dir_b = "/tmp/badger-pwd-approvals-test/proj-b";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, fake_home);
+    try Io.Dir.cwd().createDirPath(io, dir_a);
+    try Io.Dir.cwd().createDirPath(io, dir_b);
+    try Io.Dir.cwd().symLink(io, dir_a, "/tmp/badger-pwd-approvals-test/proj-a-link", .{ .is_directory = true });
+
+    // Adding a command prefix or workspace edit merges without freezing approval_mode
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .add_command = "zig build" });
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .add_command = "npm test" });
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .set_workspace_edits = true });
+
+    try updatePwdApprovals(gpa, io, fake_home, dir_b, .{ .set_mode = "strict" });
+    try updatePwdApprovals(gpa, io, fake_home, dir_b, .{ .add_command = "cargo test" });
+
+    // Loading via symlink alias of proj-a resolves to the same canonical pwd entry
+    var loaded_a = try loadPwdApprovals(gpa, io, fake_home, "/tmp/badger-pwd-approvals-test/proj-a-link");
+    defer loaded_a.deinit(gpa);
+    try std.testing.expect(loaded_a.approval_mode == null);
+    try std.testing.expect(loaded_a.allow_workspace_edits);
+    try std.testing.expectEqual(@as(usize, 2), loaded_a.allowed_commands.items.len);
+    try std.testing.expectEqualStrings("zig build", loaded_a.allowed_commands.items[0]);
+    try std.testing.expectEqualStrings("npm test", loaded_a.allowed_commands.items[1]);
+
+    // proj-b has its own independent rules and explicit mode
+    var loaded_b = try loadPwdApprovals(gpa, io, fake_home, dir_b);
+    defer loaded_b.deinit(gpa);
+    try std.testing.expectEqualStrings("strict", loaded_b.approval_mode.?);
+    try std.testing.expect(!loaded_b.allow_workspace_edits);
+    try std.testing.expectEqual(@as(usize, 1), loaded_b.allowed_commands.items.len);
+    try std.testing.expectEqualStrings("cargo test", loaded_b.allowed_commands.items[0]);
+
+    // Clearing proj-a preserves proj-b and leaves approval_mode unset
+    try updatePwdApprovals(gpa, io, fake_home, dir_a, .{ .clear_rules = true });
+    var cleared_a = try loadPwdApprovals(gpa, io, fake_home, dir_a);
+    defer cleared_a.deinit(gpa);
+    try std.testing.expect(cleared_a.approval_mode == null);
+    try std.testing.expect(!cleared_a.allow_workspace_edits);
+    try std.testing.expectEqual(@as(usize, 0), cleared_a.allowed_commands.items.len);
+
+    var still_b = try loadPwdApprovals(gpa, io, fake_home, dir_b);
+    defer still_b.deinit(gpa);
+    try std.testing.expectEqualStrings("strict", still_b.approval_mode.?);
+    try std.testing.expectEqual(@as(usize, 1), still_b.allowed_commands.items.len);
+    try std.testing.expectEqualStrings("cargo test", still_b.allowed_commands.items[0]);
 }
 
 test "parseSkillMarkdown parses YAML frontmatter and body" {
