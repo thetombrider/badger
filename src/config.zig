@@ -364,9 +364,14 @@ pub fn updatePwdApprovals(
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
-    var file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, aw.written());
+    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
+    defer gpa.free(tmp_path);
+    {
+        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, aw.written());
+    }
+    try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
 }
 
 /// Auto-loads `~/.badger/AGENTS.md`, `AGENTS.md`, and `BADGER.md` into a combined prompt appendix.
