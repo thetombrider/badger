@@ -185,6 +185,8 @@ fn resolvePwdKey(gpa: std.mem.Allocator, io: Io, cwd: []const u8) ![:0]u8 {
     return Io.Dir.cwd().realPathFileAlloc(io, probe, gpa) catch gpa.dupeSentinel(u8, probe, 0);
 }
 
+const MAX_APPROVALS_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Loads saved approval rules for the current workspace directory (`pwd`) from `~/.badger/approvals.json`.
 pub fn loadPwdApprovals(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8, cwd: []const u8) !PwdApprovals {
     var out: PwdApprovals = .{};
@@ -194,7 +196,7 @@ pub fn loadPwdApprovals(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8, c
     const path = try std.fmt.allocPrint(gpa, "{s}/.badger/approvals.json", .{home});
     defer gpa.free(path);
 
-    const content = readFileAlloc(gpa, io, path, 256 * 1024) catch return out;
+    const content = readFileAlloc(gpa, io, path, MAX_APPROVALS_FILE_BYTES) catch return out;
     defer gpa.free(content);
 
     var parsed = std.json.parseFromSlice(std.json.Value, gpa, content, .{}) catch return out;
@@ -247,14 +249,21 @@ pub fn savePwdApprovals(
     const key = try resolvePwdKey(gpa, io, cwd);
     defer gpa.free(key);
 
-    const existing_bytes = readFileAlloc(gpa, io, path, 256 * 1024) catch null;
+    const existing_bytes: ?[]u8 = readFileAlloc(gpa, io, path, MAX_APPROVALS_FILE_BYTES) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
     defer if (existing_bytes) |b| gpa.free(b);
 
-    var existing_parsed: ?std.json.Parsed(std.json.Value) = if (existing_bytes) |b|
-        std.json.parseFromSlice(std.json.Value, gpa, b, .{}) catch null
-    else
-        null;
+    var existing_parsed: ?std.json.Parsed(std.json.Value) = if (existing_bytes) |b| blk: {
+        const trimmed = std.mem.trim(u8, b, " \t\r\n");
+        if (trimmed.len == 0) break :blk null;
+        break :blk try std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{});
+    } else null;
     defer if (existing_parsed) |*p| p.deinit();
+    if (existing_parsed) |ep| {
+        if (ep.value != .object) return error.InvalidApprovalsFile;
+    }
 
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
