@@ -104,6 +104,15 @@ pub const Agent = struct {
     }
 
     pub fn runTurn(self: *Agent, user_input: []const u8, callbacks: AgentCallbacks) ![]u8 {
+        return self.runTurnWithImages(user_input, &.{}, callbacks);
+    }
+
+    pub fn runTurnWithImages(
+        self: *Agent,
+        user_input: []const u8,
+        images: []const types.ImageAttachment,
+        callbacks: AgentCallbacks,
+    ) ![]u8 {
         var pre_dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
             .event = .pre_turn,
             .agent_name = self.name,
@@ -114,9 +123,29 @@ pub const Agent = struct {
             return self.gpa.dupe(u8, pre_dec.reason orelse "Turn blocked by pre_turn hook");
         }
 
+        var cloned_images: []types.ImageAttachment = &.{};
+        if (images.len > 0) {
+            const buf = try self.gpa.alloc(types.ImageAttachment, images.len);
+            var n_cloned: usize = 0;
+            errdefer {
+                for (buf[0..n_cloned]) |*img| img.deinit(self.gpa);
+                self.gpa.free(buf);
+            }
+            for (images, 0..) |img, i| {
+                buf[i] = try img.clone(self.gpa);
+                n_cloned += 1;
+            }
+            cloned_images = buf;
+        }
+        errdefer if (cloned_images.len > 0) {
+            for (cloned_images) |*img| img.deinit(self.gpa);
+            self.gpa.free(cloned_images);
+        };
+
         const user_msg: types.Message = .{
             .role = .user,
             .content = try self.gpa.dupe(u8, user_input),
+            .images = cloned_images,
         };
         try self.messages.append(self.gpa, user_msg);
         if (self.session_id) |sid| {

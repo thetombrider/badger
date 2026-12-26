@@ -6,13 +6,11 @@ pub const ProviderSavedConfig = struct {
     base_url: ?[]u8 = null,
     model: ?[]u8 = null,
     api_version: ?[]u8 = null,
-    api_key: ?[]u8 = null,
 
     pub fn deinit(self: *ProviderSavedConfig, gpa: std.mem.Allocator) void {
         if (self.base_url) |v| gpa.free(v);
         if (self.model) |v| gpa.free(v);
         if (self.api_version) |v| gpa.free(v);
-        if (self.api_key) |v| gpa.free(v);
         self.* = .{};
     }
 };
@@ -21,7 +19,6 @@ pub const ProviderConfigUpdate = struct {
     base_url: ?[]const u8 = null,
     model: ?[]const u8 = null,
     api_version: ?[]const u8 = null,
-    api_key: ?[]const u8 = null,
     clear_api_version: bool = false,
 };
 
@@ -71,7 +68,7 @@ pub const SkillEntry = struct {
     }
 };
 
-pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) UserConfig {
+pub fn loadGlobalUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) UserConfig {
     var cfg: UserConfig = .{};
     if (home_dir) |home| {
         const global_path = std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home}) catch null;
@@ -80,6 +77,11 @@ pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) Use
             mergeConfigFile(gpa, io, gp, &cfg);
         }
     }
+    return cfg;
+}
+
+pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) UserConfig {
+    var cfg = loadGlobalUserConfig(gpa, io, home_dir);
     mergeConfigFile(gpa, io, ".badger/config.json", &cfg);
     return cfg;
 }
@@ -136,33 +138,32 @@ pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *Use
         while (it.next()) |entry| {
             if (entry.value_ptr.* != .object) continue;
             const p_obj = entry.value_ptr.*.object;
-            const gop = try cfg.providers.getOrPut(gpa, entry.key_ptr.*);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try gpa.dupe(u8, entry.key_ptr.*);
-                gop.value_ptr.* = .{};
-            }
+            const pc = try getOrInsertProviderEntry(gpa, &cfg.providers, entry.key_ptr.*);
             if (p_obj.get("base_url")) |v| if (v == .string and v.string.len > 0) {
-                const dup = try gpa.dupe(u8, v.string);
-                if (gop.value_ptr.base_url) |old| gpa.free(old);
-                gop.value_ptr.base_url = dup;
+                try replaceOptString(gpa, &pc.base_url, v.string);
             };
             if (p_obj.get("model")) |v| if (v == .string and v.string.len > 0) {
-                const dup = try gpa.dupe(u8, v.string);
-                if (gop.value_ptr.model) |old| gpa.free(old);
-                gop.value_ptr.model = dup;
+                try replaceOptString(gpa, &pc.model, v.string);
             };
             if (p_obj.get("api_version")) |v| if (v == .string and v.string.len > 0) {
-                const dup = try gpa.dupe(u8, v.string);
-                if (gop.value_ptr.api_version) |old| gpa.free(old);
-                gop.value_ptr.api_version = dup;
-            };
-            if (p_obj.get("api_key")) |v| if (v == .string and v.string.len > 0) {
-                const dup = try gpa.dupe(u8, v.string);
-                if (gop.value_ptr.api_key) |old| gpa.free(old);
-                gop.value_ptr.api_key = dup;
+                try replaceOptString(gpa, &pc.api_version, v.string);
             };
         }
     };
+}
+
+var atomic_tmp_seq: std.atomic.Value(u64) = .init(0);
+
+fn getOrInsertProviderEntry(
+    gpa: std.mem.Allocator,
+    map: *std.StringHashMapUnmanaged(ProviderSavedConfig),
+    key: []const u8,
+) !*ProviderSavedConfig {
+    if (map.getPtr(key)) |existing| return existing;
+    const key_dup = try gpa.dupe(u8, key);
+    errdefer gpa.free(key_dup);
+    try map.put(gpa, key_dup, .{});
+    return map.getPtr(key_dup).?;
 }
 
 fn replaceOptString(gpa: std.mem.Allocator, slot: *?[]u8, value: []const u8) !void {
@@ -217,8 +218,7 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
             const pc = entry.value_ptr.*;
             const has_any = (pc.base_url != null and pc.base_url.?.len > 0) or
                 (pc.model != null and pc.model.?.len > 0) or
-                (pc.api_version != null and pc.api_version.?.len > 0) or
-                (pc.api_key != null and pc.api_key.?.len > 0);
+                (pc.api_version != null and pc.api_version.?.len > 0);
             if (!has_any) continue;
             try jw.objectField(entry.key_ptr.*);
             try jw.beginObject();
@@ -234,10 +234,6 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
                 try jw.objectField("api_version");
                 try jw.write(av);
             };
-            if (pc.api_key) |k| if (k.len > 0) {
-                try jw.objectField("api_key");
-                try jw.write(k);
-            };
             try jw.endObject();
         }
         try jw.endObject();
@@ -245,8 +241,11 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
-    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{cfg_path});
+    const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
+    const ts = Io.Clock.real.now(io).nanoseconds;
+    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}.{d}", .{ cfg_path, ts, seq });
     defer gpa.free(tmp_path);
+    errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
     {
         var file = try Io.Dir.cwd().createFile(io, tmp_path, .{
             .truncate = true,
@@ -259,8 +258,9 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
     try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), cfg_path, io);
 }
 
-/// Persists active runtime settings (provider, base_url, model, api_version, approvals)
-/// into `~/.badger/config.json` while preserving per-provider configs and `allowed_commands`.
+/// Persists non-secret active runtime settings (provider, base_url, model, api_version, approvals)
+/// into `~/.badger/config.json` while keeping `providers.<preset>` in sync and preserving
+/// other saved providers and `allowed_commands`. Never writes API keys.
 pub fn saveGlobalConfig(
     gpa: std.mem.Allocator,
     io: Io,
@@ -281,7 +281,8 @@ pub fn saveGlobalConfig(
     defer existing.deinit(gpa);
     mergeConfigFile(gpa, io, cfg_path, &existing);
 
-    try replaceOptString(gpa, &existing.provider, provider_cfg.preset.asString());
+    const pname = provider_cfg.preset.asString();
+    try replaceOptString(gpa, &existing.provider, pname);
     if (provider_cfg.base_url.len > 0) {
         try replaceOptString(gpa, &existing.base_url, provider_cfg.base_url);
     } else if (existing.base_url) |old| {
@@ -305,6 +306,27 @@ pub fn saveGlobalConfig(
         gpa.free(old);
         existing.api_version = null;
     }
+
+    // Keep per-provider entry in sync with active hot-swaps so restarts never revert to stale values
+    const pc = try getOrInsertProviderEntry(gpa, &existing.providers, pname);
+    if (provider_cfg.base_url.len > 0) {
+        try replaceOptString(gpa, &pc.base_url, provider_cfg.base_url);
+    }
+    if (provider_cfg.model.len > 0) {
+        try replaceOptString(gpa, &pc.model, provider_cfg.model);
+    }
+    if (provider_cfg.api_version) |av| {
+        if (av.len > 0) {
+            try replaceOptString(gpa, &pc.api_version, av);
+        } else if (pc.api_version) |old| {
+            gpa.free(old);
+            pc.api_version = null;
+        }
+    } else if (pc.api_version) |old| {
+        gpa.free(old);
+        pc.api_version = null;
+    }
+
     if (approvals) |ap| existing.approvals = ap;
     if (approval_mode) |am| {
         if (am.len > 0) try replaceOptString(gpa, &existing.approval_mode, am);
@@ -313,9 +335,9 @@ pub fn saveGlobalConfig(
     try writeGlobalConfigFile(gpa, io, cfg_path, &existing);
 }
 
-/// Persists per-provider parameters (endpoint, deployment/model, api_version, api_key)
-/// into `~/.badger/config.json` under `providers.<preset>` (with `0600` permissions),
-/// optionally also setting that provider as the active top-level provider.
+/// Persists non-secret per-provider parameters (endpoint, deployment/model, api_version)
+/// into `~/.badger/config.json` under `providers.<preset>`, optionally setting that provider
+/// as the active top-level provider. API keys are stored separately via `auth.saveApiKey`.
 pub fn saveProviderConfig(
     gpa: std.mem.Allocator,
     io: Io,
@@ -337,41 +359,34 @@ pub fn saveProviderConfig(
     mergeConfigFile(gpa, io, cfg_path, &existing);
 
     const pname = preset.asString();
-    const gop = try existing.providers.getOrPut(gpa, pname);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = try gpa.dupe(u8, pname);
-        gop.value_ptr.* = .{};
-    }
+    const pc = try getOrInsertProviderEntry(gpa, &existing.providers, pname);
 
     if (upd.base_url) |u| if (u.len > 0) {
-        try replaceOptString(gpa, &gop.value_ptr.base_url, u);
+        try replaceOptString(gpa, &pc.base_url, u);
     };
     if (upd.model) |m| if (m.len > 0) {
-        try replaceOptString(gpa, &gop.value_ptr.model, m);
+        try replaceOptString(gpa, &pc.model, m);
     };
     if (upd.clear_api_version) {
-        if (gop.value_ptr.api_version) |old| gpa.free(old);
-        gop.value_ptr.api_version = null;
+        if (pc.api_version) |old| gpa.free(old);
+        pc.api_version = null;
     } else if (upd.api_version) |av| if (av.len > 0) {
-        try replaceOptString(gpa, &gop.value_ptr.api_version, av);
-    };
-    if (upd.api_key) |k| if (k.len > 0) {
-        try replaceOptString(gpa, &gop.value_ptr.api_key, k);
+        try replaceOptString(gpa, &pc.api_version, av);
     };
 
     if (set_active) {
         try replaceOptString(gpa, &existing.provider, pname);
-        if (gop.value_ptr.base_url) |u| {
+        if (pc.base_url) |u| {
             try replaceOptString(gpa, &existing.base_url, u);
         } else if (preset.defaultBaseUrl().len > 0) {
             try replaceOptString(gpa, &existing.base_url, preset.defaultBaseUrl());
         }
-        if (gop.value_ptr.model) |m| {
+        if (pc.model) |m| {
             try replaceOptString(gpa, &existing.model, m);
         } else {
             try replaceOptString(gpa, &existing.model, preset.defaultModel());
         }
-        if (gop.value_ptr.api_version) |av| {
+        if (pc.api_version) |av| {
             try replaceOptString(gpa, &existing.api_version, av);
         } else if (existing.api_version) |old| {
             gpa.free(old);
@@ -380,30 +395,6 @@ pub fn saveProviderConfig(
     }
 
     try writeGlobalConfigFile(gpa, io, cfg_path, &existing);
-}
-
-/// Removes a saved `api_key` for `preset` from `~/.badger/config.json` (used by `badger logout`).
-pub fn deleteProviderApiKey(
-    gpa: std.mem.Allocator,
-    io: Io,
-    home_dir: ?[]const u8,
-    preset: types.ProviderPreset,
-) void {
-    const home = home_dir orelse return;
-    const cfg_path = std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home}) catch return;
-    defer gpa.free(cfg_path);
-
-    var existing: UserConfig = .{};
-    defer existing.deinit(gpa);
-    mergeConfigFile(gpa, io, cfg_path, &existing);
-
-    if (existing.providers.getPtr(preset.asString())) |pc| {
-        if (pc.api_key) |old| {
-            gpa.free(old);
-            pc.api_key = null;
-            writeGlobalConfigFile(gpa, io, cfg_path, &existing) catch {};
-        }
-    }
 }
 
 pub const PwdApprovals = struct {
@@ -1154,7 +1145,7 @@ test "discoverSkills ships built-in badger-plugins skill by default" {
     try std.testing.expect(found);
 }
 
-test "saveProviderConfig persists per-provider params including Azure and survives saveGlobalConfig" {
+test "saveProviderConfig persists non-secret params and saveGlobalConfig keeps them in sync" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1166,16 +1157,22 @@ test "saveProviderConfig persists per-provider params including Azure and surviv
         .base_url = "https://my-foundry.openai.azure.com",
         .model = "gpt-4.1",
         .api_version = "2024-10-21",
-        .api_key = "az-secret-123",
     }, true);
 
     try saveProviderConfig(gpa, io, fake_home, .openai, .{
         .base_url = "https://api.openai.com/v1",
         .model = "gpt-4o",
-        .api_key = "sk-openai-456",
     }, false);
 
-    // Hot-swapping global config to openrouter must preserve both saved providers
+    // Hot-swapping active model on azure_foundry updates providers.azure-foundry too
+    try saveGlobalConfig(gpa, io, fake_home, .{
+        .preset = .azure_foundry,
+        .base_url = "https://my-foundry.openai.azure.com",
+        .model = "gpt-5",
+        .api_version = "2024-10-21",
+    }, null, null);
+
+    // Hot-swapping active provider to openrouter preserves azure_foundry & openai entries
     try saveGlobalConfig(gpa, io, fake_home, .{
         .preset = .openrouter,
         .base_url = "https://openrouter.ai/api/v1",
@@ -1188,19 +1185,9 @@ test "saveProviderConfig persists per-provider params including Azure and surviv
     try std.testing.expectEqualStrings("openrouter", reloaded.provider.?);
     const az = reloaded.getProviderConfig(.azure_foundry).?;
     try std.testing.expectEqualStrings("https://my-foundry.openai.azure.com", az.base_url.?);
-    try std.testing.expectEqualStrings("gpt-4.1", az.model.?);
+    try std.testing.expectEqualStrings("gpt-5", az.model.?);
     try std.testing.expectEqualStrings("2024-10-21", az.api_version.?);
-    try std.testing.expectEqualStrings("az-secret-123", az.api_key.?);
 
     const oa = reloaded.getProviderConfig(.openai).?;
-    try std.testing.expectEqualStrings("sk-openai-456", oa.api_key.?);
-
-    // deleteProviderApiKey removes only Azure's key, keeping endpoint & OpenAI key
-    deleteProviderApiKey(gpa, io, fake_home, .azure_foundry);
-    var after_del = loadUserConfig(gpa, io, fake_home);
-    defer after_del.deinit(gpa);
-    const az2 = after_del.getProviderConfig(.azure_foundry).?;
-    try std.testing.expect(az2.api_key == null);
-    try std.testing.expectEqualStrings("https://my-foundry.openai.azure.com", az2.base_url.?);
-    try std.testing.expectEqualStrings("sk-openai-456", after_del.getProviderConfig(.openai).?.api_key.?);
+    try std.testing.expectEqualStrings("gpt-4o", oa.model.?);
 }

@@ -399,11 +399,10 @@ pub fn main(init: std.process.Init) !void {
             const backend = try badger.auth.saveApiKey(gpa, io, home_dir, target_preset.asString(), key);
             badger.config.saveProviderConfig(gpa, io, home_dir, target_preset, .{
                 .base_url = target_preset.defaultBaseUrl(),
-                .api_key = key,
             }, true) catch {};
             const ok_msg = try std.fmt.allocPrint(
                 gpa,
-                "  ✓ Authenticated with {s} — saved to ~/.badger/config.json & {s}.\n",
+                "  ✓ Authenticated with {s} — saved to {s}.\n",
                 .{ target_preset.asString(), backend.label() },
             );
             defer gpa.free(ok_msg);
@@ -419,7 +418,6 @@ pub fn main(init: std.process.Init) !void {
                 break :blk .openrouter;
             };
             badger.auth.deleteApiKey(gpa, io, home_dir, target_preset.asString());
-            badger.config.deleteProviderApiKey(gpa, io, home_dir, target_preset);
             const ok_msg = try std.fmt.allocPrint(
                 gpa,
                 "  ✓ Removed saved credential for {s}.\n",
@@ -576,9 +574,6 @@ pub fn main(init: std.process.Init) !void {
     defer if (saved_cred) |*sc| sc.deinit(gpa);
     const api_key: []const u8 = parsed.api_key orelse blk: {
         if (env_key.len > 0) break :blk env_key;
-        if (saved_provider) |sp| {
-            if (sp.api_key) |k| if (k.len > 0) break :blk k;
-        }
         if (badger.auth.loadApiKey(gpa, io, home_dir, preset.asString())) |sc| {
             saved_cred = sc;
             break :blk saved_cred.?.key;

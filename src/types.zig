@@ -45,15 +45,39 @@ pub const ToolCall = struct {
     }
 };
 
+pub const ImageAttachment = struct {
+    mime_type: []u8,
+    data_url: []u8,
+    label: []u8,
+
+    pub fn deinit(self: *ImageAttachment, gpa: std.mem.Allocator) void {
+        gpa.free(self.mime_type);
+        gpa.free(self.data_url);
+        gpa.free(self.label);
+    }
+
+    pub fn clone(self: ImageAttachment, gpa: std.mem.Allocator) !ImageAttachment {
+        const mime = try gpa.dupe(u8, self.mime_type);
+        errdefer gpa.free(mime);
+        const url = try gpa.dupe(u8, self.data_url);
+        errdefer gpa.free(url);
+        const lbl = try gpa.dupe(u8, self.label);
+        return .{ .mime_type = mime, .data_url = url, .label = lbl };
+    }
+};
+
 pub const Message = struct {
     role: Role,
     content: ?[]u8 = null,
+    images: []ImageAttachment = &.{},
     tool_call_id: ?[]u8 = null,
     tool_name: ?[]u8 = null,
     tool_calls: []ToolCall = &.{},
 
     pub fn deinit(self: *Message, gpa: std.mem.Allocator) void {
         if (self.content) |c| gpa.free(c);
+        for (self.images) |*img| img.deinit(gpa);
+        if (self.images.len > 0) gpa.free(self.images);
         if (self.tool_call_id) |id| gpa.free(id);
         if (self.tool_name) |n| gpa.free(n);
         for (self.tool_calls) |*tc| tc.deinit(gpa);

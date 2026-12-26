@@ -44,6 +44,7 @@ pub const CliContext = struct {
     working_draft: std.ArrayList(u8) = .empty,
     queued_input: std.ArrayList([]u8) = .empty,
     pending_events: std.ArrayList([]u8) = .empty,
+    pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     prompt_active: bool = false,
     prompt_cursor_row: usize = 0,
     prompt_text: []const u8 = "",
@@ -79,6 +80,8 @@ pub const CliContext = struct {
         self.queued_input.deinit(self.gpa);
         for (self.pending_events.items) |ev| self.gpa.free(ev);
         self.pending_events.deinit(self.gpa);
+        self.clearPendingImages();
+        self.pending_images.deinit(self.gpa);
         for (self.owned_cfg_strings.items) |s| self.gpa.free(s);
         self.owned_cfg_strings.deinit(self.gpa);
         for (self.workspace_files.items) |f| self.gpa.free(f);
@@ -87,6 +90,11 @@ pub const CliContext = struct {
         self.skills.deinit(self.gpa);
         self.approval_policy.deinit();
         self.renderer.deinit();
+    }
+
+    fn clearPendingImages(self: *CliContext) void {
+        for (self.pending_images.items) |*img| img.deinit(self.gpa);
+        self.pending_images.clearRetainingCapacity();
     }
 
     fn dupeCfg(self: *CliContext, s: []const u8) ![]const u8 {
@@ -589,18 +597,23 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
             .line => |raw| {
                 defer cli.gpa.free(raw);
                 const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                if (trimmed.len == 0) continue;
+                const has_images = cli.pending_images.items.len > 0;
+                if (trimmed.len == 0 and !has_images) continue;
 
-                try history.append(cli.gpa, try cli.gpa.dupe(u8, trimmed));
+                const effective_prompt = if (trimmed.len > 0) trimmed else "Describe or analyze the attached image(s).";
+                if (trimmed.len > 0) {
+                    try history.append(cli.gpa, try cli.gpa.dupe(u8, trimmed));
+                }
 
-                if (trimmed[0] == '/') {
+                if (trimmed.len > 0 and trimmed[0] == '/') {
+                    cli.clearPendingImages();
                     const keep_going = try handleSlashCommand(cli, trimmed);
                     if (!keep_going) break;
                     continue;
                 }
 
                 // Hybrid @mention routing: `@peer msg` or `@all msg` routes directly over the bus
-                if (trimmed[0] == '@' and trimmed.len > 1) {
+                if (trimmed.len > 1 and trimmed[0] == '@') {
                     const sp = std.mem.indexOfScalar(u8, trimmed, ' ');
                     const mention = if (sp) |idx| trimmed[1..idx] else trimmed[1..];
                     const body = if (sp) |idx| std.mem.trim(u8, trimmed[idx + 1 ..], " \t") else "";
@@ -614,6 +627,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                         if (!std.mem.eql(u8, mention, cli.agent.name)) {
                             const delivered = cli.hub.sendMessage("you", mention, body) catch 0;
                             if (delivered > 0) {
+                                cli.clearPendingImages();
                                 cli.printStdout("  {s}→ routed to @{s}{s}\n\n", .{ md.FG_DIM, mention, md.RESET });
                                 continue;
                             }
@@ -629,10 +643,10 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                 }
 
                 if (cli.hub.session_id.len > 0) {
-                    session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, trimmed) catch {};
+                    session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, effective_prompt) catch {};
                 }
                 cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
-                try executeInteractiveTurn(cli, trimmed);
+                try executeInteractiveTurn(cli, effective_prompt);
             },
         }
     }
@@ -648,6 +662,13 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
     if (cli.is_tty) {
         const a_col = md.agentColor(cli.agent.name);
         cli.printStdout("  {s}{s}@{s}{s}\n", .{ md.BOLD, a_col, cli.agent.name, md.RESET });
+    }
+
+    var turn_images = cli.pending_images;
+    cli.pending_images = .empty;
+    defer {
+        for (turn_images.items) |*img| img.deinit(cli.gpa);
+        turn_images.deinit(cli.gpa);
     }
 
     const expanded = if (expand_mentions)
@@ -673,7 +694,7 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
             watcher_stop.store(true, .release);
             if (watcher) |t| t.join();
         }
-        break :running cli.agent.runTurn(expanded, .{
+        break :running cli.agent.runTurnWithImages(expanded, turn_images.items, .{
             .ctx = cli,
             .on_text_delta = onTextDelta,
             .on_tool_result = onToolResult,
@@ -1385,6 +1406,10 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
     std.posix.tcsetattr(fd, .FLUSH, raw) catch return readLineNonTty(cli.gpa, cli.io);
     defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
 
+    // Enable bracketed paste so pasted multiline text and dropped image paths are captured intact
+    Io.File.stdout().writeStreamingAll(cli.io, "\x1b[?2004h") catch {};
+    defer Io.File.stdout().writeStreamingAll(cli.io, "\x1b[?2004l") catch {};
+
     var buf = cli.working_draft;
     cli.working_draft = .empty;
     defer buf.deinit(cli.gpa);
@@ -1392,6 +1417,10 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
     var hist_idx: usize = history.len;
     cli.slash_menu_idx = 0;
     cli.slash_menu_dismissed = false;
+
+    var in_paste = false;
+    var paste_buf: std.ArrayList(u8) = .empty;
+    defer paste_buf.deinit(cli.gpa);
 
     renderInlinePrompt(cli, buf.items, cursor);
 
@@ -1410,7 +1439,7 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 clearInlinePrompt(cli);
                 return .eof;
             }
-            if (buf.items.len == 0 and cli.hub.hasUnreadMessages(cli.agent.name)) {
+            if (buf.items.len == 0 and cli.pending_images.items.len == 0 and cli.hub.hasUnreadMessages(cli.agent.name)) {
                 clearInlinePrompt(cli);
                 return .peer_messages;
             }
@@ -1422,11 +1451,54 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
             return .eof;
         };
 
+        if (in_paste) {
+            if (b == 27) {
+                var esc_fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&esc_fds, 25) catch 0) > 0) {
+                    var seq: [8]u8 = undefined;
+                    var slen: usize = 0;
+                    while (slen < seq.len) {
+                        if ((std.posix.poll(&esc_fds, 10) catch 0) <= 0) break;
+                        const sb = r.interface.takeByte() catch break;
+                        seq[slen] = sb;
+                        slen += 1;
+                        if (sb == '~' or (sb >= 0x40 and sb <= 0x7e and sb != '[')) break;
+                    }
+                    if (std.mem.eql(u8, seq[0..slen], "[201~")) {
+                        in_paste = false;
+                        try handleBracketedPaste(cli, &buf, &cursor, paste_buf.items);
+                        paste_buf.clearRetainingCapacity();
+                        cli.slash_menu_idx = 0;
+                        cli.slash_menu_dismissed = false;
+                        renderInlinePrompt(cli, buf.items, cursor);
+                    }
+                }
+                continue;
+            }
+            if (b == '\r') {
+                try paste_buf.append(cli.gpa, '\n');
+            } else if (b == '\n') {
+                if (paste_buf.items.len == 0 or paste_buf.items[paste_buf.items.len - 1] != '\n') {
+                    try paste_buf.append(cli.gpa, '\n');
+                }
+            } else if (b >= 32 or b == '\t') {
+                try paste_buf.append(cli.gpa, b);
+            }
+            continue;
+        }
+
         var menu = buildComposerMenu(cli, buf.items, cursor, cli.slash_menu_dismissed);
         defer menu.deinit(cli.gpa);
 
         switch (b) {
-            '\r', '\n' => {
+            '\n' => { // Ctrl+J inserts a newline
+                try buf.insert(cli.gpa, cursor, '\n');
+                cursor += 1;
+                cli.slash_menu_idx = 0;
+                cli.slash_menu_dismissed = false;
+                renderInlinePrompt(cli, buf.items, cursor);
+            },
+            '\r' => {
                 if (menu.items.items.len > 0) {
                     const sel = @min(cli.slash_menu_idx, menu.items.items.len - 1);
                     const chosen = menu.items.items[sel].insert_text;
@@ -1442,6 +1514,14 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                         renderInlinePrompt(cli, buf.items, cursor);
                         continue;
                     }
+                }
+                // Trailing backslash + Enter inserts a newline
+                if (cursor > 0 and buf.items[cursor - 1] == '\\') {
+                    buf.items[cursor - 1] = '\n';
+                    cli.slash_menu_idx = 0;
+                    cli.slash_menu_dismissed = false;
+                    renderInlinePrompt(cli, buf.items, cursor);
+                    continue;
                 }
                 clearInlinePromptAndPrintSubmitted(cli, buf.items);
                 return .{ .line = try buf.toOwnedSlice(cli.gpa) };
@@ -1462,8 +1542,9 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 }
             },
             3 => {
-                if (buf.items.len > 0) {
+                if (buf.items.len > 0 or cli.pending_images.items.len > 0) {
                     buf.clearRetainingCapacity();
+                    cli.clearPendingImages();
                     cursor = 0;
                     cli.slash_menu_idx = 0;
                     cli.slash_menu_dismissed = false;
@@ -1474,7 +1555,7 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 }
             },
             4 => {
-                if (buf.items.len == 0) {
+                if (buf.items.len == 0 and cli.pending_images.items.len == 0) {
                     clearInlinePrompt(cli);
                     return .eof;
                 }
@@ -1482,6 +1563,10 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
             15 => { // Ctrl+O
                 clearInlinePrompt(cli);
                 return .toggle_detail;
+            },
+            22 => { // Ctrl+V paste image from clipboard
+                _ = tryAttachImageFromClipboard(cli);
+                renderInlinePrompt(cli, buf.items, cursor);
             },
             1 => {
                 cursor = 0;
@@ -1503,7 +1588,7 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                     _ = buf.orderedRemove(cursor - 1);
                     cursor -= 1;
                 }
-                while (cursor > 0 and buf.items[cursor - 1] != ' ') {
+                while (cursor > 0 and buf.items[cursor - 1] != ' ' and buf.items[cursor - 1] != '\n') {
                     _ = buf.orderedRemove(cursor - 1);
                     cursor -= 1;
                 }
@@ -1513,10 +1598,20 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
             },
             127, 8 => {
                 if (cursor > 0) {
-                    _ = buf.orderedRemove(cursor - 1);
-                    cursor -= 1;
+                    var prev = cursor - 1;
+                    while (prev > 0 and (buf.items[prev] & 0xC0) == 0x80) prev -= 1;
+                    const remove_n = cursor - prev;
+                    var k: usize = 0;
+                    while (k < remove_n) : (k += 1) {
+                        _ = buf.orderedRemove(prev);
+                    }
+                    cursor = prev;
                     cli.slash_menu_idx = 0;
                     cli.slash_menu_dismissed = false;
+                    renderInlinePrompt(cli, buf.items, cursor);
+                } else if (buf.items.len == 0 and cli.pending_images.items.len > 0) {
+                    var last = cli.pending_images.pop().?;
+                    last.deinit(cli.gpa);
                     renderInlinePrompt(cli, buf.items, cursor);
                 }
             },
@@ -1531,60 +1626,90 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                     continue;
                 }
                 const b1 = r.interface.takeByte() catch continue;
+                if (b1 == '\r' or b1 == '\n') { // Alt+Enter / Option+Enter inserts a newline
+                    try buf.insert(cli.gpa, cursor, '\n');
+                    cursor += 1;
+                    cli.slash_menu_idx = 0;
+                    cli.slash_menu_dismissed = false;
+                    renderInlinePrompt(cli, buf.items, cursor);
+                    continue;
+                }
                 if (b1 == '[') {
-                    const b2 = r.interface.takeByte() catch continue;
-                    switch (b2) {
-                        'A' => {
-                            if (menu.items.items.len > 0) {
-                                cli.slash_menu_idx = if (cli.slash_menu_idx == 0) menu.items.items.len - 1 else cli.slash_menu_idx - 1;
-                                renderInlinePrompt(cli, buf.items, cursor);
-                            } else if (hist_idx > 0) {
-                                hist_idx -= 1;
-                                buf.clearRetainingCapacity();
-                                try buf.appendSlice(cli.gpa, history[hist_idx]);
-                                cursor = buf.items.len;
-                                renderInlinePrompt(cli, buf.items, cursor);
-                            }
-                        },
-                        'B' => {
-                            if (menu.items.items.len > 0) {
-                                cli.slash_menu_idx = (cli.slash_menu_idx + 1) % menu.items.items.len;
-                                renderInlinePrompt(cli, buf.items, cursor);
-                            } else if (hist_idx < history.len) {
-                                hist_idx += 1;
-                                buf.clearRetainingCapacity();
-                                if (hist_idx < history.len) {
-                                    try buf.appendSlice(cli.gpa, history[hist_idx]);
-                                }
-                                cursor = buf.items.len;
-                                renderInlinePrompt(cli, buf.items, cursor);
-                            }
-                        },
-                        'C' => {
-                            if (cursor < buf.items.len) {
-                                const seq_len = std.unicode.utf8ByteSequenceLength(buf.items[cursor]) catch 1;
-                                cursor = @min(buf.items.len, cursor + seq_len);
-                                renderInlinePrompt(cli, buf.items, cursor);
-                            }
-                        },
-                        'D' => {
-                            if (cursor > 0) {
-                                cursor -= 1;
-                                while (cursor > 0 and (buf.items[cursor] & 0xC0) == 0x80) {
-                                    cursor -= 1;
-                                }
-                                renderInlinePrompt(cli, buf.items, cursor);
-                            }
-                        },
-                        'H' => {
-                            cursor = 0;
+                    var seq: [16]u8 = undefined;
+                    var slen: usize = 0;
+                    const first = r.interface.takeByte() catch continue;
+                    seq[0] = first;
+                    slen = 1;
+                    if (!(first >= 0x40 and first <= 0x7e)) {
+                        while (slen < seq.len) {
+                            if ((std.posix.poll(&esc_fds, 10) catch 0) <= 0) break;
+                            const sb = r.interface.takeByte() catch break;
+                            seq[slen] = sb;
+                            slen += 1;
+                            if (sb >= 0x40 and sb <= 0x7e) break;
+                        }
+                    }
+                    const s = seq[0..slen];
+                    if (std.mem.eql(u8, s, "200~")) {
+                        in_paste = true;
+                        paste_buf.clearRetainingCapacity();
+                    } else if (std.mem.eql(u8, s, "13;2u") or std.mem.eql(u8, s, "27;2;13~")) {
+                        // Shift+Enter (Kitty protocol or xterm modifyOtherKeys)
+                        try buf.insert(cli.gpa, cursor, '\n');
+                        cursor += 1;
+                        cli.slash_menu_idx = 0;
+                        cli.slash_menu_dismissed = false;
+                        renderInlinePrompt(cli, buf.items, cursor);
+                    } else if (std.mem.eql(u8, s, "A")) {
+                        if (menu.items.items.len > 0) {
+                            cli.slash_menu_idx = if (cli.slash_menu_idx == 0) menu.items.items.len - 1 else cli.slash_menu_idx - 1;
                             renderInlinePrompt(cli, buf.items, cursor);
-                        },
-                        'F' => {
+                        } else if (moveCursorVertical(buf.items, cursor, -1)) |new_cur| {
+                            cursor = new_cur;
+                            renderInlinePrompt(cli, buf.items, cursor);
+                        } else if (hist_idx > 0) {
+                            hist_idx -= 1;
+                            buf.clearRetainingCapacity();
+                            try buf.appendSlice(cli.gpa, history[hist_idx]);
                             cursor = buf.items.len;
                             renderInlinePrompt(cli, buf.items, cursor);
-                        },
-                        else => {},
+                        }
+                    } else if (std.mem.eql(u8, s, "B")) {
+                        if (menu.items.items.len > 0) {
+                            cli.slash_menu_idx = (cli.slash_menu_idx + 1) % menu.items.items.len;
+                            renderInlinePrompt(cli, buf.items, cursor);
+                        } else if (moveCursorVertical(buf.items, cursor, 1)) |new_cur| {
+                            cursor = new_cur;
+                            renderInlinePrompt(cli, buf.items, cursor);
+                        } else if (hist_idx < history.len) {
+                            hist_idx += 1;
+                            buf.clearRetainingCapacity();
+                            if (hist_idx < history.len) {
+                                try buf.appendSlice(cli.gpa, history[hist_idx]);
+                            }
+                            cursor = buf.items.len;
+                            renderInlinePrompt(cli, buf.items, cursor);
+                        }
+                    } else if (std.mem.eql(u8, s, "C")) {
+                        if (cursor < buf.items.len) {
+                            const seq_len = std.unicode.utf8ByteSequenceLength(buf.items[cursor]) catch 1;
+                            cursor = @min(buf.items.len, cursor + seq_len);
+                            renderInlinePrompt(cli, buf.items, cursor);
+                        }
+                    } else if (std.mem.eql(u8, s, "D")) {
+                        if (cursor > 0) {
+                            cursor -= 1;
+                            while (cursor > 0 and (buf.items[cursor] & 0xC0) == 0x80) {
+                                cursor -= 1;
+                            }
+                            renderInlinePrompt(cli, buf.items, cursor);
+                        }
+                    } else if (std.mem.eql(u8, s, "H")) {
+                        cursor = 0;
+                        renderInlinePrompt(cli, buf.items, cursor);
+                    } else if (std.mem.eql(u8, s, "F")) {
+                        cursor = buf.items.len;
+                        renderInlinePrompt(cli, buf.items, cursor);
                     }
                 }
             },
@@ -1599,6 +1724,197 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
             },
         }
     }
+}
+
+fn moveCursorVertical(text: []const u8, cursor: usize, dir: i8) ?usize {
+    if (std.mem.indexOfScalar(u8, text, '\n') == null) return null;
+    const cur = @min(cursor, text.len);
+
+    // Find current line start & end
+    var line_start: usize = cur;
+    while (line_start > 0 and text[line_start - 1] != '\n') line_start -= 1;
+    var line_end: usize = cur;
+    while (line_end < text.len and text[line_end] != '\n') line_end += 1;
+
+    const target_col = utf8DisplayCols(text[line_start..cur]);
+
+    var target_start: usize = 0;
+    var target_end: usize = 0;
+    if (dir < 0) {
+        if (line_start == 0) return null;
+        target_end = line_start - 1;
+        target_start = target_end;
+        while (target_start > 0 and text[target_start - 1] != '\n') target_start -= 1;
+    } else {
+        if (line_end >= text.len) return null;
+        target_start = line_end + 1;
+        target_end = target_start;
+        while (target_end < text.len and text[target_end] != '\n') target_end += 1;
+    }
+
+    var i = target_start;
+    var col: usize = 0;
+    while (i < target_end and col < target_col) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const step = if (i + seq_len <= target_end) seq_len else 1;
+        i += step;
+        col += 1;
+    }
+    return i;
+}
+
+fn detectImageMime(path: []const u8) ?[]const u8 {
+    if (std.ascii.endsWithIgnoreCase(path, ".png")) return "image/png";
+    if (std.ascii.endsWithIgnoreCase(path, ".jpg") or std.ascii.endsWithIgnoreCase(path, ".jpeg")) return "image/jpeg";
+    if (std.ascii.endsWithIgnoreCase(path, ".webp")) return "image/webp";
+    if (std.ascii.endsWithIgnoreCase(path, ".gif")) return "image/gif";
+    return null;
+}
+
+fn unescapePastedPath(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len >= 2 and ((s[0] == '\'' and s[s.len - 1] == '\'') or (s[0] == '"' and s[s.len - 1] == '"'))) {
+        s = s[1 .. s.len - 1];
+    }
+    if (std.mem.startsWith(u8, s, "file://")) {
+        s = s["file://".len..];
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            try out.append(gpa, s[i + 1]);
+            i += 2;
+        } else {
+            try out.append(gpa, s[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn attachImageBytes(cli: *CliContext, mime: []const u8, label: []const u8, raw_bytes: []const u8) !void {
+    const b64_len = std.base64.standard.Encoder.calcSize(raw_bytes.len);
+    const prefix = try std.fmt.allocPrint(cli.gpa, "data:{s};base64,", .{mime});
+    defer cli.gpa.free(prefix);
+
+    const data_url = try cli.gpa.alloc(u8, prefix.len + b64_len);
+    errdefer cli.gpa.free(data_url);
+    @memcpy(data_url[0..prefix.len], prefix);
+    _ = std.base64.standard.Encoder.encode(data_url[prefix.len..], raw_bytes);
+
+    const mime_dup = try cli.gpa.dupe(u8, mime);
+    errdefer cli.gpa.free(mime_dup);
+    const lbl_dup = try cli.gpa.dupe(u8, label);
+    errdefer cli.gpa.free(lbl_dup);
+
+    try cli.pending_images.append(cli.gpa, .{
+        .mime_type = mime_dup,
+        .data_url = data_url,
+        .label = lbl_dup,
+    });
+}
+
+fn tryAttachImageFromPath(cli: *CliContext, raw_candidate: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, std.mem.trim(u8, raw_candidate, " \t\r\n"), '\n') != null) return false;
+    const path = unescapePastedPath(cli.gpa, raw_candidate) catch return false;
+    defer cli.gpa.free(path);
+    const mime = detectImageMime(path) orelse return false;
+
+    const max_img_bytes = 20 * 1024 * 1024;
+    const file = Io.Dir.cwd().openFile(cli.io, path, .{}) catch return false;
+    defer file.close(cli.io);
+    var rbuf: [8192]u8 = undefined;
+    var fr = file.reader(cli.io, &rbuf);
+    const bytes = fr.interface.allocRemaining(cli.gpa, .limited(max_img_bytes)) catch return false;
+    defer cli.gpa.free(bytes);
+    if (bytes.len == 0) return false;
+
+    const base_name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx| path[idx + 1 ..] else path;
+    attachImageBytes(cli, mime, base_name, bytes) catch return false;
+    return true;
+}
+
+fn tryAttachImageFromClipboard(cli: *CliContext) bool {
+    if (builtin.os.tag == .macos) {
+        const ts = Io.Clock.real.now(cli.io).nanoseconds;
+        const tmp_png = std.fmt.allocPrint(cli.gpa, "/tmp/badger-clip-{d}.png", .{ts}) catch return false;
+        defer cli.gpa.free(tmp_png);
+        defer Io.Dir.cwd().deleteFile(cli.io, tmp_png) catch {};
+
+        const script = std.fmt.allocPrint(
+            cli.gpa,
+            "try\nset imgData to the clipboard as «class PNGf»\nset f to open for access POSIX file \"{s}\" with write permission\nwrite imgData to f\nclose access f\nreturn \"ok\"\non error\nreturn \"none\"\nend try",
+            .{tmp_png},
+        ) catch return false;
+        defer cli.gpa.free(script);
+
+        if (std.process.run(cli.gpa, cli.io, .{
+            .argv = &.{ "osascript", "-e", script },
+        })) |res| {
+            defer {
+                cli.gpa.free(res.stdout);
+                cli.gpa.free(res.stderr);
+            }
+            if (std.mem.startsWith(u8, std.mem.trim(u8, res.stdout, " \t\r\n"), "ok")) {
+                if (Io.Dir.cwd().openFile(cli.io, tmp_png, .{})) |file| {
+                    defer file.close(cli.io);
+                    var rbuf: [8192]u8 = undefined;
+                    var fr = file.reader(cli.io, &rbuf);
+                    if (fr.interface.allocRemaining(cli.gpa, .limited(20 * 1024 * 1024))) |bytes| {
+                        defer cli.gpa.free(bytes);
+                        if (bytes.len > 0) {
+                            const lbl = std.fmt.allocPrint(cli.gpa, "clipboard-{d}.png", .{cli.pending_images.items.len + 1}) catch return false;
+                            defer cli.gpa.free(lbl);
+                            attachImageBytes(cli, "image/png", lbl, bytes) catch return false;
+                            return true;
+                        }
+                    } else |_| {}
+                } else |_| {}
+            }
+        } else |_| {}
+
+        // Fallback: check if pbpaste holds a path to an image file
+        if (std.process.run(cli.gpa, cli.io, .{ .argv = &.{"pbpaste"} })) |res| {
+            defer {
+                cli.gpa.free(res.stdout);
+                cli.gpa.free(res.stderr);
+            }
+            return tryAttachImageFromPath(cli, res.stdout);
+        } else |_| {}
+    } else if (builtin.os.tag == .linux) {
+        const cmds = [_][]const []const u8{
+            &.{ "wl-paste", "--no-newline", "--type", "image/png" },
+            &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" },
+        };
+        for (cmds) |argv| {
+            if (std.process.run(cli.gpa, cli.io, .{ .argv = argv, .stdout_limit = .limited(20 * 1024 * 1024) })) |res| {
+                defer {
+                    cli.gpa.free(res.stdout);
+                    cli.gpa.free(res.stderr);
+                }
+                const exited_ok = switch (res.term) {
+                    .exited => |c| c == 0,
+                    else => false,
+                };
+                if (exited_ok and res.stdout.len > 8) {
+                    const lbl = std.fmt.allocPrint(cli.gpa, "clipboard-{d}.png", .{cli.pending_images.items.len + 1}) catch return false;
+                    defer cli.gpa.free(lbl);
+                    attachImageBytes(cli, "image/png", lbl, res.stdout) catch return false;
+                    return true;
+                }
+            } else |_| {}
+        }
+    }
+    return false;
+}
+
+fn handleBracketedPaste(cli: *CliContext, buf: *std.ArrayList(u8), cursor: *usize, pasted: []const u8) !void {
+    if (pasted.len == 0) return;
+    if (tryAttachImageFromPath(cli, pasted)) return;
+    try buf.insertSlice(cli.gpa, cursor.*, pasted);
+    cursor.* += pasted.len;
 }
 
 fn formatTokens(gpa: std.mem.Allocator, tok: u64) []u8 {
@@ -1863,13 +2179,13 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     const footer_base = if (peer_aw.written().len > 0)
         std.fmt.allocPrint(
             cli.gpa,
-            "{s} · {s} · {s} · Ctrl+O details · /help",
+            "{s} · {s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
             .{ cli.agent.name, tok_str, peer_aw.written() },
         ) catch return
     else
         std.fmt.allocPrint(
             cli.gpa,
-            "{s} · {s} · {s} · Ctrl+O details · /help",
+            "{s} · {s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
             .{ cli.agent.name, cli.agent.provider_config.model, tok_str },
         ) catch return;
     defer cli.gpa.free(footer_base);
@@ -1983,6 +2299,22 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     aw.writer.print("{s}\n", .{md.RESET}) catch {};
     card_rows += 1;
 
+    // Attached image chips (if any)
+    if (cli.pending_images.items.len > 0) {
+        var chip_aw: Io.Writer.Allocating = .init(cli.gpa);
+        defer chip_aw.deinit();
+        for (cli.pending_images.items, 0..) |img, idx| {
+            if (idx > 0) chip_aw.writer.writeAll("  ") catch {};
+            chip_aw.writer.print("[Image #{d}: {s}]", .{ idx + 1, img.label }) catch {};
+        }
+        var chip_lines = wrapTextUtf8(cli.gpa, chip_aw.written(), if (cols > 6) cols - 6 else 12) catch return;
+        defer chip_lines.deinit(cli.gpa);
+        for (chip_lines.items) |cl| {
+            aw.writer.print("  {s}┃{s} {s}{s}{s}\n", .{ a_col, md.RESET, md.FG_ACCENT, cl, md.RESET }) catch return;
+            card_rows += 1;
+        }
+    }
+
     // Prefix "  ┃ " occupies 4 display columns
     const content_w = if (cols > 4) cols - 4 else 1;
     var comp_layout = layoutComposerText(cli.gpa, text, cursor, content_w, 4) catch return;
@@ -2064,13 +2396,33 @@ fn clearInlinePromptAndPrintSubmitted(cli: *CliContext, text: []const u8) void {
     clearInlinePromptLocked(cli);
 
     const a_col = md.agentColor(cli.agent.name);
-    const out = std.fmt.allocPrint(
-        cli.gpa,
-        "  {s}┃{s}{s} {s}you{s}{s}  {s}{s} {s}\n\n",
-        .{ a_col, md.RESET, md.BG_SURFACE, md.FG_DIM, md.RESET, md.BG_SURFACE, md.FG_HEADING, text, md.RESET },
-    ) catch return;
-    defer cli.gpa.free(out);
-    CliContext.writeStdoutUnlocked(out, cli.io);
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+
+    var line_it = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (line_it.next()) |ln| {
+        if (first) {
+            aw.writer.print("  {s}┃{s}{s} {s}you{s}{s}  {s}{s} {s}\n", .{
+                a_col, md.RESET, md.BG_SURFACE, md.FG_DIM, md.RESET, md.BG_SURFACE, md.FG_HEADING, ln, md.RESET,
+            }) catch return;
+            first = false;
+        } else {
+            aw.writer.print("  {s}┃{s}{s}      {s}{s} {s}\n", .{
+                a_col, md.RESET, md.BG_SURFACE, md.FG_HEADING, ln, md.RESET,
+            }) catch return;
+        }
+    }
+    if (cli.pending_images.items.len > 0) {
+        aw.writer.print("  {s}┃{s} {s}", .{ a_col, md.RESET, md.FG_ACCENT }) catch return;
+        for (cli.pending_images.items, 0..) |img, idx| {
+            if (idx > 0) aw.writer.writeAll("  ") catch return;
+            aw.writer.print("[Image #{d}: {s}]", .{ idx + 1, img.label }) catch return;
+        }
+        aw.writer.print("{s}\n", .{md.RESET}) catch return;
+    }
+    aw.writer.writeByte('\n') catch return;
+    CliContext.writeStdoutUnlocked(aw.written(), cli.io);
 }
 
 fn truncateUtf8Safe(s: []const u8, max_cols: usize) []const u8 {
@@ -2541,9 +2893,6 @@ fn applyProviderHotSwap(
     defer if (loaded_cred) |*lc| lc.deinit(cli.gpa);
     const resolved_key: []const u8 = key_arg orelse blk: {
         if (env_key.len > 0) break :blk env_key;
-        if (saved) |sp| {
-            if (sp.api_key) |k| if (k.len > 0) break :blk k;
-        }
         if (auth.loadApiKey(cli.gpa, cli.io, home, preset.asString())) |lc| {
             loaded_cred = lc;
             break :blk loaded_cred.?.key;
@@ -2556,11 +2905,6 @@ fn applyProviderHotSwap(
     const key_dup = try cli.dupeCfg(resolved_key);
     if (key_arg != null and key_dup.len > 0) {
         _ = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch {};
-        config.saveProviderConfig(cli.gpa, cli.io, home, preset, .{
-            .base_url = url_dup,
-            .model = model_dup,
-            .api_key = key_dup,
-        }, false) catch {};
     }
 
     cli.agent.provider_config.preset = preset;
@@ -2766,13 +3110,10 @@ const ALL_PROVIDER_PRESETS = [_]types.ProviderPreset{
     .custom,
 };
 
-fn providerHasKey(cli: *CliContext, user_cfg: *const config.UserConfig, home: ?[]const u8, preset: types.ProviderPreset) bool {
+fn providerHasKey(cli: *CliContext, home: ?[]const u8, preset: types.ProviderPreset) bool {
     if (cli.agent.provider_config.preset == preset and cli.agent.provider_config.api_key.len > 0) return true;
     if (cli.env) |e| {
         if (preset.resolveApiKeyFromEnv(e).len > 0) return true;
-    }
-    if (user_cfg.getProviderConfig(preset)) |sp| {
-        if (sp.api_key) |k| if (k.len > 0) return true;
     }
     if (auth.loadApiKey(cli.gpa, cli.io, home, preset.asString())) |lc_val| {
         var lc = lc_val;
@@ -2813,7 +3154,7 @@ fn formatProviderStatusAlloc(
     home: ?[]const u8,
     preset: types.ProviderPreset,
 ) ![]u8 {
-    const has_key = providerHasKey(cli, user_cfg, home, preset);
+    const has_key = providerHasKey(cli, home, preset);
     const url = providerResolvedUrl(cli, user_cfg, preset);
     const model = providerResolvedModel(cli, user_cfg, preset);
 
@@ -3081,7 +3422,8 @@ fn runLoginMenu(cli: *CliContext, headless: bool) !void {
 
 fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless: bool) !void {
     const home = if (cli.env) |e| e.get("HOME") else null;
-    var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
+    // Load only global ~/.badger/config.json so an untrusted workspace config cannot hijack login endpoints.
+    var user_cfg = config.loadGlobalUserConfig(cli.gpa, cli.io, home);
     defer user_cfg.deinit(cli.gpa);
 
     switch (preset) {
@@ -3103,16 +3445,15 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            _ = auth.saveApiKey(cli.gpa, cli.io, home, "openrouter", key_dup) catch {};
+            const backend = auth.saveApiKey(cli.gpa, cli.io, home, "openrouter", key_dup) catch .auth_file;
             config.saveProviderConfig(cli.gpa, cli.io, home, .openrouter, .{
                 .base_url = url_dup,
                 .model = model_dup,
-                .api_key = key_dup,
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
-            cli.printStdout("  {s}✓ Authenticated with openrouter{s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
-                md.FG_GREEN, md.RESET, md.FG_DIM, md.RESET,
+            cli.printStdout("  {s}✓ Authenticated with openrouter{s} {s}(key saved to {s}){s}\n\n", .{
+                md.FG_GREEN, md.RESET, md.FG_DIM, backend.label(), md.RESET,
             });
         },
         .opencode_go, .openai => {
@@ -3138,7 +3479,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             }
 
             const key_dup = try cli.dupeCfg(trimmed);
-            const url_dup = try cli.dupeCfg(providerResolvedUrl(cli, &user_cfg, preset));
+            const url_dup = try cli.dupeCfg(if (cli.env) |e| preset.resolveBaseUrlFromEnv(e) else preset.defaultBaseUrl());
             const model_dup = try cli.dupeCfg(providerResolvedModel(cli, &user_cfg, preset));
 
             cli.agent.provider_config.preset = preset;
@@ -3149,16 +3490,15 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            _ = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch {};
+            const backend = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch .auth_file;
             config.saveProviderConfig(cli.gpa, cli.io, home, preset, .{
                 .base_url = url_dup,
                 .model = model_dup,
-                .api_key = key_dup,
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
-            cli.printStdout("  {s}✓ Logged in to {s}{s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
-                md.FG_GREEN, preset.asString(), md.RESET, md.FG_DIM, md.RESET,
+            cli.printStdout("  {s}✓ Logged in to {s}{s} {s}(key saved to {s}){s}\n\n", .{
+                md.FG_GREEN, preset.asString(), md.RESET, md.FG_DIM, backend.label(), md.RESET,
             });
         },
         .azure_foundry => {
@@ -3180,7 +3520,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
                 }
                 break :blk "2024-10-21";
             };
-            const had_existing_key = providerHasKey(cli, &user_cfg, home, .azure_foundry);
+            const had_existing_key = providerHasKey(cli, home, .azure_foundry);
 
             const raw_url = promptInputCardTty(
                 cli,
@@ -3238,9 +3578,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             var loaded_cred: ?auth.LoadedCredential = null;
             defer if (loaded_cred) |*lc| lc.deinit(cli.gpa);
             const final_key: []const u8 = if (key_trim.len > 0) key_trim else blk: {
-                if (user_cfg.getProviderConfig(.azure_foundry)) |sp| {
-                    if (sp.api_key) |k| if (k.len > 0) break :blk k;
-                }
                 if (cli.agent.provider_config.preset == .azure_foundry and cli.agent.provider_config.api_key.len > 0) {
                     break :blk cli.agent.provider_config.api_key;
                 }
@@ -3272,19 +3609,28 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            _ = auth.saveApiKey(cli.gpa, cli.io, home, "azure-foundry", key_dup) catch {};
+            var key_saved_label: ?[]const u8 = null;
+            if (key_trim.len > 0) {
+                const backend = auth.saveApiKey(cli.gpa, cli.io, home, "azure-foundry", key_dup) catch .auth_file;
+                key_saved_label = backend.label();
+            }
             config.saveProviderConfig(cli.gpa, cli.io, home, .azure_foundry, .{
                 .base_url = url_dup,
                 .model = model_dup,
                 .api_version = ver_dup,
-                .api_key = key_dup,
                 .clear_api_version = (ver_dup == null),
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
-            cli.printStdout("  {s}✓ Configured azure-foundry{s} · {s} · {s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
-                md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, md.RESET,
-            });
+            if (key_saved_label) |lbl| {
+                cli.printStdout("  {s}✓ Configured azure-foundry{s} · {s} · {s} {s}(settings in ~/.badger/config.json, key in {s}){s}\n\n", .{
+                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, lbl, md.RESET,
+                });
+            } else {
+                cli.printStdout("  {s}✓ Configured azure-foundry{s} · {s} · {s} {s}(settings in ~/.badger/config.json){s}\n\n", .{
+                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, md.RESET,
+                });
+            }
         },
         .ollama => {
             if (!cli.is_tty or cli.json_mode) {
@@ -3346,7 +3692,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             }
             const cur_url = providerResolvedUrl(cli, &user_cfg, .custom);
             const cur_model = providerResolvedModel(cli, &user_cfg, .custom);
-            const had_existing_key = providerHasKey(cli, &user_cfg, home, .custom);
+            const had_existing_key = providerHasKey(cli, home, .custom);
 
             const raw_url = promptInputCardTty(
                 cli,
@@ -3393,11 +3739,12 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             var loaded_cred: ?auth.LoadedCredential = null;
             defer if (loaded_cred) |*lc| lc.deinit(cli.gpa);
             const final_key: []const u8 = if (key_trim.len > 0) key_trim else blk: {
-                if (user_cfg.getProviderConfig(.custom)) |sp| {
-                    if (sp.api_key) |k| if (k.len > 0) break :blk k;
-                }
                 if (cli.agent.provider_config.preset == .custom and cli.agent.provider_config.api_key.len > 0) {
                     break :blk cli.agent.provider_config.api_key;
+                }
+                if (cli.env) |e| {
+                    const ek = types.ProviderPreset.custom.resolveApiKeyFromEnv(e);
+                    if (ek.len > 0) break :blk ek;
                 }
                 if (auth.loadApiKey(cli.gpa, cli.io, home, "custom")) |lc| {
                     loaded_cred = lc;
@@ -3405,6 +3752,10 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
                 }
                 break :blk "";
             };
+            if (final_key.len == 0) {
+                cli.printStdout("  {s}Cancelled: API key is required for custom provider.{s}\n\n", .{ md.FG_RED, md.RESET });
+                return;
+            }
 
             const url_dup = try cli.dupeCfg(url_trim);
             const model_dup = try cli.dupeCfg(model_trim);
@@ -3418,19 +3769,26 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            if (key_dup.len > 0) {
-                _ = auth.saveApiKey(cli.gpa, cli.io, home, "custom", key_dup) catch {};
+            var key_saved_label: ?[]const u8 = null;
+            if (key_trim.len > 0) {
+                const backend = auth.saveApiKey(cli.gpa, cli.io, home, "custom", key_dup) catch .auth_file;
+                key_saved_label = backend.label();
             }
             config.saveProviderConfig(cli.gpa, cli.io, home, .custom, .{
                 .base_url = url_dup,
                 .model = model_dup,
-                .api_key = if (key_dup.len > 0) key_dup else null,
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
-            cli.printStdout("  {s}✓ Configured custom provider{s} · {s} · {s} {s}(saved to ~/.badger/config.json){s}\n\n", .{
-                md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, md.RESET,
-            });
+            if (key_saved_label) |lbl| {
+                cli.printStdout("  {s}✓ Configured custom provider{s} · {s} · {s} {s}(settings in ~/.badger/config.json, key in {s}){s}\n\n", .{
+                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, lbl, md.RESET,
+                });
+            } else {
+                cli.printStdout("  {s}✓ Configured custom provider{s} · {s} · {s} {s}(settings in ~/.badger/config.json){s}\n\n", .{
+                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, md.RESET,
+                });
+            }
         },
     }
 }
@@ -4605,4 +4963,26 @@ test "layoutComposerText wraps text and tracks cursor row/col across UTF-8" {
     defer lay_mid.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), lay_mid.cur_row);
     try std.testing.expectEqual(@as(usize, 8), lay_mid.cur_col);
+}
+
+test "moveCursorVertical navigates multiline composer text" {
+    const text = "hello\nworld!\nend";
+    // Line 1 col 3 ('l' in "world!") -> up to line 0 col 3 ('l' in "hello")
+    try std.testing.expectEqual(@as(?usize, 3), moveCursorVertical(text, 9, -1));
+    // Line 1 col 5 ('!' in "world!") -> down to line 2 clamped to end (len 16)
+    try std.testing.expectEqual(@as(?usize, 16), moveCursorVertical(text, 11, 1));
+    // Already on top/bottom line returns null (allows history cycling)
+    try std.testing.expectEqual(@as(?usize, null), moveCursorVertical(text, 2, -1));
+    try std.testing.expectEqual(@as(?usize, null), moveCursorVertical(text, 14, 1));
+}
+
+test "detectImageMime and unescapePastedPath handle quoted and escaped paths" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqualStrings("image/png", detectImageMime("/tmp/shot.PNG").?);
+    try std.testing.expectEqualStrings("image/jpeg", detectImageMime("photo.jpeg").?);
+    try std.testing.expect(detectImageMime("notes.txt") == null);
+
+    const p1 = try unescapePastedPath(gpa, "'/Users/me/My\\ Screen.png'");
+    defer gpa.free(p1);
+    try std.testing.expectEqualStrings("/Users/me/My Screen.png", p1);
 }
