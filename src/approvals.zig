@@ -393,7 +393,9 @@ pub fn isPathInsideWorkspace(path: []const u8, workspace_cwd: []const u8) bool {
     if (trimmed[0] == '/') {
         if (workspace_cwd.len == 0 or workspace_cwd[0] != '/') return false;
         const clean_cwd = std.mem.trimEnd(u8, workspace_cwd, "/");
-        if (clean_cwd.len == 0) return false;
+        if (clean_cwd.len == 0) {
+            return relativePathStaysInside(trimmed[1..]);
+        }
         if (std.mem.eql(u8, trimmed, clean_cwd)) return true;
         if (!std.mem.startsWith(u8, trimmed, clean_cwd) or trimmed[clean_cwd.len] != '/') {
             return false;
@@ -990,6 +992,8 @@ test "smart mode auto-allows safe read-only bash commands and pipelines" {
     const safe_cmds = [_][]const u8{
         "{\"command\":\"git status\"}",
         "{\"command\":\"git diff --stat\"}",
+        "{\"command\":\"git grep -e --output\"}",
+        "{\"command\":\"git diff -- --output\"}",
         "{\"command\":\"git log -n 5 --oneline\"}",
         "{\"command\":\"git branch -a\"}",
         "{\"command\":\"ls -la src | head -n 20\"}",
@@ -1157,4 +1161,8 @@ test "workspace edit policy blocks in-workspace symlink escaping outside workspa
     try std.testing.expect(ev_dangling.needs_prompt);
     try std.testing.expectEqual(RiskLevel.outside_workspace, ev_dangling.risk);
     try std.testing.expect(ev_dangling.allow_scope == .none);
+
+    // Root directory "/" is a valid workspace root for containment checks
+    try std.testing.expect(isPathInsideWorkspace("/tmp/foo.txt", "/"));
+    try std.testing.expect(isPathInsideWorkspace("/", "/"));
 }
