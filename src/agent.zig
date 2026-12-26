@@ -123,6 +123,9 @@ pub const Agent = struct {
             session.appendMessage(self.gpa, self.io, sid, self.name, user_msg) catch {};
         }
 
+        self.hub.plugin_mgr.bindToolProviderHandler("peers", self, callPeerToolProvider);
+        defer self.hub.plugin_mgr.bindToolProviderHandler("peers", null, null);
+
         var tool_defs: std.ArrayList(types.ToolDef) = .empty;
         defer tool_defs.deinit(self.gpa);
         try self.hub.plugin_mgr.appendToolDefs(&tool_defs);
@@ -270,21 +273,6 @@ pub const Agent = struct {
             if (try self.hub.plugin_mgr.tryCallTool(tc.name, tc.arguments)) |plugin_out| {
                 break :blk plugin_out;
             }
-            if (self.hub.plugin_mgr.isPluginEnabled("peers")) {
-                if (try self.tryExecPeerTool(tc.name, tc.arguments)) |peer_out| {
-                    break :blk peer_out;
-                }
-            }
-            if (self.hub.plugin_mgr.isPluginEnabled("core-tools")) {
-                if (std.mem.eql(u8, tc.name, "read_file")) {
-                    if (try self.tryReadPluginSkill(tc.arguments)) |skill_out| {
-                        break :blk skill_out;
-                    }
-                }
-                if (try tools.executeBuiltin(self.gpa, self.io, tc.name, tc.arguments)) |builtin_out| {
-                    break :blk builtin_out;
-                }
-            }
             if (try self.hub.mcp_mgr.tryCallTool(tc.name, tc.arguments)) |mcp_text| {
                 break :blk .{
                     .summary = try std.fmt.allocPrint(self.gpa, "{s} (mcp ok)", .{tc.name}),
@@ -311,21 +299,14 @@ pub const Agent = struct {
         return outcome;
     }
 
-    fn tryReadPluginSkill(self: *Agent, arguments_json: []const u8) !?tools.ToolOutcome {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{}) catch return null;
-        defer parsed.deinit();
-        const path = getStr(parsed.value, "path") orelse return null;
-        if (!std.mem.startsWith(u8, path, "plugin://")) return null;
-        const body = self.hub.plugin_mgr.readPluginSkill(path) orelse return .{
-            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s} (not found)", .{path}),
-            .output = try std.fmt.allocPrint(self.gpa, "Plugin skill not found or plugin disabled: {s}", .{path}),
-            .is_error = true,
-        };
-        return .{
-            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s}", .{path}),
-            .output = try self.gpa.dupe(u8, body),
-            .is_error = false,
-        };
+    fn callPeerToolProvider(
+        _: *@import("plugins.zig").PluginManager,
+        ctx: ?*anyopaque,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+    ) !?tools.ToolOutcome {
+        const self: *Agent = @ptrCast(@alignCast(ctx orelse return null));
+        return self.tryExecPeerTool(tool_name, arguments_json);
     }
 
     fn tryExecPeerTool(self: *Agent, name: []const u8, arguments_json: []const u8) !?tools.ToolOutcome {

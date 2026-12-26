@@ -487,11 +487,26 @@ pub const RpcPluginProcess = struct {
     }
 };
 
+pub const ToolProviderCallFn = *const fn (
+    pm: *PluginManager,
+    ctx: ?*anyopaque,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+) anyerror!?tools.ToolOutcome;
+
+pub const ToolProvider = struct {
+    plugin_name: []const u8,
+    definitions: []const types.ToolDef,
+    ctx: ?*anyopaque = null,
+    call: ?ToolProviderCallFn = null,
+};
+
 pub const PluginManager = struct {
     gpa: std.mem.Allocator,
     io: Io,
     ui_host: ui.UiHost,
     plugins: std.ArrayList(LoadedPlugin) = .empty,
+    providers: std.ArrayList(ToolProvider) = .empty,
     peer_profiles: std.ArrayList(PeerProfile) = .empty,
     rpc_plugins: std.ArrayList(*RpcPluginProcess) = .empty,
     tools: std.ArrayList(RegisteredTool) = .empty,
@@ -511,6 +526,7 @@ pub const PluginManager = struct {
     pub fn deinit(self: *PluginManager) void {
         self.clearLoaded();
         self.plugins.deinit(self.gpa);
+        self.providers.deinit(self.gpa);
         self.peer_profiles.deinit(self.gpa);
         self.rpc_plugins.deinit(self.gpa);
         self.tools.deinit(self.gpa);
@@ -550,6 +566,35 @@ pub const PluginManager = struct {
         self.ui_host.clearAll();
     }
 
+    pub fn registerToolProvider(self: *PluginManager, provider: ToolProvider) !void {
+        for (self.providers.items) |*existing| {
+            if (std.mem.eql(u8, existing.plugin_name, provider.plugin_name)) {
+                existing.definitions = provider.definitions;
+                if (provider.call != null) {
+                    existing.ctx = provider.ctx;
+                    existing.call = provider.call;
+                }
+                return;
+            }
+        }
+        try self.providers.append(self.gpa, provider);
+    }
+
+    pub fn bindToolProviderHandler(
+        self: *PluginManager,
+        plugin_name: []const u8,
+        ctx: ?*anyopaque,
+        call: ?ToolProviderCallFn,
+    ) void {
+        for (self.providers.items) |*existing| {
+            if (std.mem.eql(u8, existing.plugin_name, plugin_name)) {
+                existing.ctx = ctx;
+                existing.call = call;
+                return;
+            }
+        }
+    }
+
     pub fn registerBuiltins(self: *PluginManager) !void {
         const builtins = [_]struct { name: []const u8, desc: []const u8 }{
             .{ .name = "core-tools", .desc = "Built-in file and shell tools (read_file, write_file, edit_file, list_files, grep, bash)" },
@@ -567,6 +612,47 @@ pub const PluginManager = struct {
                 .enabled = !self.isDisabledByConfig(b.name),
             });
         }
+        try self.registerToolProvider(.{
+            .plugin_name = "core-tools",
+            .definitions = tools.builtin_tool_defs,
+            .call = callCoreToolsProvider,
+        });
+        try self.registerToolProvider(.{
+            .plugin_name = "peers",
+            .definitions = tools.peer_tool_defs,
+        });
+    }
+
+    fn callCoreToolsProvider(
+        pm: *PluginManager,
+        _: ?*anyopaque,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+    ) !?tools.ToolOutcome {
+        if (std.mem.eql(u8, tool_name, "read_file")) {
+            if (try pm.tryReadPluginSkill(arguments_json)) |skill_out| {
+                return skill_out;
+            }
+        }
+        return tools.executeBuiltin(pm.gpa, pm.io, tool_name, arguments_json);
+    }
+
+    fn tryReadPluginSkill(self: *PluginManager, arguments_json: []const u8) !?tools.ToolOutcome {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{}) catch return null;
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const path = getStr(parsed.value.object, "path") orelse return null;
+        if (!std.mem.startsWith(u8, path, "plugin://")) return null;
+        const body = self.readPluginSkill(path) orelse return .{
+            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s} (not found)", .{path}),
+            .output = try std.fmt.allocPrint(self.gpa, "Plugin skill not found or plugin disabled: {s}", .{path}),
+            .is_error = true,
+        };
+        return .{
+            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s}", .{path}),
+            .output = try self.gpa.dupe(u8, body),
+            .is_error = false,
+        };
     }
 
     /// Loads built-in plugins, `.badger/config.json`, `.badger/plugins/*/plugin.json`,
@@ -1269,8 +1355,8 @@ pub const PluginManager = struct {
         }
     }
 
-    /// Appends all active tool definitions (external plugins first so they can override built-ins,
-    /// then enabled built-in `core-tools` and `peers`).
+    /// Appends all active tool definitions (external RPC plugins first so they can override
+    /// built-in providers, then all enabled in-process ToolProviders).
     pub fn appendToolDefs(self: *const PluginManager, out: *std.ArrayList(types.ToolDef)) !void {
         // 1. Enabled external RPC plugin tools
         for (self.tools.items) |t| {
@@ -1282,17 +1368,10 @@ pub const PluginManager = struct {
             });
         }
 
-        // 2. Built-in core-tools (skip any tool overridden by an enabled external plugin)
-        if (self.isPluginEnabled("core-tools")) {
-            for (tools.builtin_tool_defs) |def| {
-                if (self.hasActiveExternalTool(def.name)) continue;
-                try out.append(self.gpa, def);
-            }
-        }
-
-        // 3. Built-in peers tools
-        if (self.isPluginEnabled("peers")) {
-            for (tools.peer_tool_defs) |def| {
+        // 2. Enabled in-process tool providers (skip any tool overridden by an external plugin)
+        for (self.providers.items) |p| {
+            if (!self.isPluginEnabled(p.plugin_name)) continue;
+            for (p.definitions) |def| {
                 if (self.hasActiveExternalTool(def.name)) continue;
                 try out.append(self.gpa, def);
             }
@@ -1342,6 +1421,23 @@ pub const PluginManager = struct {
             defer self.gpa.free(resp);
 
             return try self.parseToolCallResponse(tool_name, resp);
+        }
+
+        // Fall back to enabled in-process tool providers
+        for (self.providers.items) |p| {
+            if (!self.isPluginEnabled(p.plugin_name)) continue;
+            const call_fn = p.call orelse continue;
+            var declares_tool = false;
+            for (p.definitions) |def| {
+                if (std.mem.eql(u8, def.name, tool_name)) {
+                    declares_tool = true;
+                    break;
+                }
+            }
+            if (!declares_tool) continue;
+            if (try call_fn(self, p.ctx, tool_name, arguments_json)) |out| {
+                return out;
+            }
         }
         return null;
     }
@@ -1814,4 +1910,25 @@ test "PluginManager inline virtual plugin skills" {
     try pm.appendPluginSkillsFromJson(parsed.value.array.items, "inline-p", ".", false);
     const body = pm.readPluginSkill("plugin://inline-p/skills/inline-skill/SKILL.md").?;
     try std.testing.expectEqualStrings("Follow inline rules.", body);
+}
+
+test "PluginManager dispatches core-tools through ToolProvider and respects disable" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    try pm.registerBuiltins();
+
+    var out = (try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}")).?;
+    defer out.deinit(gpa);
+    try std.testing.expect(!out.is_error);
+
+    try std.testing.expect(try pm.togglePlugin("core-tools", false, &hr, &mm));
+    try std.testing.expect((try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}")) == null);
 }
