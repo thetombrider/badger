@@ -255,7 +255,7 @@ pub const ApprovalPolicy = struct {
             const trimmed = std.mem.trim(u8, seg, " \t\r\n");
             if (trimmed.len == 0) continue;
             count += 1;
-            if (isSafeReadOnlySegment(trimmed)) continue;
+            if (self.mode == .smart and isSafeReadOnlySegment(trimmed)) continue;
             if (!self.segmentMatchesPrefix(trimmed)) return false;
         }
         return count > 0;
@@ -1029,6 +1029,16 @@ test "session command prefix allow matches subcommands and safe chains" {
     var ev4 = try policy.evaluate("bash", "{\"command\":\"zig build && npm publish\"}", "/repo", false);
     defer ev4.deinit(gpa);
     try std.testing.expect(ev4.needs_prompt);
+
+    // In strict mode, an allowed prefix must NOT auto-allow unrelated read-only commands
+    policy.mode = .strict;
+    var ev_strict_ro = try policy.evaluate("bash", "{\"command\":\"git status\"}", "/repo", false);
+    defer ev_strict_ro.deinit(gpa);
+    try std.testing.expect(ev_strict_ro.needs_prompt);
+
+    var ev_strict_ok = try policy.evaluate("bash", "{\"command\":\"zig build test\"}", "/repo", false);
+    defer ev_strict_ok.deinit(gpa);
+    try std.testing.expect(!ev_strict_ok.needs_prompt);
 }
 
 test "workspace edit policy protects sensitive and outside-workspace files" {
