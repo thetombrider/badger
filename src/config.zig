@@ -300,8 +300,9 @@ pub fn updatePwdApprovals(
         current.allowed_commands.clearRetainingCapacity();
     }
     if (upd.set_mode) |m| {
+        const new_mode: ?[]u8 = if (m.len > 0) try gpa.dupe(u8, m) else null;
         if (current.approval_mode) |old| gpa.free(old);
-        current.approval_mode = if (m.len > 0) try gpa.dupe(u8, m) else null;
+        current.approval_mode = new_mode;
     }
     if (upd.set_workspace_edits) |we| {
         current.allow_workspace_edits = we;
