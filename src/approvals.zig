@@ -357,6 +357,10 @@ fn checkResolvedPathDepth(gpa: std.mem.Allocator, io: Io, path: []const u8, real
             defer gpa.free(real_probe);
             if (isSensitivePath(real_probe)) return .sensitive;
             if (!isPathInsideWorkspace(real_probe, real_ws)) return .outside_workspace;
+            if (probe.len < path.len) {
+                const suffix = path[probe.len..];
+                if (!relativePathStaysInside(suffix)) return .outside_workspace;
+            }
             return .ok;
         } else |_| {
             // Detect dangling symlinks before falling back to the parent directory.
@@ -376,7 +380,6 @@ fn checkResolvedPathDepth(gpa: std.mem.Allocator, io: Io, path: []const u8, real
                 defer gpa.free(resolved_dest);
 
                 if (isSensitivePath(resolved_dest)) return .sensitive;
-                if (!isPathInsideWorkspace(resolved_dest, real_ws)) return .outside_workspace;
                 return checkResolvedPathDepth(gpa, io, resolved_dest, real_ws, depth + 1);
             } else |_| {}
             probe = std.fs.path.dirname(probe) orelse break;
@@ -1161,6 +1164,13 @@ test "workspace edit policy blocks in-workspace symlink escaping outside workspa
     try std.testing.expect(ev_dangling.needs_prompt);
     try std.testing.expectEqual(RiskLevel.outside_workspace, ev_dangling.risk);
     try std.testing.expect(ev_dangling.allow_scope == .none);
+
+    // Dangling symlink pointing inside the workspace through a workspace alias must still be allowed
+    try Io.Dir.cwd().symLink(io, ws, "/tmp/badger-approval-symlink-test/ws_alias", .{ .is_directory = true });
+    try Io.Dir.cwd().symLink(io, "/tmp/badger-approval-symlink-test/ws_alias/inside-new.txt", "/tmp/badger-approval-symlink-test/ws/in_alias", .{});
+    var ev_alias = try policy.evaluateWithIo(io, "write_file", "{\"path\":\"in_alias\"}", ws, false);
+    defer ev_alias.deinit(gpa);
+    try std.testing.expect(!ev_alias.needs_prompt);
 
     // Root directory "/" is a valid workspace root for containment checks
     try std.testing.expect(isPathInsideWorkspace("/tmp/foo.txt", "/"));
