@@ -344,7 +344,14 @@ fn checkResolvedSymlinkTarget(gpa: std.mem.Allocator, io: Io, target: []const u8
         null;
     defer if (candidate_owned) |c| gpa.free(c);
 
-    var probe: []const u8 = candidate_owned orelse target;
+    return checkResolvedPathDepth(gpa, io, candidate_owned orelse target, real_ws, 0);
+}
+
+fn checkResolvedPathDepth(gpa: std.mem.Allocator, io: Io, path: []const u8, real_ws: []const u8, depth: usize) ResolvedCheck {
+    if (depth > 8) return .outside_workspace;
+
+    var probe: []const u8 = path;
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     while (probe.len > 0) {
         if (Io.Dir.cwd().realPathFileAlloc(io, probe, gpa)) |real_probe| {
             defer gpa.free(real_probe);
@@ -352,6 +359,26 @@ fn checkResolvedSymlinkTarget(gpa: std.mem.Allocator, io: Io, target: []const u8
             if (!isPathInsideWorkspace(real_probe, real_ws)) return .outside_workspace;
             return .ok;
         } else |_| {
+            // Detect dangling symlinks before falling back to the parent directory.
+            if (Io.Dir.cwd().readLink(io, probe, &link_buf)) |link_len| {
+                const link_target = link_buf[0..link_len];
+                if (isSensitivePath(link_target)) return .sensitive;
+
+                const resolved_dest: []u8 = if (link_target.len > 0 and link_target[0] == '/')
+                    gpa.dupe(u8, link_target) catch return .outside_workspace
+                else blk: {
+                    const parent = std.fs.path.dirname(probe) orelse ".";
+                    const real_parent = Io.Dir.cwd().realPathFileAlloc(io, parent, gpa) catch
+                        (gpa.dupe(u8, parent) catch return .outside_workspace);
+                    defer gpa.free(real_parent);
+                    break :blk std.fmt.allocPrint(gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, real_parent, "/"), link_target }) catch return .outside_workspace;
+                };
+                defer gpa.free(resolved_dest);
+
+                if (isSensitivePath(resolved_dest)) return .sensitive;
+                if (!isPathInsideWorkspace(resolved_dest, real_ws)) return .outside_workspace;
+                return checkResolvedPathDepth(gpa, io, resolved_dest, real_ws, depth + 1);
+            } else |_| {}
             probe = std.fs.path.dirname(probe) orelse break;
         }
     }
@@ -1106,4 +1133,12 @@ test "workspace edit policy blocks in-workspace symlink escaping outside workspa
     try std.testing.expect(ev.needs_prompt);
     try std.testing.expectEqual(RiskLevel.outside_workspace, ev.risk);
     try std.testing.expect(ev.allow_scope == .none);
+
+    // Dangling symlink pointing to a non-existent file outside the workspace must also be blocked
+    try Io.Dir.cwd().symLink(io, "/tmp/badger-approval-symlink-test/outside/new-file.txt", "/tmp/badger-approval-symlink-test/ws/dangling", .{});
+    var ev_dangling = try policy.evaluateWithIo(io, "write_file", "{\"path\":\"dangling\"}", ws, false);
+    defer ev_dangling.deinit(gpa);
+    try std.testing.expect(ev_dangling.needs_prompt);
+    try std.testing.expectEqual(RiskLevel.outside_workspace, ev_dangling.risk);
+    try std.testing.expect(ev_dangling.allow_scope == .none);
 }
