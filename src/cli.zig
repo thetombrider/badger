@@ -2288,6 +2288,19 @@ fn formatTokens(gpa: std.mem.Allocator, tok: u64) []u8 {
     return std.fmt.allocPrint(gpa, "{d} tok", .{tok}) catch return gpa.dupe(u8, "0 tok") catch unreachable;
 }
 
+fn termRows() usize {
+    if (builtin.os.tag == .linux) {
+        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
+        if (rc == 0 and ws.row >= 6) return ws.row;
+    } else if (builtin.os.tag == .macos) {
+        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        const tiocgwinsz = 0x40087468; // Darwin's TIOCGWINSZ
+        if (std.c.ioctl(std.posix.STDOUT_FILENO, tiocgwinsz, &ws) == 0 and ws.row >= 6) return ws.row;
+    }
+    return 24;
+}
+
 fn termCols() usize {
     if (builtin.os.tag == .linux) {
         var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
@@ -2610,7 +2623,7 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
         } else |_| {}
 
         if (cli.queued_input.items.len > 0) {
-            card_rows += writeQueuedMessagesCard(cli.gpa, &aw.writer, cli.queued_input.items, cli.queue_selected, cols) catch 0;
+            card_rows += writeQueuedMessagesCard(cli.gpa, &aw.writer, cli.queued_input.items, cli.queue_selected, cols, termRows()) catch 0;
         }
     }
 
@@ -4792,6 +4805,7 @@ fn writeQueuedMessagesCard(
     items: []const []const u8,
     selected: ?usize,
     cols: usize,
+    term_rows: usize,
 ) !usize {
     if (items.len == 0) return 0;
 
@@ -4817,7 +4831,13 @@ fn writeQueuedMessagesCard(
     try w.print("{s}\n", .{md.RESET});
     rows += 1;
 
-    const max_vis: usize = 6;
+    const compact = term_rows <= 16;
+    const max_lines_per_item: usize = if (compact) 1 else 2;
+    const budget = if (compact)
+        @max(@as(usize, 1), term_rows -| 9)
+    else
+        @max(@as(usize, 2), (term_rows -| 9) / 2);
+    const max_vis: usize = @min(@as(usize, 6), budget);
     const vis_count = @min(items.len, max_vis);
     const win_start: usize = if (eff_sel) |sel| blk: {
         if (sel >= vis_count) break :blk sel - vis_count + 1;
@@ -4840,17 +4860,17 @@ fn writeQueuedMessagesCard(
         var wrapped = try wrapTextUtf8(gpa, msg, msg_avail);
         defer wrapped.deinit(gpa);
 
-        const max_lines_per_item: usize = 2;
         const line_count = @min(wrapped.items.len, max_lines_per_item);
         const has_more = wrapped.items.len > max_lines_per_item;
 
         const first_line = if (line_count > 0) wrapped.items[0] else "";
+        const first_ell = if (line_count == 1 and has_more) "…" else "";
         if (is_sel) {
-            try w.print("  {s}│{s} {s}{s}› {s} {s}{s}{s}{s}", .{
-                border_col, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, num_str, md.RESET, md.BG_SURFACE, md.FG_HEADING, first_line,
+            try w.print("  {s}│{s} {s}{s}› {s} {s}{s}{s}{s}{s}", .{
+                border_col, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, num_str, md.RESET, md.BG_SURFACE, md.FG_HEADING, first_line, first_ell,
             });
             if (hint.len > 0) {
-                const used = prefix_cols + utf8DisplayCols(first_line) + hint.len;
+                const used = prefix_cols + utf8DisplayCols(first_line) + (if (first_ell.len > 0) @as(usize, 1) else 0) + hint.len;
                 const pad = if (inner_w > used + 1) inner_w - used - 1 else 0;
                 var p: usize = 0;
                 while (p < pad) : (p += 1) try w.writeByte(' ');
@@ -4858,8 +4878,8 @@ fn writeQueuedMessagesCard(
             }
             try w.print(" {s}\n", .{md.RESET});
         } else {
-            try w.print("  {s}│{s}   {s}{s}{s} {s}{s}{s}\n", .{
-                border_col, md.RESET, md.FG_DIM, num_str, md.RESET, md.FG_TEXT, first_line, md.RESET,
+            try w.print("  {s}│{s}   {s}{s}{s} {s}{s}{s}{s}\n", .{
+                border_col, md.RESET, md.FG_DIM, num_str, md.RESET, md.FG_TEXT, first_line, first_ell, md.RESET,
             });
         }
         rows += 1;
@@ -5593,7 +5613,7 @@ test "writeQueuedMessagesCard renders stacked messages with exact row count" {
 
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    const rows = try writeQueuedMessagesCard(gpa, &aw.writer, &items, 1, 88);
+    const rows = try writeQueuedMessagesCard(gpa, &aw.writer, &items, 1, 88, 24);
     const out = aw.written();
 
     var newlines: usize = 0;
