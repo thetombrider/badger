@@ -43,6 +43,7 @@ pub const CliContext = struct {
     working_total_tokens: u64 = 0,
     working_draft: std.ArrayList(u8) = .empty,
     queued_input: std.ArrayList([]u8) = .empty,
+    queue_selected: ?usize = null,
     pending_events: std.ArrayList([]u8) = .empty,
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     prompt_active: bool = false,
@@ -190,7 +191,16 @@ fn onTextDelta(ctx_ptr: ?*anyopaque, chunk: []const u8) void {
     cli.renderer.feed(chunk, cli, cb);
 }
 
-fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, render_lines: []const []const u8, is_error: bool) void {
+fn onToolResult(
+    ctx_ptr: ?*anyopaque,
+    agent_name: []const u8,
+    tool_name: []const u8,
+    tool_args: []const u8,
+    summary: []const u8,
+    tool_output: []const u8,
+    render_lines: []const []const u8,
+    is_error: bool,
+) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (cli.stream_json) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
@@ -224,52 +234,460 @@ fn onToolResult(ctx_ptr: ?*anyopaque, agent_name: []const u8, tool_name: []const
     const repaint = suspendWorkingComposerLocked(cli);
     defer restoreWorkingComposerLocked(cli, repaint);
     cli.flushMarkdownLocked();
-    const dot_color = if (is_error) md.FG_RED else if (approval != null) md.FG_GREEN else md.FG_DIM;
-    const dot = if (is_error) "✗" else if (approval != null) "✓" else "●";
-    const approval_label = if (approval) |allowed| (if (allowed) "Approved · " else "Denied · ") else "";
-    const display = if (approval == false) ToolDisplay{ .detail = tool_name } else toolDisplay(summary, is_error);
+
+    const cols = if (cli.is_tty) termCols() else 100;
     const local = std.mem.eql(u8, agent_name, cli.agent.name);
 
-    const line = if (cli.is_tty)
-        std.fmt.allocPrint(
-            cli.gpa,
-            "  {s}{s}{s} {s}{s}{s}{s}{s}{s}{s}{s}{s}\n",
-            .{
-                dot_color,                 dot,                           md.RESET,
-                md.agentColor(agent_name), if (local) "" else agent_name, md.RESET,
-                if (local) "" else " · ",
-                md.FG_SECONDARY,           approval_label,                display.verb,
-                display.detail,            md.RESET,
-            },
-        ) catch return
-    else
-        std.fmt.allocPrint(cli.gpa, "  {s} [{s}] {s}\n", .{ dot, agent_name, summary }) catch return;
-    defer cli.gpa.free(line);
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+    writeToolCallBlock(
+        cli.gpa,
+        &aw.writer,
+        cli.is_tty,
+        cols,
+        agent_name,
+        local,
+        tool_name,
+        tool_args,
+        summary,
+        tool_output,
+        render_lines,
+        approval,
+        is_error,
+    ) catch return;
 
-    Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-
-    // Tier-2 custom tool rendering lines supplied by plugin
-    for (render_lines) |rl| {
-        const rline = if (cli.is_tty)
-            std.fmt.allocPrint(cli.gpa, "    {s}│{s} {s}{s}\n", .{ md.FG_DIM, md.RESET, rl, md.RESET }) catch continue
-        else
-            std.fmt.allocPrint(cli.gpa, "    | {s}\n", .{rl}) catch continue;
-        defer cli.gpa.free(rline);
-        Io.File.stderr().writeStreamingAll(cli.io, rline) catch {};
-    }
+    Io.File.stderr().writeStreamingAll(cli.io, aw.written()) catch {};
 }
 
 const ToolDisplay = struct { verb: []const u8 = "", detail: []const u8 };
 
 fn toolDisplay(summary: []const u8, is_error: bool) ToolDisplay {
-    if (std.mem.startsWith(u8, summary, "bash `")) return .{ .detail = summary["bash ".len..] };
+    if (std.mem.startsWith(u8, summary, "bash `")) return .{ .verb = "Bash ", .detail = summary["bash ".len..] };
+    if (std.mem.startsWith(u8, summary, "bash ")) return .{ .verb = "Bash ", .detail = summary["bash ".len..] };
+    if (std.mem.startsWith(u8, summary, "read_file ")) return .{ .verb = "Read ", .detail = summary["read_file ".len..] };
+    if (std.mem.startsWith(u8, summary, "edit_file ")) return .{ .verb = "Edit ", .detail = summary["edit_file ".len..] };
+    if (std.mem.startsWith(u8, summary, "write_file ")) return .{ .verb = "Write ", .detail = summary["write_file ".len..] };
+    if (std.mem.startsWith(u8, summary, "list_files ")) return .{ .verb = "List ", .detail = summary["list_files ".len..] };
+    if (std.mem.startsWith(u8, summary, "grep ")) return .{ .verb = "Grep ", .detail = summary["grep ".len..] };
     if (is_error) return .{ .detail = summary };
     if (std.mem.startsWith(u8, summary, "spawn_agent ") and std.mem.endsWith(u8, summary, " (process started)")) {
-        return .{ .verb = "Started ", .detail = summary["spawn_agent ".len .. summary.len - " (process started)".len] };
+        return .{ .verb = "Spawn ", .detail = summary["spawn_agent ".len .. summary.len - " (process started)".len] };
     }
-    if (std.mem.startsWith(u8, summary, "read_file ")) return .{ .verb = "Read ", .detail = summary["read_file ".len..] };
-    if (std.mem.startsWith(u8, summary, "send_message -> ")) return .{ .verb = "Sent message to ", .detail = summary["send_message -> ".len..] };
+    if (std.mem.startsWith(u8, summary, "send_message -> ")) return .{ .verb = "Sent to ", .detail = summary["send_message -> ".len..] };
     return .{ .detail = summary };
+}
+
+const ToolLineKind = enum {
+    command,
+    diff_add,
+    diff_del,
+    meta,
+    err,
+    normal,
+};
+
+const ToolContentLine = struct {
+    kind: ToolLineKind,
+    text: []u8,
+};
+
+fn deinitToolContentLines(gpa: std.mem.Allocator, list: *std.ArrayList(ToolContentLine)) void {
+    for (list.items) |item| gpa.free(item.text);
+    list.deinit(gpa);
+}
+
+fn appendToolLine(gpa: std.mem.Allocator, list: *std.ArrayList(ToolContentLine), kind: ToolLineKind, text: []const u8) !void {
+    try list.append(gpa, .{
+        .kind = kind,
+        .text = try gpa.dupe(u8, text),
+    });
+}
+
+fn appendPrefixedLines(
+    gpa: std.mem.Allocator,
+    list: *std.ArrayList(ToolContentLine),
+    text: []const u8,
+    first_prefix: []const u8,
+    cont_prefix: []const u8,
+    kind: ToolLineKind,
+    max_lines: usize,
+    more_label: []const u8,
+) !void {
+    if (text.len == 0) return;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var total: usize = 0;
+    var emitted: usize = 0;
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        // Skip a single trailing empty line after a final '\n'
+        if (line.len == 0 and it.peek() == null) break;
+        total += 1;
+        if (emitted < max_lines) {
+            const pref = if (emitted == 0) first_prefix else cont_prefix;
+            const formatted = try std.fmt.allocPrint(gpa, "{s}{s}", .{ pref, line });
+            errdefer gpa.free(formatted);
+            try list.append(gpa, .{ .kind = kind, .text = formatted });
+            emitted += 1;
+        }
+    }
+    if (total > emitted) {
+        const more = try std.fmt.allocPrint(gpa, "… (+{d} more {s})", .{ total - emitted, more_label });
+        errdefer gpa.free(more);
+        try list.append(gpa, .{ .kind = .meta, .text = more });
+    }
+}
+
+fn jsonStringField(val: std.json.Value, key: []const u8) ?[]const u8 {
+    if (val != .object) return null;
+    const v = val.object.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn buildToolContentLines(
+    gpa: std.mem.Allocator,
+    tool_name: []const u8,
+    tool_args: []const u8,
+    tool_output: []const u8,
+    is_error: bool,
+) !std.ArrayList(ToolContentLine) {
+    var lines: std.ArrayList(ToolContentLine) = .empty;
+    errdefer deinitToolContentLines(gpa, &lines);
+
+    var parsed_opt: ?std.json.Parsed(std.json.Value) = if (tool_args.len > 0)
+        std.json.parseFromSlice(std.json.Value, gpa, tool_args, .{}) catch null
+    else
+        null;
+    defer if (parsed_opt) |*p| p.deinit();
+
+    if (std.mem.eql(u8, tool_name, "bash")) {
+        if (parsed_opt) |p| {
+            if (jsonStringField(p.value, "command")) |cmd| {
+                try appendPrefixedLines(gpa, &lines, cmd, "$ ", "  ", .command, 4, "command lines");
+            }
+        }
+        var it = std.mem.splitScalar(u8, tool_output, '\n');
+        var in_stderr = false;
+        var emitted: usize = 0;
+        var extra: usize = 0;
+        const max_out: usize = 8;
+        while (it.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (std.mem.startsWith(u8, line, "[exit ") and std.mem.endsWith(u8, line, "]") and it.peek() == null) break;
+            if (std.mem.eql(u8, line, "[stderr]")) {
+                in_stderr = true;
+                continue;
+            }
+            if (line.len == 0 and it.peek() == null) break;
+            if (emitted < max_out) {
+                const kind: ToolLineKind = if (in_stderr or is_error) .err else .normal;
+                try appendToolLine(gpa, &lines, kind, line);
+                emitted += 1;
+            } else {
+                extra += 1;
+            }
+        }
+        if (extra > 0) {
+            const more = try std.fmt.allocPrint(gpa, "… (+{d} more lines · Ctrl+O)", .{extra});
+            errdefer gpa.free(more);
+            try lines.append(gpa, .{ .kind = .meta, .text = more });
+        }
+        return lines;
+    }
+
+    if (std.mem.eql(u8, tool_name, "edit_file")) {
+        if (is_error) {
+            try appendPrefixedLines(gpa, &lines, tool_output, "", "", .err, 6, "lines");
+            return lines;
+        }
+        if (parsed_opt) |p| {
+            if (jsonStringField(p.value, "old_string")) |old_s| {
+                try appendPrefixedLines(gpa, &lines, old_s, "- ", "- ", .diff_del, 6, "removed lines");
+            }
+            if (jsonStringField(p.value, "new_string")) |new_s| {
+                try appendPrefixedLines(gpa, &lines, new_s, "+ ", "+ ", .diff_add, 6, "added lines");
+            }
+        }
+        return lines;
+    }
+
+    if (std.mem.eql(u8, tool_name, "write_file")) {
+        if (is_error) {
+            try appendPrefixedLines(gpa, &lines, tool_output, "", "", .err, 6, "lines");
+            return lines;
+        }
+        if (parsed_opt) |p| {
+            if (jsonStringField(p.value, "content")) |content| {
+                try appendPrefixedLines(gpa, &lines, content, "+ ", "+ ", .diff_add, 8, "lines");
+            }
+        }
+        return lines;
+    }
+
+    if (std.mem.eql(u8, tool_name, "read_file")) {
+        if (is_error) {
+            try appendPrefixedLines(gpa, &lines, tool_output, "", "", .err, 6, "lines");
+            return lines;
+        }
+        try appendPrefixedLines(gpa, &lines, tool_output, "", "", .normal, 6, "lines · Ctrl+O");
+        return lines;
+    }
+
+    if (std.mem.eql(u8, tool_name, "grep")) {
+        const kind: ToolLineKind = if (is_error) .err else .normal;
+        try appendPrefixedLines(gpa, &lines, tool_output, "", "", kind, 8, "matches · Ctrl+O");
+        return lines;
+    }
+
+    if (std.mem.eql(u8, tool_name, "list_files")) {
+        const kind: ToolLineKind = if (is_error) .err else .normal;
+        try appendPrefixedLines(gpa, &lines, tool_output, "", "", kind, 8, "files · Ctrl+O");
+        return lines;
+    }
+
+    if (std.mem.eql(u8, tool_name, "send_message")) {
+        if (parsed_opt) |p| {
+            if (jsonStringField(p.value, "message")) |msg| {
+                try appendPrefixedLines(gpa, &lines, msg, "", "", .normal, 4, "lines");
+            }
+        }
+        if (is_error) try appendPrefixedLines(gpa, &lines, tool_output, "", "", .err, 4, "lines");
+        return lines;
+    }
+
+    if (std.mem.eql(u8, tool_name, "spawn_agent")) {
+        if (parsed_opt) |p| {
+            if (jsonStringField(p.value, "task")) |task| {
+                try appendPrefixedLines(gpa, &lines, task, "task: ", "      ", .normal, 4, "lines");
+            }
+        }
+        if (is_error) try appendPrefixedLines(gpa, &lines, tool_output, "", "", .err, 4, "lines");
+        return lines;
+    }
+
+    // Generic MCP / plugin / custom tool: show concise key-value args + output preview
+    if (parsed_opt) |p| {
+        if (p.value == .object) {
+            var it = p.value.object.iterator();
+            var arg_n: usize = 0;
+            while (it.next()) |entry| {
+                if (arg_n >= 4) break;
+                const val_str: []u8 = switch (entry.value_ptr.*) {
+                    .string => |s| blk: {
+                        const nl = std.mem.indexOfScalar(u8, s, '\n') orelse s.len;
+                        const single = s[0..nl];
+                        const clipped = truncateUtf8Safe(single, 80);
+                        break :blk try std.fmt.allocPrint(gpa, "{s}: {s}{s}", .{
+                            entry.key_ptr.*,
+                            clipped,
+                            if (clipped.len < s.len) "…" else "",
+                        });
+                    },
+                    .integer => |n| try std.fmt.allocPrint(gpa, "{s}: {d}", .{ entry.key_ptr.*, n }),
+                    .bool => |b| try std.fmt.allocPrint(gpa, "{s}: {s}", .{ entry.key_ptr.*, if (b) "true" else "false" }),
+                    else => continue,
+                };
+                errdefer gpa.free(val_str);
+                try lines.append(gpa, .{ .kind = .command, .text = val_str });
+                arg_n += 1;
+            }
+        }
+    }
+    if (tool_output.len > 0) {
+        const kind: ToolLineKind = if (is_error) .err else .normal;
+        try appendPrefixedLines(gpa, &lines, tool_output, "", "", kind, 6, "lines · Ctrl+O");
+    }
+    return lines;
+}
+
+fn sanitizeTerminalText(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == 0x1b) {
+            // Strip ANSI CSI / OSC / single-char escape sequences from untrusted tool output
+            i += 1;
+            if (i < raw.len and raw[i] == '[') {
+                i += 1;
+                while (i < raw.len and !(raw[i] >= 0x40 and raw[i] <= 0x7e)) : (i += 1) {}
+                if (i < raw.len) i += 1;
+            } else if (i < raw.len and raw[i] == ']') {
+                i += 1;
+                while (i < raw.len) : (i += 1) {
+                    if (raw[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+            } else if (i < raw.len and raw[i] >= 0x20 and raw[i] <= 0x2f) {
+                // Intermediate bytes (e.g. ESC ( B from `tput sgr0`) followed by final byte
+                while (i < raw.len and raw[i] >= 0x20 and raw[i] <= 0x2f) : (i += 1) {}
+                if (i < raw.len) i += 1;
+            } else if (i < raw.len) {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '\t') {
+            try out.appendSlice(gpa, "  ");
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        // Strip UTF-8 C1 control characters (U+0080..U+009F = 0xC2 0x80..0x9F)
+        if (b == 0xc2 and i + 1 < raw.len and raw[i + 1] >= 0x80 and raw[i + 1] <= 0x9f) {
+            i += 2;
+            continue;
+        }
+        try out.append(gpa, b);
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn writeToolCallBlock(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    is_tty: bool,
+    cols: usize,
+    agent_name: []const u8,
+    local: bool,
+    tool_name: []const u8,
+    tool_args: []const u8,
+    summary: []const u8,
+    tool_output: []const u8,
+    render_lines: []const []const u8,
+    approval: ?bool,
+    is_error: bool,
+) !void {
+    const dot_color = if (is_error) md.FG_RED else if (approval != null) md.FG_GREEN else md.FG_LINK;
+    const dot = if (is_error) "✗" else if (approval != null) "✓" else "●";
+    const approval_label = if (approval) |allowed| (if (allowed) "Approved · " else "Denied · ") else "";
+    const display = if (approval == false) ToolDisplay{ .detail = tool_name } else toolDisplay(summary, is_error);
+
+    if (is_tty) {
+        try w.print(
+            "  {s}{s}{s} {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n",
+            .{
+                dot_color,
+                dot,
+                md.RESET,
+                md.agentColor(agent_name),
+                if (local) "" else agent_name,
+                md.RESET,
+                if (local) "" else " · ",
+                md.FG_DIM,
+                approval_label,
+                md.BOLD ++ md.FG_HEADING,
+                display.verb,
+                md.RESET ++ md.FG_SECONDARY,
+                display.detail,
+                md.RESET,
+            },
+        );
+    } else {
+        try w.print("  {s} [{s}] {s}\n", .{ dot, agent_name, summary });
+    }
+
+    const content_w = if (cols > 8) cols - 8 else 16;
+
+    // Tier-2 custom tool rendering lines supplied by plugin
+    if (render_lines.len > 0) {
+        for (render_lines) |rl| {
+            if (is_tty) {
+                try w.print("    {s}│{s} {s}{s}\n", .{ md.FG_DIM, md.RESET, rl, md.RESET });
+            } else {
+                try w.print("    | {s}\n", .{rl});
+            }
+        }
+        return;
+    }
+
+    if (approval == false) return;
+
+    var content = try buildToolContentLines(gpa, tool_name, tool_args, tool_output, is_error);
+    defer deinitToolContentLines(gpa, &content);
+
+    const max_visual_rows: usize = 16;
+    const max_wrap_per_line: usize = 3;
+    var has_diff_add = false;
+    for (content.items) |cl| {
+        if (cl.kind == .diff_add) {
+            has_diff_add = true;
+            break;
+        }
+    }
+    const max_del_rows: usize = if (has_diff_add) max_visual_rows / 2 else max_visual_rows;
+    var del_rows: usize = 0;
+    var del_truncated = false;
+    var visual_rows: usize = 0;
+    var truncated_preview = false;
+
+    for (content.items) |cl| {
+        if (cl.kind == .diff_del and del_rows >= max_del_rows) {
+            if (!del_truncated and visual_rows < max_visual_rows) {
+                if (is_tty) {
+                    try w.print("    {s}│{s} {s}… (more removed lines){s}\n", .{ md.FG_DIM, md.RESET, md.FG_DIM, md.RESET });
+                } else {
+                    try w.print("    | … (more removed lines)\n", .{});
+                }
+                visual_rows += 1;
+                del_truncated = true;
+            }
+            continue;
+        }
+        if (visual_rows >= max_visual_rows) {
+            truncated_preview = true;
+            break;
+        }
+        const line_color = switch (cl.kind) {
+            .command => md.FG_CODE,
+            .diff_add => md.FG_GREEN,
+            .diff_del => md.FG_RED,
+            .meta => md.FG_DIM,
+            .err => md.FG_RED,
+            .normal => md.FG_SECONDARY,
+        };
+        const safe_text = try sanitizeTerminalText(gpa, cl.text);
+        defer gpa.free(safe_text);
+        var wrapped = try wrapTextUtf8(gpa, safe_text, content_w);
+        defer wrapped.deinit(gpa);
+        const rem_rows = if (cl.kind == .diff_del)
+            @min(max_visual_rows - visual_rows, max_del_rows - del_rows)
+        else
+            max_visual_rows - visual_rows;
+        const allowed = @min(wrapped.items.len, @min(max_wrap_per_line, rem_rows));
+        const clipped_line = wrapped.items.len > allowed;
+        for (wrapped.items[0..allowed], 0..) |wl, wi| {
+            const ell = if (clipped_line and wi + 1 == allowed) "…" else "";
+            if (is_tty) {
+                try w.print("    {s}│{s} {s}{s}{s}{s}\n", .{ md.FG_DIM, md.RESET, line_color, wl, ell, md.RESET });
+            } else {
+                try w.print("    | {s}{s}\n", .{ wl, ell });
+            }
+            visual_rows += 1;
+            if (cl.kind == .diff_del) del_rows += 1;
+        }
+        if (clipped_line and cl.kind != .diff_del and visual_rows >= max_visual_rows) {
+            truncated_preview = true;
+            break;
+        }
+    }
+    if (truncated_preview) {
+        if (is_tty) {
+            try w.print("    {s}│{s} {s}… (preview truncated){s}\n", .{ md.FG_DIM, md.RESET, md.FG_DIM, md.RESET });
+        } else {
+            try w.print("    | … (preview truncated)\n", .{});
+        }
+    }
 }
 
 fn showRoomMessage(viewer: []const u8, sender: []const u8, target: []const u8) bool {
@@ -559,8 +977,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     while (true) {
         cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .idle);
 
-        const input_action: InputAction = if (cli.queued_input.items.len > 0) queued: {
-            const line = cli.queued_input.orderedRemove(0);
+        const input_action: InputAction = if (popQueuedFront(cli)) |line| queued: {
             clearInlinePromptAndPrintSubmitted(cli, line);
             break :queued .{ .line = line };
         } else if (cli.is_tty)
@@ -1926,6 +2343,19 @@ fn formatTokens(gpa: std.mem.Allocator, tok: u64) []u8 {
     return std.fmt.allocPrint(gpa, "{d} tok", .{tok}) catch return gpa.dupe(u8, "0 tok") catch unreachable;
 }
 
+fn termRows() usize {
+    if (builtin.os.tag == .linux) {
+        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
+        if (rc == 0 and ws.row >= 6) return ws.row;
+    } else if (builtin.os.tag == .macos) {
+        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        const tiocgwinsz = 0x40087468; // Darwin's TIOCGWINSZ
+        if (std.c.ioctl(std.posix.STDOUT_FILENO, tiocgwinsz, &ws) == 0 and ws.row >= 6) return ws.row;
+    }
+    return 24;
+}
+
 fn termCols() usize {
     if (builtin.os.tag == .linux) {
         var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
@@ -2176,7 +2606,27 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     const plugin_status = cli.hub.plugin_mgr.ui_host.formatStatusesAlloc(cli.gpa) catch null;
     defer if (plugin_status) |ps| cli.gpa.free(ps);
 
-    const footer_base = if (peer_aw.written().len > 0)
+    const footer_base = if (cli.working_input) blk: {
+        if (cli.queue_selected != null) {
+            break :blk std.fmt.allocPrint(
+                cli.gpa,
+                "{s} · working · {s} · ↑/↓ select · Backspace/Del remove · Esc composer",
+                .{ cli.agent.name, tok_str },
+            ) catch return;
+        } else if (cli.queued_input.items.len > 0) {
+            break :blk std.fmt.allocPrint(
+                cli.gpa,
+                "{s} · working · {s} · Enter queue · ↑/↓ edit queue · Esc cancel",
+                .{ cli.agent.name, tok_str },
+            ) catch return;
+        } else {
+            break :blk std.fmt.allocPrint(
+                cli.gpa,
+                "{s} · working · {s} · Type to queue next message · Esc cancel",
+                .{ cli.agent.name, tok_str },
+            ) catch return;
+        }
+    } else if (peer_aw.written().len > 0)
         std.fmt.allocPrint(
             cli.gpa,
             "{s} · {s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
@@ -2226,6 +2676,10 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
                 }
             }
         } else |_| {}
+
+        if (cli.queued_input.items.len > 0) {
+            card_rows += writeQueuedMessagesCard(cli.gpa, &aw.writer, cli.queued_input.items, cli.queue_selected, cols, termRows()) catch 0;
+        }
     }
 
     if (menu.items.items.len > 0) {
@@ -4355,26 +4809,197 @@ fn submitWorkingInput(cli: *CliContext, line: []u8) void {
     defer cli.out_mutex.unlock(cli.io);
     cli.queued_input.append(cli.gpa, line) catch return;
     queued = true;
-    if (!cli.approval_active.load(.acquire)) {
-        const repaint = suspendWorkingComposerLocked(cli);
-        defer restoreWorkingComposerLocked(cli, repaint);
-        var buf: [64]u8 = undefined;
-        const notice = std.fmt.bufPrint(&buf, "  Queued ({d})\n", .{cli.queued_input.items.len}) catch return;
-        CliContext.writeStdoutUnlocked(notice, cli.io);
+    drawWorkingComposerLocked(cli);
+}
+
+fn moveQueueSelection(queue_len: usize, current: ?usize, delta: i2) ?usize {
+    if (queue_len == 0) return null;
+    if (delta < 0) {
+        if (current) |idx| {
+            return if (idx > 0) idx - 1 else 0;
+        }
+        return queue_len - 1;
+    } else {
+        if (current) |idx| {
+            return if (idx + 1 < queue_len) idx + 1 else null;
+        }
+        return 0;
     }
 }
 
-fn workingEscapeIsCancel(fd: std.posix.fd_t) bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    if ((std.posix.poll(&fds, 25) catch 0) <= 0) return true;
-    var byte: [1]u8 = undefined;
-    if ((std.posix.read(fd, &byte) catch 0) != 1) return true;
-    if (byte[0] != '[' and byte[0] != 'O') return false;
-    // Consume navigation and other terminal escape sequences without cancelling the turn.
-    while ((std.posix.poll(&fds, 10) catch 0) > 0) {
-        if ((std.posix.read(fd, &byte) catch 0) != 1 or byte[0] >= 0x40) break;
+fn removeQueuedAtLocked(cli: *CliContext, idx: usize) bool {
+    if (idx >= cli.queued_input.items.len) return false;
+    const removed = cli.queued_input.orderedRemove(idx);
+    cli.gpa.free(removed);
+    if (cli.queued_input.items.len == 0) {
+        cli.queue_selected = null;
+    } else if (idx >= cli.queued_input.items.len) {
+        cli.queue_selected = cli.queued_input.items.len - 1;
+    } else {
+        cli.queue_selected = idx;
     }
-    return false;
+    return true;
+}
+
+fn popQueuedFront(cli: *CliContext) ?[]u8 {
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    if (cli.queued_input.items.len == 0) return null;
+    const line = cli.queued_input.orderedRemove(0);
+    if (cli.queued_input.items.len == 0) {
+        cli.queue_selected = null;
+    } else if (cli.queue_selected) |sel| {
+        cli.queue_selected = if (sel == 0) null else sel - 1;
+    }
+    return line;
+}
+
+fn writeQueuedMessagesCard(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    items: []const []const u8,
+    selected: ?usize,
+    cols: usize,
+    term_rows: usize,
+) !usize {
+    if (items.len == 0) return 0;
+
+    const card_w = if (cols > 4) cols - 4 else 16;
+    const inner_w = if (cols > 8) cols - 8 else 12;
+    const eff_sel: ?usize = if (selected) |s| (if (s < items.len) s else items.len - 1) else null;
+    const border_col = if (eff_sel != null) md.FG_ACCENT else md.FG_DIM;
+
+    var title_buf: [96]u8 = undefined;
+    const title = if (card_w >= 54)
+        (if (eff_sel != null)
+            std.fmt.bufPrint(&title_buf, "Queued ({d}) · ↑/↓ select · Backspace/Del remove · Esc back", .{items.len}) catch "Queued"
+        else
+            std.fmt.bufPrint(&title_buf, "Queued ({d}) · ↑/↓ select · Backspace/Del remove", .{items.len}) catch "Queued")
+    else if (card_w >= 32)
+        std.fmt.bufPrint(&title_buf, "Queued ({d}) · Del remove", .{items.len}) catch "Queued"
+    else
+        std.fmt.bufPrint(&title_buf, "Queued ({d})", .{items.len}) catch "Queued";
+
+    var rows: usize = 0;
+    try w.print("  {s}", .{border_col});
+    try writeCardTopRule(w, title, card_w);
+    try w.print("{s}\n", .{md.RESET});
+    rows += 1;
+
+    const compact = term_rows <= 16;
+    const max_lines_per_item: usize = if (compact) 1 else 2;
+    const budget = if (compact)
+        @max(@as(usize, 1), term_rows -| 9)
+    else
+        @max(@as(usize, 2), (term_rows -| 9) / 2);
+    const max_vis: usize = @min(@as(usize, 6), budget);
+    const vis_count = @min(items.len, max_vis);
+    const win_start: usize = if (eff_sel) |sel| blk: {
+        if (sel >= vis_count) break :blk sel - vis_count + 1;
+        break :blk 0;
+    } else if (items.len > max_vis) items.len - max_vis else 0;
+
+    if (win_start > 0) {
+        try w.print("  {s}│{s}   {s}↑ {d} earlier queued{s}\n", .{ border_col, md.RESET, md.FG_DIM, win_start, md.RESET });
+        rows += 1;
+    }
+
+    for (items[win_start .. win_start + vis_count], win_start..) |msg, idx| {
+        const is_sel = (eff_sel != null and eff_sel.? == idx);
+        var num_buf: [16]u8 = undefined;
+        const num_str = std.fmt.bufPrint(&num_buf, "{d}.", .{idx + 1}) catch "?.";
+        const prefix_cols = 2 + num_str.len + 1; // "› " or "  " + "N." + " "
+        const hint = if (is_sel and inner_w >= 34) "  [Del]" else "";
+        const msg_avail = if (inner_w > prefix_cols + hint.len + 1) inner_w - prefix_cols - hint.len - 1 else 8;
+
+        var wrapped = try wrapTextUtf8(gpa, msg, msg_avail);
+        defer wrapped.deinit(gpa);
+
+        const line_count = @min(wrapped.items.len, max_lines_per_item);
+        const has_more = wrapped.items.len > max_lines_per_item;
+
+        const first_line = if (line_count > 0) wrapped.items[0] else "";
+        const first_ell = if (line_count == 1 and has_more) "…" else "";
+        if (is_sel) {
+            try w.print("  {s}│{s} {s}{s}› {s} {s}{s}{s}{s}{s}", .{
+                border_col, md.RESET, md.BG_SURFACE, md.BOLD ++ md.FG_ACCENT, num_str, md.RESET, md.BG_SURFACE, md.FG_HEADING, first_line, first_ell,
+            });
+            if (hint.len > 0) {
+                const used = prefix_cols + utf8DisplayCols(first_line) + (if (first_ell.len > 0) @as(usize, 1) else 0) + hint.len;
+                const pad = if (inner_w > used + 1) inner_w - used - 1 else 0;
+                var p: usize = 0;
+                while (p < pad) : (p += 1) try w.writeByte(' ');
+                try w.print("{s}{s}", .{ md.FG_DIM, hint });
+            }
+            try w.print(" {s}\n", .{md.RESET});
+        } else {
+            try w.print("  {s}│{s}   {s}{s}{s} {s}{s}{s}{s}\n", .{
+                border_col, md.RESET, md.FG_DIM, num_str, md.RESET, md.FG_TEXT, first_line, first_ell, md.RESET,
+            });
+        }
+        rows += 1;
+
+        if (line_count > 1) {
+            const cont = wrapped.items[1];
+            const ell = if (has_more) "…" else "";
+            try w.print("  {s}│{s}   ", .{ border_col, md.RESET });
+            var sp: usize = 0;
+            while (sp < num_str.len + 1) : (sp += 1) try w.writeByte(' ');
+            const cont_col = if (is_sel) md.FG_HEADING else md.FG_SECONDARY;
+            try w.print("{s}{s}{s}{s}\n", .{ cont_col, cont, ell, md.RESET });
+            rows += 1;
+        }
+    }
+
+    const hidden_after = items.len - (win_start + vis_count);
+    if (hidden_after > 0) {
+        try w.print("  {s}│{s}   {s}↓ {d} more queued{s}\n", .{ border_col, md.RESET, md.FG_DIM, hidden_after, md.RESET });
+        rows += 1;
+    }
+
+    try w.print("  {s}", .{border_col});
+    try writeCardBottomRule(w, card_w);
+    try w.print("{s}\n", .{md.RESET});
+    rows += 1;
+    return rows;
+}
+
+const WorkingEscape = enum {
+    cancel,
+    up,
+    down,
+    delete,
+    other,
+};
+
+fn readWorkingEscape(fd: std.posix.fd_t) WorkingEscape {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((std.posix.poll(&fds, 25) catch 0) <= 0) return .cancel;
+    var byte: [1]u8 = undefined;
+    if ((std.posix.read(fd, &byte) catch 0) != 1) return .cancel;
+    if (byte[0] == '[') {
+        var seq: [16]u8 = undefined;
+        var slen: usize = 0;
+        while (slen < seq.len and (std.posix.poll(&fds, 10) catch 0) > 0) {
+            if ((std.posix.read(fd, &byte) catch 0) != 1) break;
+            seq[slen] = byte[0];
+            slen += 1;
+            if (byte[0] >= 0x40 and byte[0] <= 0x7e) break;
+        }
+        const s = seq[0..slen];
+        if (std.mem.eql(u8, s, "A")) return .up;
+        if (std.mem.eql(u8, s, "B")) return .down;
+        if (std.mem.eql(u8, s, "3~")) return .delete;
+        return .other;
+    }
+    if (byte[0] == 'O') {
+        if ((std.posix.poll(&fds, 10) catch 0) > 0 and (std.posix.read(fd, &byte) catch 0) == 1) {
+            if (byte[0] == 'A') return .up;
+            if (byte[0] == 'B') return .down;
+        }
+        return .other;
+    }
+    return .other;
 }
 
 fn watchWorkingInput(cli: *CliContext, stop_flag: *std.atomic.Value(bool)) void {
@@ -4425,18 +5050,60 @@ fn watchWorkingInput(cli: *CliContext, stop_flag: *std.atomic.Value(bool)) void 
             const draft = &cli.working_draft;
             switch (byte[0]) {
                 3 => cli.cancel_flag.store(true, .release),
-                27 => if (workingEscapeIsCancel(fd)) cli.cancel_flag.store(true, .release),
-                8, 127 => draft.shrinkRetainingCapacity(lastDraftChar(draft.items)),
-                21 => draft.clearRetainingCapacity(), // Ctrl+U
+                27 => switch (readWorkingEscape(fd)) {
+                    .cancel => {
+                        if (cli.queue_selected != null) {
+                            cli.queue_selected = null;
+                        } else {
+                            cli.cancel_flag.store(true, .release);
+                        }
+                    },
+                    .up => cli.queue_selected = moveQueueSelection(cli.queued_input.items.len, cli.queue_selected, -1),
+                    .down => cli.queue_selected = moveQueueSelection(cli.queued_input.items.len, cli.queue_selected, 1),
+                    .delete => {
+                        if (cli.queue_selected) |sel| {
+                            _ = removeQueuedAtLocked(cli, sel);
+                        }
+                    },
+                    .other => continue,
+                },
+                8, 127 => {
+                    if (cli.queue_selected) |sel| {
+                        _ = removeQueuedAtLocked(cli, sel);
+                    } else {
+                        draft.shrinkRetainingCapacity(lastDraftChar(draft.items));
+                    }
+                },
+                24 => { // Ctrl+X removes selected (or latest) queued message
+                    if (cli.queue_selected) |sel| {
+                        _ = removeQueuedAtLocked(cli, sel);
+                    } else if (cli.queued_input.items.len > 0) {
+                        _ = removeQueuedAtLocked(cli, cli.queued_input.items.len - 1);
+                    }
+                },
+                21 => { // Ctrl+U
+                    cli.queue_selected = null;
+                    draft.clearRetainingCapacity();
+                },
                 '\r', '\n' => {
                     const trimmed = std.mem.trim(u8, draft.items, " \t");
-                    if (trimmed.len == 0 or cli.queued_input.items.len >= 32) continue;
+                    if (trimmed.len == 0 or cli.queued_input.items.len >= 32) {
+                        if (cli.queue_selected != null) {
+                            cli.queue_selected = null;
+                            drawWorkingComposerLocked(cli);
+                        }
+                        continue;
+                    }
+                    cli.queue_selected = null;
                     const line = cli.gpa.dupe(u8, trimmed) catch continue;
                     draft.clearRetainingCapacity();
                     drawWorkingComposerLocked(cli);
                     break :input line;
                 },
-                32...126, 128...255 => if (draft.items.len < 16 * 1024) draft.append(cli.gpa, byte[0]) catch {},
+                32...126, 128...255 => {
+                    cli.queue_selected = null;
+                    if (draft.items.len < 16 * 1024) draft.append(cli.gpa, byte[0]) catch {};
+                },
                 else => continue,
             }
             drawWorkingComposerLocked(cli);
@@ -4985,4 +5652,133 @@ test "detectImageMime and unescapePastedPath handle quoted and escaped paths" {
     const p1 = try unescapePastedPath(gpa, "'/Users/me/My\\ Screen.png'");
     defer gpa.free(p1);
     try std.testing.expectEqualStrings("/Users/me/My Screen.png", p1);
+}
+
+test "moveQueueSelection navigates queued messages and returns to composer" {
+    try std.testing.expectEqual(@as(?usize, null), moveQueueSelection(0, null, -1));
+    try std.testing.expectEqual(@as(?usize, 2), moveQueueSelection(3, null, -1));
+    try std.testing.expectEqual(@as(?usize, 1), moveQueueSelection(3, 2, -1));
+    try std.testing.expectEqual(@as(?usize, 0), moveQueueSelection(3, 0, -1));
+    try std.testing.expectEqual(@as(?usize, 0), moveQueueSelection(3, null, 1));
+    try std.testing.expectEqual(@as(?usize, 2), moveQueueSelection(3, 1, 1));
+    try std.testing.expectEqual(@as(?usize, null), moveQueueSelection(3, 2, 1));
+}
+
+test "writeQueuedMessagesCard renders stacked messages with exact row count" {
+    const gpa = std.testing.allocator;
+    const items = [_][]const u8{
+        "Fix error handling in src/provider.zig",
+        "Add unit tests for queue removal",
+        "Update README flags",
+    };
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const rows = try writeQueuedMessagesCard(gpa, &aw.writer, &items, 1, 88, 24);
+    const out = aw.written();
+
+    var newlines: usize = 0;
+    for (out) |c| {
+        if (c == '\n') newlines += 1;
+    }
+    try std.testing.expectEqual(newlines, rows);
+    try std.testing.expectEqual(@as(usize, 5), rows); // top + 3 items + bottom
+    try std.testing.expect(std.mem.indexOf(u8, out, "Queued (3)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Fix error handling in src/provider.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "› 2.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[Del]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Update README flags") != null);
+}
+
+test "buildToolContentLines formats edit_file diff, bash output, and generic tools" {
+    const gpa = std.testing.allocator;
+
+    // edit_file diff
+    var edit_lines = try buildToolContentLines(
+        gpa,
+        "edit_file",
+        "{\"path\":\"src/a.zig\",\"old_string\":\"const x = 1;\\nconst y = 2;\",\"new_string\":\"const x = 10;\"}",
+        "Edited src/a.zig",
+        false,
+    );
+    defer deinitToolContentLines(gpa, &edit_lines);
+    try std.testing.expectEqual(@as(usize, 3), edit_lines.items.len);
+    try std.testing.expectEqual(ToolLineKind.diff_del, edit_lines.items[0].kind);
+    try std.testing.expectEqualStrings("- const x = 1;", edit_lines.items[0].text);
+    try std.testing.expectEqual(ToolLineKind.diff_del, edit_lines.items[1].kind);
+    try std.testing.expectEqualStrings("- const y = 2;", edit_lines.items[1].text);
+    try std.testing.expectEqual(ToolLineKind.diff_add, edit_lines.items[2].kind);
+    try std.testing.expectEqualStrings("+ const x = 10;", edit_lines.items[2].text);
+
+    // bash command + stdout + stderr (trailing [exit N] stripped)
+    var bash_lines = try buildToolContentLines(
+        gpa,
+        "bash",
+        "{\"command\":\"zig build test\"}",
+        "All 42 tests passed.\n[stderr]\nwarn: unused var\n[exit 0]",
+        false,
+    );
+    defer deinitToolContentLines(gpa, &bash_lines);
+    try std.testing.expectEqual(@as(usize, 3), bash_lines.items.len);
+    try std.testing.expectEqual(ToolLineKind.command, bash_lines.items[0].kind);
+    try std.testing.expectEqualStrings("$ zig build test", bash_lines.items[0].text);
+    try std.testing.expectEqual(ToolLineKind.normal, bash_lines.items[1].kind);
+    try std.testing.expectEqualStrings("All 42 tests passed.", bash_lines.items[1].text);
+    try std.testing.expectEqual(ToolLineKind.err, bash_lines.items[2].kind);
+    try std.testing.expectEqualStrings("warn: unused var", bash_lines.items[2].text);
+
+    // writeToolCallBlock produces clean non-TTY block with indented content
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try writeToolCallBlock(
+        gpa,
+        &aw.writer,
+        false,
+        80,
+        "main",
+        true,
+        "edit_file",
+        "{\"path\":\"src/a.zig\",\"old_string\":\"old\",\"new_string\":\"new\"}",
+        "edit_file src/a.zig (ok)",
+        "Edited src/a.zig",
+        &.{},
+        true,
+        false,
+    );
+    const rendered = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "edit_file src/a.zig (ok)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "| - old") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "| + new") != null);
+
+    // sanitizeTerminalText strips ANSI CSI/OSC and charset escape sequences while preserving UTF-8
+    const clean = try sanitizeTerminalText(gpa, "ok \x1b[31mred\x1b[0m \x1b(B\x1b]52;c;abc\x07café");
+    defer gpa.free(clean);
+    try std.testing.expectEqualStrings("ok red café", clean);
+
+    // Long single line in read_file is capped instead of flooding scrollback
+    const long_line: [400]u8 = @splat('a');
+    var long_aw: Io.Writer.Allocating = .init(gpa);
+    defer long_aw.deinit();
+    try writeToolCallBlock(gpa, &long_aw.writer, false, 40, "main", true, "read_file", "{}", "read_file big.js (1/1 lines)", &long_line, &.{}, null, false);
+    var long_rows: usize = 0;
+    for (long_aw.written()) |c| {
+        if (c == '\n') long_rows += 1;
+    }
+    try std.testing.expect(long_rows <= 5);
+    try std.testing.expect(std.mem.indexOf(u8, long_aw.written(), "…") != null);
+
+    // edit_file with many long removed lines still shows replacement (+ ) lines
+    const big_edit_args =
+        "{\"path\":\"src/x.zig\",\"old_string\":\"" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++
+        "\",\"new_string\":\"const replacement = true;\"}";
+    var edit_aw: Io.Writer.Allocating = .init(gpa);
+    defer edit_aw.deinit();
+    try writeToolCallBlock(gpa, &edit_aw.writer, false, 40, "main", true, "edit_file", big_edit_args, "edit_file src/x.zig (ok)", "Edited", &.{}, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, edit_aw.written(), "| + const replacement = true;") != null);
 }

@@ -9,7 +9,16 @@ const session = @import("session.zig");
 pub const AgentCallbacks = struct {
     ctx: ?*anyopaque = null,
     on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
-    on_tool_result: ?*const fn (ctx: ?*anyopaque, agent_name: []const u8, tool_name: []const u8, summary: []const u8, render_lines: []const []const u8, is_error: bool) void = null,
+    on_tool_result: ?*const fn (
+        ctx: ?*anyopaque,
+        agent_name: []const u8,
+        tool_name: []const u8,
+        tool_args: []const u8,
+        summary: []const u8,
+        tool_output: []const u8,
+        render_lines: []const []const u8,
+        is_error: bool,
+    ) void = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
@@ -223,7 +232,7 @@ pub const Agent = struct {
                     self.hub.publishEvent("tool", self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
                 }
                 if (callbacks.on_tool_result) |cb| {
-                    cb(callbacks.ctx, self.name, tc.name, outcome.summary, outcome.render_lines, outcome.is_error);
+                    cb(callbacks.ctx, self.name, tc.name, tc.arguments, outcome.summary, outcome.output, outcome.render_lines, outcome.is_error);
                 }
 
                 const max_model_bytes = 24 * 1024;
