@@ -157,6 +157,10 @@ pub fn appendMessage(
         try jw.objectField("tool_name");
         try jw.write(tn);
     }
+    if (msg.responses_output_json) |output| {
+        try jw.objectField("responses_output_json");
+        try jw.write(output);
+    }
     if (msg.tool_calls.len > 0) {
         try jw.objectField("tool_calls");
         try jw.beginArray();
@@ -236,6 +240,9 @@ pub fn loadSession(
         }
         if (obj.get("tool_name")) |nv| {
             if (nv == .string) msg.tool_name = try gpa.dupe(u8, nv.string);
+        }
+        if (obj.get("responses_output_json")) |output| {
+            if (output == .string) msg.responses_output_json = try gpa.dupe(u8, output.string);
         }
         if (obj.get("tool_calls")) |tcv| {
             if (tcv == .array and tcv.array.items.len > 0) {
@@ -334,6 +341,8 @@ test "unified session layout persists agent private thread and shared room.jsonl
     defer Io.Dir.cwd().deleteTree(io, sdir) catch {};
 
     try appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("hello") });
+    const output = "[{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]";
+    try appendMessage(gpa, io, sid, "main", .{ .role = .assistant, .responses_output_json = @constCast(output) });
     try appendRoomMessage(gpa, io, sid, "you", "main", "hello");
     try appendRoomMessage(gpa, io, sid, "main", "architect", "check src/hub.zig");
 
@@ -342,8 +351,9 @@ test "unified session layout persists agent private thread and shared room.jsonl
         for (msgs.items) |*m| m.deinit(gpa);
         msgs.deinit(gpa);
     }
-    try std.testing.expectEqual(@as(usize, 1), msgs.items.len);
+    try std.testing.expectEqual(@as(usize, 2), msgs.items.len);
     try std.testing.expectEqualStrings("hello", msgs.items[0].content.?);
+    try std.testing.expectEqualStrings(output, msgs.items[1].responses_output_json.?);
 
     var room = try loadRoom(gpa, io, sid);
     defer {

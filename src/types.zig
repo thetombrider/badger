@@ -73,9 +73,11 @@ pub const Message = struct {
     tool_call_id: ?[]u8 = null,
     tool_name: ?[]u8 = null,
     tool_calls: []ToolCall = &.{},
+    responses_output_json: ?[]u8 = null,
 
     pub fn deinit(self: *Message, gpa: std.mem.Allocator) void {
         if (self.content) |c| gpa.free(c);
+        if (self.responses_output_json) |output| gpa.free(output);
         for (self.images) |*img| img.deinit(gpa);
         if (self.images.len > 0) gpa.free(self.images);
         if (self.tool_call_id) |id| gpa.free(id);
@@ -258,8 +260,11 @@ pub const ProviderPreset = enum {
     }
 };
 
+pub const ProviderApi = enum { chat_completions, responses };
+
 pub const ProviderConfig = struct {
     preset: ProviderPreset = .openrouter,
+    api: ProviderApi = .chat_completions,
     base_url: []const u8 = "https://openrouter.ai/api/v1",
     api_key: []const u8 = "",
     model: []const u8 = "anthropic/claude-sonnet-4.5",

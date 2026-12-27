@@ -610,6 +610,7 @@ pub fn main(init: std.process.Init) !void {
 
     var provider_cfg: badger.types.ProviderConfig = .{
         .preset = preset,
+        .api = user_cfg.deploymentApi(preset, model),
         .base_url = base_url,
         .api_key = api_key,
         .model = model,

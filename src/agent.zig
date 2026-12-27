@@ -246,8 +246,10 @@ pub const Agent = struct {
                 .role = .assistant,
                 .content = assistant_content,
                 .tool_calls = cloned_tcs,
+                .responses_output_json = comp.responses_output_json,
             };
             try self.messages.append(self.gpa, assistant_msg);
+            comp.responses_output_json = null;
             assistant_msg_appended = true;
             if (self.session_id) |sid| {
                 session.appendMessage(self.gpa, self.io, sid, self.name, assistant_msg) catch {};

@@ -6,11 +6,15 @@ pub const ProviderSavedConfig = struct {
     base_url: ?[]u8 = null,
     model: ?[]u8 = null,
     api_version: ?[]u8 = null,
+    deployment_apis: std.StringHashMapUnmanaged(types.ProviderApi) = .empty,
 
     pub fn deinit(self: *ProviderSavedConfig, gpa: std.mem.Allocator) void {
         if (self.base_url) |v| gpa.free(v);
         if (self.model) |v| gpa.free(v);
         if (self.api_version) |v| gpa.free(v);
+        var deployments = self.deployment_apis.keyIterator();
+        while (deployments.next()) |name| gpa.free(name.*);
+        self.deployment_apis.deinit(gpa);
         self.* = .{};
     }
 };
@@ -34,6 +38,12 @@ pub const UserConfig = struct {
 
     pub fn getProviderConfig(self: *const UserConfig, preset: types.ProviderPreset) ?ProviderSavedConfig {
         return self.providers.get(preset.asString());
+    }
+
+    pub fn deploymentApi(self: *const UserConfig, preset: types.ProviderPreset, deployment: []const u8) types.ProviderApi {
+        if (preset != .azure_foundry) return .chat_completions;
+        const saved = self.getProviderConfig(preset) orelse return .chat_completions;
+        return saved.deployment_apis.get(deployment) orelse .chat_completions;
     }
 
     pub fn deinit(self: *UserConfig, gpa: std.mem.Allocator) void {
@@ -148,8 +158,28 @@ pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *Use
             if (p_obj.get("api_version")) |v| if (v == .string and v.string.len > 0) {
                 try replaceOptString(gpa, &pc.api_version, v.string);
             };
+            if (p_obj.get("deployments")) |v| if (v == .object) {
+                try mergeDeploymentApis(gpa, &pc.deployment_apis, v.object);
+            };
         }
     };
+}
+
+fn mergeDeploymentApis(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged(types.ProviderApi), obj: std.json.ObjectMap) !void {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (entry.key_ptr.len == 0 or entry.value_ptr.* != .object) continue;
+        const field = entry.value_ptr.object.get("api") orelse continue;
+        if (field != .string) continue;
+        const api = std.meta.stringToEnum(types.ProviderApi, field.string) orelse continue;
+        if (map.getPtr(entry.key_ptr.*)) |existing| {
+            existing.* = api;
+        } else {
+            const name = try gpa.dupe(u8, entry.key_ptr.*);
+            errdefer gpa.free(name);
+            try map.put(gpa, name, api);
+        }
+    }
 }
 
 var atomic_tmp_seq: std.atomic.Value(u64) = .init(0);
@@ -218,7 +248,8 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
             const pc = entry.value_ptr.*;
             const has_any = (pc.base_url != null and pc.base_url.?.len > 0) or
                 (pc.model != null and pc.model.?.len > 0) or
-                (pc.api_version != null and pc.api_version.?.len > 0);
+                (pc.api_version != null and pc.api_version.?.len > 0) or
+                pc.deployment_apis.count() > 0;
             if (!has_any) continue;
             try jw.objectField(entry.key_ptr.*);
             try jw.beginObject();
@@ -234,6 +265,16 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
                 try jw.objectField("api_version");
                 try jw.write(av);
             };
+            if (pc.deployment_apis.count() > 0) {
+                try jw.objectField("deployments");
+                try jw.beginObject();
+                var it = pc.deployment_apis.iterator();
+                while (it.next()) |deployment| {
+                    try jw.objectField(deployment.key_ptr.*);
+                    try jw.write(.{ .api = @tagName(deployment.value_ptr.*) });
+                }
+                try jw.endObject();
+            }
             try jw.endObject();
         }
         try jw.endObject();
@@ -1189,6 +1230,27 @@ test "discoverSkills ships built-in badger-plugins skill by default" {
     try std.testing.expect(found);
 }
 
+test "deployment API settings merge by exact Azure deployment name" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+    try parseConfigJson(gpa,
+        \\{"providers":{"azure-foundry":{"deployments":{
+        \\  "prod-assistant":{"api":"responses"}, "staging":{"api":"responses"}
+        \\}}}}
+    , &cfg);
+    try parseConfigJson(gpa,
+        \\{"providers":{"azure-foundry":{"deployments":{
+        \\  "staging":{"api":"chat_completions"}, "unknown":{"api":"invalid"}
+        \\}}}}
+    , &cfg);
+    try std.testing.expectEqual(.responses, cfg.deploymentApi(.azure_foundry, "prod-assistant"));
+    try std.testing.expectEqual(.chat_completions, cfg.deploymentApi(.azure_foundry, "staging"));
+    try std.testing.expectEqual(.chat_completions, cfg.deploymentApi(.azure_foundry, "gpt-6-2-sol"));
+    try std.testing.expectEqual(.chat_completions, cfg.deploymentApi(.azure_foundry, "unknown"));
+    try std.testing.expectEqual(.chat_completions, cfg.deploymentApi(.openai, "prod-assistant"));
+}
+
 test "saveProviderConfig persists non-secret params and saveGlobalConfig keeps them in sync" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1196,6 +1258,11 @@ test "saveProviderConfig persists non-secret params and saveGlobalConfig keeps t
     const fake_home = "/tmp/badger-provider-cfg-test";
     Io.Dir.cwd().deleteTree(io, fake_home) catch {};
     defer Io.Dir.cwd().deleteTree(io, fake_home) catch {};
+    try Io.Dir.cwd().createDirPath(io, fake_home ++ "/.badger");
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = fake_home ++ "/.badger/config.json",
+        .data = "{\"providers\":{\"azure-foundry\":{\"deployments\":{\"prod-assistant\":{\"api\":\"responses\"}}}}}",
+    });
 
     try saveProviderConfig(gpa, io, fake_home, .azure_foundry, .{
         .base_url = "https://my-foundry.openai.azure.com",
@@ -1231,6 +1298,7 @@ test "saveProviderConfig persists non-secret params and saveGlobalConfig keeps t
     try std.testing.expectEqualStrings("https://my-foundry.openai.azure.com", az.base_url.?);
     try std.testing.expectEqualStrings("gpt-5", az.model.?);
     try std.testing.expectEqualStrings("2024-10-21", az.api_version.?);
+    try std.testing.expectEqual(.responses, reloaded.deploymentApi(.azure_foundry, "prod-assistant"));
 
     const oa = reloaded.getProviderConfig(.openai).?;
     try std.testing.expectEqualStrings("gpt-4o", oa.model.?);

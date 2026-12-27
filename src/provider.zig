@@ -94,8 +94,10 @@ pub const CompletionResult = struct {
     tool_calls: []types.ToolCall,
     usage: types.Usage,
     finish_reason: []u8,
+    responses_output_json: ?[]u8 = null,
 
     pub fn deinit(self: *CompletionResult, gpa: std.mem.Allocator) void {
+        if (self.responses_output_json) |output| gpa.free(output);
         gpa.free(self.content);
         for (self.tool_calls) |*tc| tc.deinit(gpa);
         if (self.tool_calls.len > 0) gpa.free(self.tool_calls);
@@ -124,6 +126,8 @@ pub const SseAccumulator = struct {
     finish_reason: std.ArrayList(u8) = .empty,
     callbacks: StreamCallbacks = .{},
     done: bool = false,
+    responses_api: bool = false,
+    responses_output_json: ?[]u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, callbacks: StreamCallbacks) SseAccumulator {
         return .{
@@ -137,6 +141,7 @@ pub const SseAccumulator = struct {
         for (self.tool_builders.items) |*tb| tb.deinit(self.gpa);
         self.tool_builders.deinit(self.gpa);
         self.finish_reason.deinit(self.gpa);
+        if (self.responses_output_json) |output| self.gpa.free(output);
     }
 
     pub fn feedLine(self: *SseAccumulator, raw_line: []const u8) !void {
@@ -149,10 +154,11 @@ pub const SseAccumulator = struct {
         const payload = std.mem.trim(u8, line[prefix.len..], " \t");
         if (payload.len == 0) return;
         if (std.mem.eql(u8, payload, "[DONE]")) {
-            self.done = true;
+            if (!self.responses_api) self.done = true;
             return;
         }
 
+        if (self.responses_api) return self.applyResponsesJson(payload, true);
         try self.applyChunkJson(payload);
     }
 
@@ -244,6 +250,91 @@ pub const SseAccumulator = struct {
         }
     }
 
+    fn applyResponsesJson(self: *SseAccumulator, payload: []const u8, streaming: bool) !void {
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.gpa, payload, .{});
+        defer parsed.deinit();
+        const root = parsed.value;
+        if (!streaming) return self.finishResponses(root, false);
+
+        const event = jsonString(root, "type") orelse return;
+        if (std.mem.eql(u8, event, "response.output_text.delta") or std.mem.eql(u8, event, "response.refusal.delta")) {
+            if (jsonString(root, "delta")) |delta| {
+                try self.content.appendSlice(self.gpa, delta);
+                if (self.callbacks.on_text_delta) |cb| cb(self.callbacks.ctx, delta);
+            }
+        } else if (std.mem.eql(u8, event, "response.completed") or
+            std.mem.eql(u8, event, "response.failed") or std.mem.eql(u8, event, "response.incomplete"))
+        {
+            return self.finishResponses(jsonField(root, "response") orelse return error.InvalidResponsesOutput, true);
+        } else if (std.mem.eql(u8, event, "error")) {
+            return self.responsesError(jsonString(root, "message") orelse "Responses stream failed");
+        }
+    }
+
+    fn finishResponses(self: *SseAccumulator, response: std.json.Value, streaming: bool) !void {
+        const status = jsonString(response, "status") orelse return error.InvalidResponsesOutput;
+        if (!std.mem.eql(u8, status, "completed")) {
+            const detail = if (jsonField(response, "error")) |err| jsonString(err, "message") else null;
+            const reason = if (jsonField(response, "incomplete_details")) |inc| jsonString(inc, "reason") else null;
+            return self.responsesError(detail orelse reason orelse status);
+        }
+        const output = jsonField(response, "output") orelse return error.InvalidResponsesOutput;
+        if (output != .array) return error.InvalidResponsesOutput;
+
+        // The final response is authoritative; only the text deltas are shown live.
+        const emit_text = !streaming or self.content.items.len == 0;
+        self.content.clearRetainingCapacity();
+        for (output.array.items, 0..) |item, idx| {
+            const kind = jsonString(item, "type") orelse continue;
+            if (std.mem.eql(u8, kind, "function_call")) {
+                const id = jsonString(item, "call_id") orelse return error.InvalidResponsesOutput;
+                const name = jsonString(item, "name") orelse return error.InvalidResponsesOutput;
+                const args = jsonString(item, "arguments") orelse return error.InvalidResponsesOutput;
+                if (id.len == 0 or name.len == 0 or args.len == 0) return error.InvalidResponsesOutput;
+                const builder = try self.getOrCreateToolBuilder(idx);
+                try builder.id.appendSlice(self.gpa, id);
+                try builder.name.appendSlice(self.gpa, name);
+                try builder.arguments.appendSlice(self.gpa, args);
+            } else if (std.mem.eql(u8, kind, "message")) {
+                const parts = jsonField(item, "content") orelse continue;
+                if (parts != .array) continue;
+                for (parts.array.items) |part| {
+                    const part_type = jsonString(part, "type") orelse continue;
+                    const text = if (std.mem.eql(u8, part_type, "output_text"))
+                        jsonString(part, "text")
+                    else if (std.mem.eql(u8, part_type, "refusal"))
+                        jsonString(part, "refusal")
+                    else
+                        null;
+                    if (text) |chunk| {
+                        try self.content.appendSlice(self.gpa, chunk);
+                        if (emit_text) {
+                            if (self.callbacks.on_text_delta) |cb| cb(self.callbacks.ctx, chunk);
+                        }
+                    }
+                }
+            }
+        }
+        if (jsonField(response, "usage")) |usage| {
+            self.usage = .{
+                .prompt_tokens = jsonTokenCount(usage, "input_tokens"),
+                .completion_tokens = jsonTokenCount(usage, "output_tokens"),
+                .total_tokens = jsonTokenCount(usage, "total_tokens"),
+            };
+        }
+        try self.finish_reason.appendSlice(self.gpa, if (self.tool_builders.items.len > 0) "tool_calls" else "stop");
+        self.responses_output_json = try std.json.Stringify.valueAlloc(self.gpa, output, .{});
+        self.done = true;
+    }
+
+    fn responsesError(self: *SseAccumulator, detail: []const u8) error{ProviderResponseError} {
+        if (self.callbacks.error_detail) |out| {
+            if (out.*) |prev| self.gpa.free(prev);
+            out.* = self.gpa.dupe(u8, detail) catch null;
+        }
+        return error.ProviderResponseError;
+    }
+
     fn getOrCreateToolBuilder(self: *SseAccumulator, idx: usize) !*ToolCallBuilder {
         for (self.tool_builders.items) |*tb| {
             if (tb.index == idx) return tb;
@@ -253,6 +344,7 @@ pub const SseAccumulator = struct {
     }
 
     pub fn finalize(self: *SseAccumulator) !CompletionResult {
+        if (self.responses_api and !self.done) return self.responsesError("Responses stream ended before completion");
         const content = try self.content.toOwnedSlice(self.gpa);
         errdefer self.gpa.free(content);
 
@@ -285,14 +377,35 @@ pub const SseAccumulator = struct {
             built += 1;
         }
 
+        const responses_output_json = self.responses_output_json;
+        self.responses_output_json = null;
         return .{
             .content = content,
             .tool_calls = tcs,
             .usage = self.usage,
             .finish_reason = finish_reason,
+            .responses_output_json = responses_output_json,
         };
     }
 };
+
+fn jsonField(value: std.json.Value, key: []const u8) ?std.json.Value {
+    return if (value == .object) value.object.get(key) else null;
+}
+
+fn jsonString(value: std.json.Value, key: []const u8) ?[]const u8 {
+    const field = jsonField(value, key) orelse return null;
+    return if (field == .string) field.string else null;
+}
+
+fn jsonTokenCount(value: std.json.Value, key: []const u8) u64 {
+    const field = jsonField(value, key) orelse return 0;
+    return if (field == .integer and field.integer >= 0) @intCast(field.integer) else 0;
+}
+
+fn usesResponsesApi(config: types.ProviderConfig) bool {
+    return config.preset == .azure_foundry and config.api == .responses;
+}
 
 pub fn usesMaxCompletionTokens(config: types.ProviderConfig) bool {
     if (config.preset == .azure_foundry or
@@ -317,7 +430,103 @@ pub fn buildRequestBody(
     messages: []const types.Message,
     tools: []const types.ToolDef,
 ) ![]u8 {
+    if (usesResponsesApi(config)) return buildResponsesBody(gpa, config, messages, tools);
     return buildRequestBodyWithTokenParam(gpa, config, messages, tools, usesMaxCompletionTokens(config));
+}
+
+fn buildResponsesBody(
+    gpa: std.mem.Allocator,
+    config: types.ProviderConfig,
+    messages: []const types.Message,
+    tools: []const types.ToolDef,
+) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+
+    try jw.beginObject();
+    try jw.objectField("model");
+    try jw.write(config.model);
+    try jw.objectField("stream");
+    try jw.write(true);
+    try jw.objectField("max_output_tokens");
+    try jw.write(config.max_tokens);
+    try jw.objectField("store");
+    try jw.write(false);
+    try jw.objectField("include");
+    try jw.write(.{"reasoning.encrypted_content"});
+
+    try jw.objectField("input");
+    try jw.beginArray();
+    for (messages) |msg| {
+        if (msg.role == .tool) {
+            try jw.write(.{
+                .type = "function_call_output",
+                .call_id = msg.tool_call_id orelse return error.MissingToolCallId,
+                .output = msg.content orelse "",
+            });
+            continue;
+        }
+        if (msg.role == .assistant) {
+            if (msg.responses_output_json) |raw| {
+                const saved = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+                defer saved.deinit();
+                if (saved.value != .array) return error.InvalidResponsesOutput;
+                for (saved.value.array.items) |item| try jw.write(item);
+                continue;
+            }
+        }
+        if (msg.images.len > 0) {
+            try jw.beginObject();
+            try jw.objectField("role");
+            try jw.write(msg.role.asString());
+            try jw.objectField("content");
+            try jw.beginArray();
+            if (msg.content) |text| {
+                try jw.write(.{ .type = "input_text", .text = text });
+            }
+            for (msg.images) |img| {
+                try jw.write(.{ .type = "input_image", .image_url = img.data_url, .detail = "auto" });
+            }
+            try jw.endArray();
+            try jw.endObject();
+        } else if (msg.content) |text| {
+            try jw.write(.{ .role = msg.role.asString(), .content = text });
+        }
+        for (msg.tool_calls) |tc| {
+            try jw.write(.{
+                .type = "function_call",
+                .call_id = tc.id,
+                .name = tc.name,
+                .arguments = tc.arguments,
+            });
+        }
+    }
+    try jw.endArray();
+
+    if (tools.len > 0) {
+        try jw.objectField("tools");
+        try jw.beginArray();
+        for (tools) |tool| {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("function");
+            try jw.objectField("name");
+            try jw.write(tool.name);
+            try jw.objectField("description");
+            try jw.write(tool.description);
+            try jw.objectField("strict");
+            try jw.write(false);
+            try jw.objectField("parameters");
+            try jw.beginWriteRaw();
+            try aw.writer.writeAll(tool.parameters_json);
+            jw.endWriteRaw();
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
+    try jw.endObject();
+    return aw.toOwnedSlice();
 }
 
 fn buildRequestBodyWithTokenParam(
@@ -423,13 +632,12 @@ fn buildRequestBodyWithTokenParam(
     try jw.endArray();
 
     if (tools.len > 0) {
-        // GPT-6 defaults to a non-none reasoning effort on Chat Completions,
-        // where that combination is incompatible with function tools.
         const base_name = if (std.mem.lastIndexOfScalar(u8, config.model, '/')) |idx|
             config.model[idx + 1 ..]
         else
             config.model;
         if (std.ascii.startsWithIgnoreCase(base_name, "gpt-6")) {
+            // Some GPT-6 Chat Completions deployments require "none" for function tools.
             try jw.objectField("reasoning_effort");
             try jw.write("none");
         }
@@ -500,6 +708,13 @@ pub fn chatCompletionsUrl(gpa: std.mem.Allocator, config: types.ProviderConfig) 
     return std.fmt.allocPrint(gpa, "{s}/chat/completions", .{trimmed});
 }
 
+fn responsesUrl(gpa: std.mem.Allocator, base_url: []const u8) ![]u8 {
+    const uri = try std.Uri.parse(base_url);
+    if (uri.host == null) return error.InvalidProviderUrl;
+    // The Azure v1 route takes a deployment name in the body, not in the URL.
+    return std.fmt.allocPrint(gpa, "{f}/openai/v1/responses", .{uri.fmt(.{ .scheme = true, .authority = true })});
+}
+
 pub fn streamCompletion(
     gpa: std.mem.Allocator,
     io: Io,
@@ -522,10 +737,14 @@ fn streamCompletionWithTokenParam(
     use_max_completion_tokens: bool,
     allow_param_retry: bool,
 ) !CompletionResult {
-    const url = try chatCompletionsUrl(gpa, config);
+    const responses = usesResponsesApi(config);
+    const url = if (responses) try responsesUrl(gpa, config.base_url) else try chatCompletionsUrl(gpa, config);
     defer gpa.free(url);
 
-    const payload = try buildRequestBodyWithTokenParam(gpa, config, messages, tools, use_max_completion_tokens);
+    const payload = if (responses)
+        try buildResponsesBody(gpa, config, messages, tools)
+    else
+        try buildRequestBodyWithTokenParam(gpa, config, messages, tools, use_max_completion_tokens);
     defer gpa.free(payload);
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
@@ -618,7 +837,7 @@ fn streamCompletionWithTokenParam(
         defer err_aw.deinit();
         _ = reader.streamRemaining(&err_aw.writer) catch {};
         const err_body = err_aw.written();
-        if (allow_param_retry and status == .bad_request and
+        if (!responses and allow_param_retry and status == .bad_request and
             std.mem.indexOf(u8, err_body, "unsupported_parameter") != null and
             ((!use_max_completion_tokens and std.mem.indexOf(u8, err_body, "max_completion_tokens") != null) or
                 (use_max_completion_tokens and std.mem.indexOf(u8, err_body, "max_tokens") != null)))
@@ -641,6 +860,7 @@ fn streamCompletionWithTokenParam(
 
     var acc = SseAccumulator.init(gpa, callbacks);
     defer acc.deinit();
+    acc.responses_api = responses;
 
     if (is_json) {
         // Non-streaming JSON fallback (some OpenAI-compatible servers ignore stream=true)
@@ -650,7 +870,7 @@ fn streamCompletionWithTokenParam(
             error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
             else => return err,
         };
-        try acc.applyChunkJson(aw.written());
+        if (responses) try acc.applyResponsesJson(aw.written(), false) else try acc.applyChunkJson(aw.written());
         return acc.finalize();
     }
 
@@ -746,7 +966,107 @@ test "chatCompletionsUrl handles OpenCode Go and Azure AI Foundry deployment URL
     try std.testing.expectEqualStrings("https://my-foundry.services.ai.azure.com/models/chat/completions", url4);
 }
 
-test "buildRequestBody disables reasoning for GPT-6 function tool requests" {
+test "Responses is selected by configuration, not deployment name" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { config: types.ProviderConfig, responses: bool }{
+        .{ .config = .{ .preset = .azure_foundry, .api = .responses, .model = "prod-assistant" }, .responses = true },
+        .{ .config = .{ .preset = .azure_foundry, .model = "gpt-6-2-sol" }, .responses = false },
+        .{ .config = .{ .preset = .openai, .api = .responses, .model = "gpt-5" }, .responses = false },
+    };
+    for (cases) |case| {
+        const body = try buildRequestBody(gpa, case.config, &.{}, &.{});
+        defer gpa.free(body);
+        try std.testing.expectEqual(case.responses, std.mem.indexOf(u8, body, "\"max_output_tokens\"") != null);
+        try std.testing.expectEqual(!case.responses, std.mem.indexOf(u8, body, "\"messages\"") != null);
+    }
+}
+
+test "Azure Foundry uses the v1 Responses request format" {
+    const gpa = std.testing.allocator;
+    const az: types.ProviderConfig = .{
+        .preset = .azure_foundry,
+        .api = .responses,
+        .base_url = "https://example.openai.azure.com/openai/deployments/gpt-6-2-sol/chat/completions?api-version=2024-10-21",
+        .model = "gpt-6-2-sol",
+    };
+    const url = try responsesUrl(gpa, az.base_url);
+    defer gpa.free(url);
+    try std.testing.expectEqualStrings("https://example.openai.azure.com/openai/v1/responses", url);
+
+    var images = [_]types.ImageAttachment{.{
+        .mime_type = @constCast("image/png"),
+        .data_url = @constCast("data:image/png;base64,AAAA"),
+        .label = @constCast("clip.png"),
+    }};
+    const payload = try buildRequestBody(gpa, az, &.{
+        .{ .role = .system, .content = @constCast("Be concise") },
+        .{ .role = .user, .content = @constCast("read a file"), .images = &images },
+    }, &.{.{ .name = "read_file", .description = "Read a file", .parameters_json = "{\"type\":\"object\"}" }});
+    defer gpa.free(payload);
+    try std.testing.expectEqualStrings(
+        "{\"model\":\"gpt-6-2-sol\",\"stream\":true,\"max_output_tokens\":8192,\"store\":false," ++
+            "\"include\":[\"reasoning.encrypted_content\"],\"input\":[{\"role\":\"system\",\"content\":\"Be concise\"}," ++
+            "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"read a file\"}," ++
+            "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\",\"detail\":\"auto\"}]}]," ++
+            "\"tools\":[{\"type\":\"function\",\"name\":\"read_file\",\"description\":\"Read a file\",\"strict\":false,\"parameters\":{\"type\":\"object\"}}]}",
+        payload,
+    );
+}
+
+test "Responses streams text once and replays completed output with tool results" {
+    const gpa = std.testing.allocator;
+    var emitted: usize = 0;
+    var acc = SseAccumulator.init(gpa, .{
+        .ctx = &emitted,
+        .on_text_delta = struct {
+            fn onText(ctx: ?*anyopaque, delta: []const u8) void {
+                const count: *usize = @ptrCast(@alignCast(ctx.?));
+                count.* += delta.len;
+            }
+        }.onText,
+    });
+    defer acc.deinit();
+    acc.responses_api = true;
+    try acc.feedLine("event: response.output_text.delta");
+    try acc.feedLine("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Reading\"}\r\n");
+    const output = "[{\"type\":\"reasoning\",\"id\":\"rs_a\",\"summary\":[],\"encrypted_content\":\"opaque\"}," ++
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Reading\"}]}," ++
+        "{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"read_file\",\"arguments\":\"{}\"}]";
+    try acc.feedLine("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":" ++ output ++
+        ",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}");
+    var result = try acc.finalize();
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings("Reading", result.content);
+    try std.testing.expectEqual(@as(usize, 7), emitted);
+    try std.testing.expectEqual(@as(u64, 15), result.usage.total_tokens);
+    try std.testing.expectEqual(@as(usize, 1), result.tool_calls.len);
+    try std.testing.expectEqualStrings("call_a", result.tool_calls[0].id);
+
+    const body = try buildRequestBody(gpa, .{ .preset = .azure_foundry, .api = .responses, .model = "gpt-6-2-sol" }, &.{
+        .{ .role = .assistant, .content = result.content, .tool_calls = result.tool_calls, .responses_output_json = result.responses_output_json },
+        .{ .role = .tool, .tool_call_id = result.tool_calls[0].id, .content = @constCast("contents") },
+    }, &.{});
+    defer gpa.free(body);
+    // Preserve item IDs and encrypted reasoning, but match tool results by call ID.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"input\":" ++ output[0 .. output.len - 1] ++
+        ",{\"type\":\"function_call_output\",\"call_id\":\"call_a\",\"output\":\"contents\"}]") != null);
+}
+
+test "Responses rejects failed and unterminated streams" {
+    const gpa = std.testing.allocator;
+    var detail: ?[]u8 = null;
+    defer if (detail) |d| gpa.free(d);
+    var acc = SseAccumulator.init(gpa, .{ .error_detail = &detail });
+    defer acc.deinit();
+    acc.responses_api = true;
+    try acc.feedLine("data: [DONE]");
+    try std.testing.expectError(error.ProviderResponseError, acc.finalize());
+    try std.testing.expectEqualStrings("Responses stream ended before completion", detail.?);
+    try std.testing.expectError(error.ProviderResponseError, acc.feedLine("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}"));
+    try std.testing.expectEqualStrings("max_output_tokens", detail.?);
+}
+
+test "buildRequestBody keeps existing GPT-6 Chat Completions behavior" {
     const gpa = std.testing.allocator;
     const msgs = [_]types.Message{.{
         .role = .user,
@@ -758,16 +1078,15 @@ test "buildRequestBody disables reasoning for GPT-6 function tool requests" {
         .parameters_json = "{\"type\":\"object\"}",
     }};
 
-    const gpt6_body = try buildRequestBody(gpa, .{
-        .preset = .azure_foundry,
-        .base_url = "https://example.openai.azure.com/openai/v1",
-        .model = "gpt-6-2-sol",
+    const other_provider = try buildRequestBody(gpa, .{
+        .preset = .openrouter,
+        .model = "openai/gpt-6-2-sol",
     }, &msgs, &tools);
-    defer gpa.free(gpt6_body);
-    try std.testing.expect(std.mem.indexOf(u8, gpt6_body, "\"reasoning_effort\":\"none\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, gpt6_body, "\"name\":\"read_file\"") != null);
+    defer gpa.free(other_provider);
+    try std.testing.expect(std.mem.indexOf(u8, other_provider, "\"reasoning_effort\":\"none\"") != null);
 
     const without_tools = try buildRequestBody(gpa, .{
+        .preset = .openrouter,
         .model = "gpt-6-2-sol",
     }, &msgs, &.{});
     defer gpa.free(without_tools);
@@ -797,7 +1116,7 @@ test "buildRequestBody uses max_completion_tokens for Azure/OpenAI/reasoning and
     const az_body = try buildRequestBody(gpa, .{
         .preset = .azure_foundry,
         .base_url = "https://my-foundry.openai.azure.com",
-        .model = "gpt-5",
+        .model = "deepseek-v3",
     }, &msgs, &.{});
     defer gpa.free(az_body);
     try std.testing.expect(std.mem.indexOf(u8, az_body, "\"max_completion_tokens\"") != null);

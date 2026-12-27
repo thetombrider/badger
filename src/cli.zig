@@ -35,6 +35,7 @@ pub const CliContext = struct {
     out_mutex: Io.Mutex = .init,
     renderer: md.StreamRenderer,
     // Inline prompt & streaming state (guarded by out_mutex)
+    git_branch: ?[]u8 = null,
     turn_active: bool = false,
     tool_approval: ?bool = null,
     approval_overlay: ?[]u8 = null,
@@ -74,6 +75,7 @@ pub const CliContext = struct {
     }
 
     pub fn deinit(self: *CliContext) void {
+        if (self.git_branch) |branch| self.gpa.free(branch);
         if (self.prompt_text.len > 0) self.gpa.free(self.prompt_text);
         if (self.approval_overlay) |frame| self.gpa.free(frame);
         self.working_draft.deinit(self.gpa);
@@ -969,6 +971,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     }
 
     if (initial_prompt) |p| {
+        if (cli.is_tty) refreshGitBranch(cli);
         cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
         try executeInteractiveTurn(cli, p);
     }
@@ -980,6 +983,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     }
 
     while (true) {
+        if (cli.is_tty) refreshGitBranch(cli);
         cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .idle);
 
         const input_action: InputAction = if (popQueuedFront(cli)) |line| queued: {
@@ -2540,12 +2544,16 @@ fn printHeader(cli: *CliContext) void {
     const avail = if (cols > 4) cols - 4 else 16;
     const a_col = md.agentColor(cli.agent.name);
 
+    const model = cli.agent.provider_config.model;
+    const provider = cli.agent.provider_config.preset.asString();
+    const model_fmt = "{s} ({s})";
+
     var plain_aw: Io.Writer.Allocating = .init(cli.gpa);
     defer plain_aw.deinit();
-    plain_aw.writer.print("badger v0.1.0  ·  {s} (pid {d})  ·  {s}", .{
+    plain_aw.writer.print("badger v0.1.0  ·  {s}  ·  " ++ model_fmt, .{
         cli.agent.name,
-        hub_mod.currentPid(),
-        cli.agent.provider_config.model,
+        model,
+        provider,
     }) catch return;
 
     var out: Io.Writer.Allocating = .init(cli.gpa);
@@ -2554,14 +2562,14 @@ fn printHeader(cli: *CliContext) void {
 
     if (utf8DisplayCols(plain_aw.written()) <= avail) {
         out.writer.print(
-            "  {s}{s}badger{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s} {s}(pid {d}){s}  {s}·{s}  {s}{s}{s}\n",
+            "  {s}{s}badger{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s}  {s}·{s}  {s}" ++ model_fmt ++ "{s}\n",
             .{
-                md.BOLD,       md.FG_HEADING,                   md.RESET,
-                md.FG_DIM,     md.RESET,                        md.FG_DIM,
-                md.RESET,      a_col,                           cli.agent.name,
-                md.RESET,      md.FG_DIM,                       hub_mod.currentPid(),
-                md.RESET,      md.FG_DIM,                       md.RESET,
-                md.FG_SECONDARY, cli.agent.provider_config.model, md.RESET,
+                md.BOLD,         md.FG_HEADING, md.RESET,
+                md.FG_DIM,       md.RESET,      md.FG_DIM,
+                md.RESET,        a_col,         cli.agent.name,
+                md.RESET,        md.FG_DIM,     md.RESET,
+                md.FG_SECONDARY, model,         provider,
+                md.RESET,
             },
         ) catch return;
     } else {
@@ -2582,6 +2590,33 @@ fn printHeader(cli: *CliContext) void {
     cli.writeStdout(out.written());
 }
 
+// Refresh between inputs so git is not invoked on every composer redraw.
+fn refreshGitBranch(cli: *CliContext) void {
+    const branch = readGitBranch(cli.gpa, cli.io, cli.hub.cwd);
+    cli.out_mutex.lockUncancelable(cli.io);
+    defer cli.out_mutex.unlock(cli.io);
+    if (cli.git_branch) |old| cli.gpa.free(old);
+    cli.git_branch = branch;
+}
+
+fn readGitBranch(gpa: std.mem.Allocator, io: Io, cwd: []const u8) ?[]u8 {
+    const result = std.process.run(gpa, io, .{
+        .argv = &.{ "git", "branch", "--show-current" },
+        .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch return null;
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+
+    const name = std.mem.trimEnd(u8, result.stdout, "\r\n");
+    return sanitizeTerminalText(gpa, if (name.len > 0) name else "detached HEAD") catch null;
+}
+
 fn renderInlinePrompt(cli: *CliContext, text: []const u8, cursor: usize) void {
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
@@ -2594,7 +2629,7 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     const tok_str = formatTokens(cli.gpa, total_tokens);
     defer cli.gpa.free(tok_str);
 
-    // Build single-line footer with live peer status dots and clip to terminal width so footer never wraps
+    // Collect live peer status dots for the footer.
     var peer_aw: Io.Writer.Allocating = .init(cli.gpa);
     defer peer_aw.deinit();
     if (cli.hub.listPeers()) |peers_val| {
@@ -2622,41 +2657,44 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
         if (cli.queue_selected != null) {
             break :blk std.fmt.allocPrint(
                 cli.gpa,
-                "{s} · working · {s} · ↑/↓ select · Backspace/Del remove · Esc composer",
-                .{ cli.agent.name, tok_str },
+                "working · {s} · ↑/↓ select · Backspace/Del remove · Esc composer",
+                .{tok_str},
             ) catch return;
         } else if (cli.queued_input.items.len > 0) {
             break :blk std.fmt.allocPrint(
                 cli.gpa,
-                "{s} · working · {s} · Enter queue · ↑/↓ edit queue · Esc cancel",
-                .{ cli.agent.name, tok_str },
+                "working · {s} · Enter queue · ↑/↓ edit queue · Esc cancel",
+                .{tok_str},
             ) catch return;
         } else {
             break :blk std.fmt.allocPrint(
                 cli.gpa,
-                "{s} · working · {s} · Type to queue next message · Esc cancel",
-                .{ cli.agent.name, tok_str },
+                "working · {s} · Type to queue next message · Esc cancel",
+                .{tok_str},
             ) catch return;
         }
     } else if (peer_aw.written().len > 0)
         std.fmt.allocPrint(
             cli.gpa,
-            "{s} · {s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
-            .{ cli.agent.name, tok_str, peer_aw.written() },
+            "{s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
+            .{ tok_str, peer_aw.written() },
         ) catch return
     else
         std.fmt.allocPrint(
             cli.gpa,
-            "{s} · {s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
-            .{ cli.agent.name, cli.agent.provider_config.model, tok_str },
+            "{s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
+            .{ cli.agent.provider_config.model, tok_str },
         ) catch return;
     defer cli.gpa.free(footer_base);
 
-    const footer_raw = if (plugin_status != null and plugin_status.?.len > 0)
-        std.fmt.allocPrint(cli.gpa, "{s} · {s}", .{ footer_base, plugin_status.? }) catch return
-    else
-        cli.gpa.dupe(u8, footer_base) catch return;
-    defer cli.gpa.free(footer_raw);
+    var footer_aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer footer_aw.deinit();
+    if (cli.git_branch) |branch| footer_aw.writer.print("⎇ {s} · ", .{branch}) catch return;
+    footer_aw.writer.writeAll(footer_base) catch return;
+    if (plugin_status) |ps| {
+        if (ps.len > 0) footer_aw.writer.print(" · {s}", .{ps}) catch return;
+    }
+    const footer_raw = footer_aw.written();
     const max_footer = if (cols > 4) cols - 4 else 16;
 
     const a_col = md.agentColor(cli.agent.name);
@@ -3315,8 +3353,14 @@ fn persistGlobalSettings(cli: *CliContext) void {
 
 fn applyModelHotSwap(cli: *CliContext, new_model: []const u8) !void {
     const dup = try cli.dupeCfg(new_model);
+    if (cli.agent.provider_config.preset == .azure_foundry) {
+        const home = if (cli.env) |e| e.get("HOME") else null;
+        var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
+        defer user_cfg.deinit(cli.gpa);
+        cli.agent.provider_config.api = user_cfg.deploymentApi(.azure_foundry, dup);
+    }
     cli.agent.provider_config.model = dup;
-    cli.hub.provider_config.model = dup;
+    cli.hub.provider_config = cli.agent.provider_config;
     cli.hub.setPeerStatus(cli.agent.name, dup, .idle);
     persistGlobalSettings(cli);
     cli.printStdout("  {s}Model hot-swapped to{s} {s}{s}{s} {s}({s}){s}\n\n", .{
@@ -3374,6 +3418,7 @@ fn applyProviderHotSwap(
     }
 
     cli.agent.provider_config.preset = preset;
+    cli.agent.provider_config.api = user_cfg.deploymentApi(preset, resolved_model);
     cli.agent.provider_config.base_url = url_dup;
     cli.agent.provider_config.model = model_dup;
     cli.agent.provider_config.api_key = key_dup;
@@ -3904,6 +3949,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             const url_dup = try cli.dupeCfg(types.ProviderPreset.openrouter.defaultBaseUrl());
 
             cli.agent.provider_config.preset = .openrouter;
+            cli.agent.provider_config.api = .chat_completions;
             cli.agent.provider_config.base_url = url_dup;
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
@@ -3949,6 +3995,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             const model_dup = try cli.dupeCfg(providerResolvedModel(cli, &user_cfg, preset));
 
             cli.agent.provider_config.preset = preset;
+            cli.agent.provider_config.api = .chat_completions;
             cli.agent.provider_config.base_url = url_dup;
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
@@ -4068,6 +4115,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             const key_dup = try cli.dupeCfg(final_key);
 
             cli.agent.provider_config.preset = .azure_foundry;
+            cli.agent.provider_config.api = user_cfg.deploymentApi(.azure_foundry, model_dup);
             cli.agent.provider_config.base_url = url_dup;
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_version = ver_dup;
@@ -4134,6 +4182,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             const model_dup = try cli.dupeCfg(final_model);
 
             cli.agent.provider_config.preset = .ollama;
+            cli.agent.provider_config.api = .chat_completions;
             cli.agent.provider_config.base_url = url_dup;
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = "";
@@ -4228,6 +4277,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             const key_dup = try cli.dupeCfg(final_key);
 
             cli.agent.provider_config.preset = .custom;
+            cli.agent.provider_config.api = .chat_completions;
             cli.agent.provider_config.base_url = url_dup;
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
