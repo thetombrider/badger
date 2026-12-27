@@ -83,14 +83,7 @@ pub fn resolveTarget(
     return error.NoActiveSession;
 }
 
-pub fn isPidAlive(pid: i64) bool {
-    if (pid <= 0) return false;
-    if (builtin.os.tag == .windows) return true;
-    std.posix.kill(@intCast(pid), @enumFromInt(0)) catch |err| {
-        return err == error.PermissionDenied;
-    };
-    return true;
-}
+pub const isPidAlive = hub_mod.isPidAlive;
 
 pub fn terminatePid(pid: i64) void {
     if (pid <= 0 or builtin.os.tag == .windows) return;
@@ -515,7 +508,7 @@ pub fn cmdWait(
             const alive = isPidAlive(p.pid);
             const ready = switch (until) {
                 .idle => (!alive) or (p.status != .running and p.unread == 0),
-                .done => (!alive) or p.status == .done or p.status == .failed,
+                .done => (!alive) or p.status == .failed or (p.status == .done and p.unread == 0),
             };
             if (!ready) all_ready = false;
         }
@@ -572,7 +565,7 @@ pub fn cmdStop(
             terminatePid(p.pid);
             stopped += 1;
         }
-        hub.setPeerStatus(p.name, p.model, .done);
+        hub.markPeerStopped(p);
         if (clean_worktrees) {
             if (p.worktree) |wt| {
                 hub_mod.removePeerWorktree(gpa, io, wt);

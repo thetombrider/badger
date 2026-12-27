@@ -71,6 +71,13 @@ pub const peer_tool_defs: []const types.ToolDef = &.{
         ,
     },
     .{
+        .name = "restart_agent",
+        .description = "Give a live sibling peer in the done state a new task. Keeps its process, PID, conversation, and workspace. Does not spawn a replacement.",
+        .parameters_json =
+        \\{"type":"object","properties":{"name":{"type":"string","description":"Name of the completed sibling peer"},"task":{"type":"string","description":"New task for the same peer"}},"required":["name","task"]}
+        ,
+    },
+    .{
         .name = "send_message",
         .description = "Send a message to a sibling peer agent by name, or '*' to broadcast to all peers.",
         .parameters_json =

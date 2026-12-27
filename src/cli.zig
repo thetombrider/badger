@@ -27,6 +27,8 @@ pub const CliContext = struct {
     cancel_flag: std.atomic.Value(bool) = .init(false),
     approval_active: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
+    is_sibling_pane: bool = false,
+    peer_completed: bool = false,
     approvals_enabled: bool = true,
     approval_policy: approvals.ApprovalPolicy,
     stream_to_stdout: bool = true,
@@ -275,6 +277,9 @@ fn toolDisplay(summary: []const u8, is_error: bool) ToolDisplay {
     if (std.mem.startsWith(u8, summary, "spawn_agent ") and std.mem.endsWith(u8, summary, " (process started)")) {
         return .{ .verb = "Spawn ", .detail = summary["spawn_agent ".len .. summary.len - " (process started)".len] };
     }
+    if (std.mem.startsWith(u8, summary, "restart_agent ") and std.mem.endsWith(u8, summary, " (task queued)")) {
+        return .{ .verb = "Restart queued for ", .detail = summary["restart_agent ".len .. summary.len - " (task queued)".len] };
+    }
     if (std.mem.startsWith(u8, summary, "send_message -> ")) return .{ .verb = "Sent to ", .detail = summary["send_message -> ".len..] };
     return .{ .detail = summary };
 }
@@ -456,7 +461,7 @@ fn buildToolContentLines(
         return lines;
     }
 
-    if (std.mem.eql(u8, tool_name, "spawn_agent")) {
+    if (std.mem.eql(u8, tool_name, "spawn_agent") or std.mem.eql(u8, tool_name, "restart_agent")) {
         if (parsed_opt) |p| {
             if (jsonStringField(p.value, "task")) |task| {
                 try appendPrefixedLines(gpa, &lines, task, "task: ", "      ", .normal, 4, "lines");
@@ -984,7 +989,11 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
 
     while (true) {
         if (cli.is_tty) refreshGitBranch(cli);
-        cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .idle);
+        if (cli.is_sibling_pane and cli.peer_completed) {
+            cli.hub.markPeerReadyToRestart(cli.agent.name, cli.agent.provider_config.model);
+        } else {
+            cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .idle);
+        }
 
         const input_action: InputAction = if (popQueuedFront(cli)) |line| queued: {
             clearInlinePromptAndPrintSubmitted(cli, line);
@@ -1083,6 +1092,7 @@ fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
 }
 
 fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_mentions: bool) !void {
+    cli.peer_completed = false;
     cli.renderer.reset();
 
     if (cli.is_tty) {
@@ -1148,6 +1158,7 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
         return;
     };
     defer cli.gpa.free(reply);
+    cli.peer_completed = true;
 
     cli.out_mutex.lockUncancelable(cli.io);
     cli.flushMarkdownLocked();

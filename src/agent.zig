@@ -61,7 +61,7 @@ pub const Agent = struct {
                 \\You are badger, a concise, capable coding agent running in a terminal.
                 \\Your peer name on the multi-process agent bus is '{s}'.
                 \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
-                \\You can collaborate with sibling peer agents (separate OS processes) using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Peers stay alive to exchange multiple rounds of messages.
+                \\You can collaborate with sibling peer agents using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Use `restart_agent` to give a completed peer a new task in the same process.
                 \\Be direct and accurate. Prefer minimal edits and verify your work.
             , .{name});
 
@@ -396,6 +396,31 @@ pub const Agent = struct {
             };
         }
 
+        if (std.mem.eql(u8, name, "restart_agent")) {
+            const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{}) catch
+                return try self.restartToolError("Invalid JSON arguments");
+            defer parsed.deinit();
+            const target = getStr(parsed.value, "name") orelse return try self.restartToolError("Missing required parameter: name");
+            const task = getStr(parsed.value, "task") orelse return try self.restartToolError("Missing required parameter: task");
+            const pid = self.hub.restartPeer(self.name, target, task) catch |err| return try self.restartToolError(switch (err) {
+                error.PeerNotRestartable => "The peer is not in a restartable done state.",
+                error.PeerNotAlive => "The peer process has exited. Its PID cannot be reused.",
+                error.PeerNotFound => "No sibling peer with that name is registered.",
+                error.PeerHasPendingWork => "The peer already has pending work.",
+                error.InvalidRestartTarget => "Specify a single sibling peer by name.",
+                error.EmptyRestartTask => "The task must not be empty.",
+                error.SwarmShuttingDown => "The swarm is shutting down.",
+                error.BlockedByHook => "A peer message hook blocked the restart.",
+                else => @errorName(err),
+            });
+            const summary = try std.fmt.allocPrint(self.gpa, "restart_agent {s} (task queued)", .{target});
+            errdefer self.gpa.free(summary);
+            return .{
+                .summary = summary,
+                .output = try std.fmt.allocPrint(self.gpa, "Queued a new task for '{s}' in its existing process (PID {d}).", .{ target, pid }),
+            };
+        }
+
         if (std.mem.eql(u8, name, "send_message")) {
             var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{}) catch {
                 return .{
@@ -537,11 +562,16 @@ pub const Agent = struct {
 
         return null;
     }
+
+    fn restartToolError(self: *Agent, detail: []const u8) !tools.ToolOutcome {
+        const summary = try self.gpa.dupe(u8, "restart_agent (rejected)");
+        errdefer self.gpa.free(summary);
+        return .{ .summary = summary, .output = try self.gpa.dupe(u8, detail), .is_error = true };
+    }
 };
 
-/// Main loop for a standalone sibling peer process (`badger peer ...`).
-/// Runs its initial task, then stays alive in `idle` mode listening for follow-up
-/// peer messages so multiple sibling processes can chat back and forth.
+/// Runs a standalone peer. It stays alive after completion so it can receive
+/// follow-up work without losing its process or conversation.
 pub fn runPeerProcess(
     gpa: std.mem.Allocator,
     io: Io,
@@ -550,7 +580,6 @@ pub fn runPeerProcess(
     spawner_name: []const u8,
     task: []const u8,
     system_prompt_override: ?[]const u8,
-    idle_timeout_ms: u32,
 ) !void {
     try hub.registerPeer(peer_name, hub.provider_config.model, .running);
     const spawn_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{hub_mod.currentPid()});
@@ -580,24 +609,20 @@ pub fn runPeerProcess(
         if (hub.session_id.len > 0 and first_reply.len > 0) {
             appendRoomViaBus(gpa, io, hub.bus_dir, hub.session_id, peer_name, spawner_name, first_reply);
         }
+        hub.markPeerReadyToRestart(peer_name, hub.provider_config.model);
+    } else {
+        hub.setPeerStatus(peer_name, hub.provider_config.model, .idle);
     }
 
-    // Stay alive in idle state to exchange follow-up messages with any sibling peer or `badger send`
     while (!hub.isShutdownSignaled()) {
-        hub.setPeerStatus(peer_name, hub.provider_config.model, .idle);
-
-        const poll_ms: u32 = if (idle_timeout_ms == 0) 2000 else idle_timeout_ms;
-        var incoming = try hub.readMessages(peer_name, poll_ms);
+        var incoming = try hub.readMessages(peer_name, 2000);
         defer {
             for (incoming.items) |*m| m.deinit(gpa);
             incoming.deinit(gpa);
         }
 
         if (hub.isShutdownSignaled()) break;
-        if (incoming.items.len == 0) {
-            if (idle_timeout_ms == 0) continue;
-            break;
-        }
+        if (incoming.items.len == 0) continue;
 
         hub.setPeerStatus(peer_name, hub.provider_config.model, .running);
 
@@ -609,12 +634,15 @@ pub fn runPeerProcess(
         }
         try aw.writer.writeAll("\nRespond using `send_message` to the peer(s) if a reply is needed.");
 
-        const follow_reply = peer.runTurn(aw.written(), .{}) catch break;
+        const follow_reply = peer.runTurn(aw.written(), .{}) catch {
+            hub.setPeerStatus(peer_name, hub.provider_config.model, .failed);
+            return;
+        };
         defer gpa.free(follow_reply);
         if (hub.session_id.len > 0 and follow_reply.len > 0) {
-            const reply_to = if (incoming.items.len > 0) incoming.items[0].from else spawner_name;
-            appendRoomViaBus(gpa, io, hub.bus_dir, hub.session_id, peer_name, reply_to, follow_reply);
+            appendRoomViaBus(gpa, io, hub.bus_dir, hub.session_id, peer_name, incoming.items[0].from, follow_reply);
         }
+        hub.markPeerReadyToRestart(peer_name, hub.provider_config.model);
     }
 
     hub.setPeerStatus(peer_name, hub.provider_config.model, .done);

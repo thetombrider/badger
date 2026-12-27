@@ -664,7 +664,7 @@ pub fn main(init: std.process.Init) !void {
             try sp_aw.writer.writeAll(
                 \\You are badger, a concise, capable coding agent running in a terminal.
                 \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
-                \\You can collaborate with sibling peer agents (separate OS processes) using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Peers stay alive to exchange multiple rounds of messages.
+                \\You can collaborate with siblings using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Use `restart_agent` to give a completed peer a new task in the same process.
                 \\Be direct and accurate. Prefer minimal edits and verify your work.
             );
         }
@@ -724,9 +724,7 @@ pub fn main(init: std.process.Init) !void {
         if (parsed.session_id) |sid| try hub.setSessionId(sid);
         if (cwd_owned) |c| try hub.setCwd(c);
 
-        // Swarm workers spawned with empty task stay alive until `badger stop` / shutdown sentinel
-        const idle_ms: u32 = if (task.len == 0 or std.mem.eql(u8, spawner_name, "cli")) 0 else 25_000;
-        try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, combined_system_prompt orelse parsed.system_prompt, idle_ms);
+        try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, combined_system_prompt orelse parsed.system_prompt);
         return;
     }
 
@@ -788,6 +786,7 @@ pub fn main(init: std.process.Init) !void {
 
     var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
     cli_ctx.stream_json = parsed.stream_json;
+    cli_ctx.is_sibling_pane = parsed.bus_dir != null and parsed.spawner_name != null and is_tty;
     cli_ctx.env = env;
     cli_ctx.requested_skills = parsed.skillsSlice();
     cli_ctx.base_system_prompt = base_system_prompt orelse parsed.system_prompt;

@@ -47,6 +47,7 @@ pub const PeerInfo = struct {
     model: []u8,
     status: PeerStatus,
     unread: usize,
+    restartable: bool = false,
     worktree: ?[]u8 = null,
     branch: ?[]u8 = null,
 
@@ -464,14 +465,22 @@ pub const AgentHub = struct {
         defer self.gpa.free(inbox_dir);
         try Io.Dir.cwd().createDirPath(self.io, inbox_dir);
 
-        try self.writePeerMeta(name, model, status);
+        try self.writePeerMeta(name, model, currentPid(), status, false);
     }
 
     pub fn setPeerStatus(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus) void {
-        self.writePeerMeta(name, model, status) catch {};
+        self.writePeerMeta(name, model, currentPid(), status, false) catch {};
     }
 
-    fn writePeerMeta(self: *AgentHub, name: []const u8, model: []const u8, status: PeerStatus) !void {
+    pub fn markPeerReadyToRestart(self: *AgentHub, name: []const u8, model: []const u8) void {
+        self.writePeerMeta(name, model, currentPid(), .done, true) catch {};
+    }
+
+    pub fn markPeerStopped(self: *AgentHub, peer: PeerInfo) void {
+        self.writePeerMeta(peer.name, peer.model, peer.pid, .done, false) catch {};
+    }
+
+    fn writePeerMeta(self: *AgentHub, name: []const u8, model: []const u8, pid: i64, status: PeerStatus, restartable: bool) !void {
         const path = try std.fmt.allocPrint(self.gpa, "{s}/peers/{s}.json", .{ self.bus_dir, name });
         defer self.gpa.free(path);
 
@@ -502,11 +511,15 @@ pub const AgentHub = struct {
         try jw.objectField("name");
         try jw.write(name);
         try jw.objectField("pid");
-        try jw.write(currentPid());
+        try jw.write(pid);
         try jw.objectField("model");
         try jw.write(model);
         try jw.objectField("status");
         try jw.write(status.asString());
+        if (restartable) {
+            try jw.objectField("restartable");
+            try jw.write(true);
+        }
         if (existing_wt) |w| {
             try jw.objectField("worktree");
             try jw.write(w);
@@ -742,15 +755,7 @@ pub const AgentHub = struct {
     }
 
     pub fn sendMessage(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) !usize {
-        var dec: hooks.Decision = self.hook_reg.dispatch(.{
-            .event = .peer_message,
-            .agent_name = from,
-            .peer_name = to,
-            .message = body,
-        }) catch .{ .allow = true };
-        defer dec.deinit(self.gpa);
-        if (!dec.allow) return error.BlockedByHook;
-
+        try self.checkPeerMessageHook(from, to, body);
         var peers = try self.listPeers();
         defer {
             for (peers.items) |*p| p.deinit(self.gpa);
@@ -767,21 +772,60 @@ pub const AgentHub = struct {
                 if (!std.mem.eql(u8, p.name, to)) continue;
             }
 
-            try self.deliverMessageFile(from, p.name, body);
+            try self.deliverMessageFile(from, p.name, body, null);
             delivered += 1;
         }
 
-        if (delivered > 0) {
-            if (self.session_id.len > 0) {
-                session.appendRoomMessage(self.gpa, self.io, self.session_id, from, to, body) catch {};
-            }
-            self.publishEvent("msg", from, to, body, body, false);
-        }
-
+        if (delivered > 0) self.recordPeerMessage(from, to, body);
         return delivered;
     }
 
-    fn deliverMessageFile(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) !void {
+    /// Queue a task for the existing process without spawning or changing its metadata.
+    /// The receiving peer owns its transition to running.
+    pub fn restartPeer(self: *AgentHub, from: []const u8, to: []const u8, task: []const u8) !i64 {
+        if (to.len == 0 or std.mem.eql(u8, to, "*") or std.mem.eql(u8, from, to)) return error.InvalidRestartTarget;
+        if (std.mem.trim(u8, task, " \t\r\n").len == 0) return error.EmptyRestartTask;
+        if (self.isShutdownSignaled()) return error.SwarmShuttingDown;
+        try self.checkPeerMessageHook(from, to, task);
+
+        var peers = try self.listPeers();
+        defer {
+            for (peers.items) |*p| p.deinit(self.gpa);
+            peers.deinit(self.gpa);
+        }
+        for (peers.items) |peer| {
+            if (!std.mem.eql(u8, to, peer.name)) continue;
+            if (peer.status != .done or !peer.restartable) return error.PeerNotRestartable;
+            if (!isPidAlive(peer.pid)) return error.PeerNotAlive;
+            if (peer.unread != 0) return error.PeerHasPendingWork;
+            const body = try std.fmt.allocPrint(self.gpa, "New task for your existing peer session:\n{s}", .{task});
+            defer self.gpa.free(body);
+            try self.deliverMessageFile(from, peer.name, body, peer.pid);
+            self.recordPeerMessage(from, peer.name, body);
+            return peer.pid;
+        }
+        return error.PeerNotFound;
+    }
+
+    fn checkPeerMessageHook(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) !void {
+        var dec: hooks.Decision = self.hook_reg.dispatch(.{
+            .event = .peer_message,
+            .agent_name = from,
+            .peer_name = to,
+            .message = body,
+        }) catch .{ .allow = true };
+        defer dec.deinit(self.gpa);
+        if (!dec.allow) return error.BlockedByHook;
+    }
+
+    fn recordPeerMessage(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) void {
+        if (self.session_id.len > 0) {
+            session.appendRoomMessage(self.gpa, self.io, self.session_id, from, to, body) catch {};
+        }
+        self.publishEvent("msg", from, to, body, body, false);
+    }
+
+    fn deliverMessageFile(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8, target_pid: ?i64) !void {
         const inbox_dir = try std.fmt.allocPrint(self.gpa, "{s}/inbox/{s}", .{ self.bus_dir, to });
         defer self.gpa.free(inbox_dir);
         try Io.Dir.cwd().createDirPath(self.io, inbox_dir);
@@ -796,6 +840,10 @@ pub const AgentHub = struct {
         try jw.write(to);
         try jw.objectField("body");
         try jw.write(body);
+        if (target_pid) |pid| {
+            try jw.objectField("target_pid");
+            try jw.write(pid);
+        }
         try jw.endObject();
 
         const ts = Io.Clock.real.now(self.io).nanoseconds;
@@ -873,6 +921,9 @@ pub const AgentHub = struct {
             defer parsed.deinit();
             if (parsed.value != .object) continue;
             const obj = parsed.value.object;
+            if (obj.get("target_pid")) |pid| {
+                if (pid != .integer or pid.integer != currentPid()) continue;
+            }
 
             const from = getJsonStr(obj, "from") orelse continue;
             const to = getJsonStr(obj, "to") orelse agent_name;
@@ -930,6 +981,7 @@ pub const AgentHub = struct {
                 .model = try self.gpa.dupe(u8, model),
                 .status = PeerStatus.fromString(status_s),
                 .unread = unread,
+                .restartable = if (obj.get("restartable")) |v| v == .bool and v.bool else false,
                 .worktree = if (wt_s) |w| try self.gpa.dupe(u8, w) else null,
                 .branch = if (br_s) |b| try self.gpa.dupe(u8, b) else null,
             });
@@ -1016,6 +1068,14 @@ pub fn currentPid() i64 {
         @intCast(std.c.getpid());
 }
 
+pub fn isPidAlive(pid: i64) bool {
+    if (pid <= 0) return false;
+    if (@import("builtin").os.tag == .windows) return true;
+    const process_id = std.math.cast(std.posix.pid_t, pid) orelse return false;
+    std.posix.kill(process_id, @enumFromInt(0)) catch |err| return err == error.PermissionDenied;
+    return true;
+}
+
 fn buildShellCommand(gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8) ![]u8 {
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -1098,4 +1158,44 @@ test "AgentHub IPC bus delivers direct and broadcast messages between peers" {
     }
     try std.testing.expectEqual(@as(usize, 1), tester_msgs.items.len);
     try std.testing.expectEqualStrings("looks clean!", tester_msgs.items[0].body);
+}
+
+test "restartPeer queues work only for a live completed sibling at the recorded PID" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+    var pm = plugins.PluginManager.init(gpa, io);
+    defer pm.deinit();
+
+    const bus = ".zig-cache/test-restart-peer";
+    Io.Dir.cwd().deleteTree(io, bus) catch {};
+    defer Io.Dir.cwd().deleteTree(io, bus) catch {};
+    var hub = try AgentHub.init(gpa, io, bus, "badger", .{}, &hr, &mm, &pm);
+    defer hub.deinit();
+
+    try hub.registerPeer("reviewer", "test-model", .running);
+    try std.testing.expectError(error.PeerNotRestartable, hub.restartPeer("main", "reviewer", "Review again"));
+    hub.setPeerStatus("reviewer", "test-model", .done);
+    try std.testing.expectError(error.PeerNotRestartable, hub.restartPeer("main", "reviewer", "Review again"));
+    try hub.writePeerMeta("reviewer", "test-model", 0, .done, true);
+    try std.testing.expectError(error.PeerNotAlive, hub.restartPeer("main", "reviewer", "Review again"));
+    hub.markPeerReadyToRestart("reviewer", "test-model");
+    try std.testing.expectError(error.InvalidRestartTarget, hub.restartPeer("reviewer", "reviewer", "Review again"));
+    try std.testing.expectError(error.EmptyRestartTask, hub.restartPeer("main", "reviewer", "\n "));
+    try std.testing.expectEqual(currentPid(), try hub.restartPeer("main", "reviewer", "Review again"));
+    try std.testing.expectError(error.PeerHasPendingWork, hub.restartPeer("main", "reviewer", "Duplicate"));
+
+    // Old requests addressed to a different process must not be delivered.
+    try hub.deliverMessageFile("main", "reviewer", "Stale request", currentPid() + 1);
+    var messages = try hub.readMessages("reviewer", 0);
+    defer {
+        for (messages.items) |*m| m.deinit(gpa);
+        messages.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 1), messages.items.len);
+    try std.testing.expectEqualStrings("main", messages.items[0].from);
+    try std.testing.expect(std.mem.endsWith(u8, messages.items[0].body, "Review again"));
 }
