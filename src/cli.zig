@@ -57,7 +57,7 @@ pub const CliContext = struct {
     // Display width of each prompt row from the top through the cursor, whose width ends at the cursor.
     prompt_row_widths: std.ArrayList(usize) = .empty,
     working_rule_up: usize = 0,
-    working_rule_width: usize = 0,
+    prompt_size: TerminalSize = .{},
     prompt_text: []const u8 = "",
     prompt_cursor: usize = 0,
     slash_menu_idx: usize = 0,
@@ -1946,8 +1946,10 @@ fn readInlineInputTty(cli: *CliContext, history: []const []u8) !InputAction {
                 clearInlinePrompt(cli);
                 return .peer_messages;
             }
-            const cols = termCols();
-            if (cli.working_rule_width != if (cols > 4) cols - 4 else 16) renderInlinePrompt(cli, buf.items, cursor);
+            // A pane can resize without sending any keyboard input.
+            cli.out_mutex.lockUncancelable(cli.io);
+            _ = refreshInlinePromptOnResizeLocked(cli);
+            cli.out_mutex.unlock(cli.io);
             continue;
         }
 
@@ -2431,35 +2433,40 @@ fn formatTokens(gpa: std.mem.Allocator, tok: u64) []u8 {
     return std.fmt.allocPrint(gpa, "{d} tok", .{tok}) catch return gpa.dupe(u8, "0 tok") catch unreachable;
 }
 
-fn termRows() usize {
-    if (builtin.os.tag == .linux) {
-        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
-        const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
-        if (rc == 0 and ws.row >= 6) return ws.row;
-    } else if (builtin.os.tag == .macos) {
-        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
-        const tiocgwinsz = 0x40087468; // Darwin's TIOCGWINSZ
-        if (std.c.ioctl(std.posix.STDOUT_FILENO, tiocgwinsz, &ws) == 0 and ws.row >= 6) return ws.row;
-    }
-    return 24;
+const TerminalSize = struct {
+    rows: usize = 24,
+    cols: usize = 80,
+};
+
+fn termSize() TerminalSize {
+    const size = stdoutSize();
+    return .{
+        .rows = if (size.rows >= 6) size.rows else 24,
+        .cols = if (size.cols >= 20) size.cols else 80,
+    };
 }
 
 fn termCols() usize {
-    const cols = stdoutCols();
-    return if (cols >= 20) cols else 80;
+    return termSize().cols;
 }
 
 fn stdoutCols() usize {
+    return stdoutSize().cols;
+}
+
+fn stdoutSize() TerminalSize {
+    var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
     if (builtin.os.tag == .linux) {
-        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
         const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
-        if (rc == 0 and ws.col != 0) return ws.col;
+        if (rc != 0) return .{};
     } else if (builtin.os.tag == .macos) {
-        var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
         const tiocgwinsz = 0x40087468; // Darwin's TIOCGWINSZ
-        if (std.c.ioctl(std.posix.STDOUT_FILENO, tiocgwinsz, &ws) == 0 and ws.col != 0) return ws.col;
+        if (std.c.ioctl(std.posix.STDOUT_FILENO, tiocgwinsz, &ws) != 0) return .{};
     }
-    return 80;
+    return .{
+        .rows = if (ws.row != 0) ws.row else 24,
+        .cols = if (ws.col != 0) ws.col else 80,
+    };
 }
 
 fn utf8DisplayCols(s: []const u8) usize {
@@ -2701,7 +2708,19 @@ fn renderInlinePrompt(cli: *CliContext, text: []const u8, cursor: usize) void {
 }
 
 fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) void {
-    const cols = termCols();
+    renderInlinePromptAtSizeLocked(cli, text, cursor, termSize());
+}
+
+fn refreshInlinePromptOnResizeLocked(cli: *CliContext) bool {
+    if (!cli.prompt_active or cli.picker_active or cli.approval_active.load(.acquire)) return false;
+    const size = termSize();
+    if (std.meta.eql(cli.prompt_size, size)) return false;
+    renderInlinePromptAtSizeLocked(cli, cli.prompt_text, cli.prompt_cursor, size);
+    return true;
+}
+
+fn renderInlinePromptAtSizeLocked(cli: *CliContext, text: []const u8, cursor: usize, size: TerminalSize) void {
+    const cols = size.cols;
     const total_tokens = if (cli.working_input) cli.working_total_tokens else cli.agent.usage.total_tokens;
     const tok_str = formatTokens(cli.gpa, total_tokens);
     defer cli.gpa.free(tok_str);
@@ -2805,7 +2824,7 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
         } else |_| {}
 
         if (cli.queued_input.items.len > 0) {
-            card_rows += writeQueuedMessagesCard(cli.gpa, &aw.writer, cli.queued_input.items, cli.queue_selected, cols, termRows()) catch 0;
+            card_rows += writeQueuedMessagesCard(cli.gpa, &aw.writer, cli.queued_input.items, cli.queue_selected, cols, size.rows) catch 0;
         }
     }
 
@@ -2892,7 +2911,7 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     recordRowWidths(cli.gpa, &cli.prompt_row_widths, aw.written()[frame_start..], cli.prompt_cursor_row, cur_col -| 1) catch
         cli.prompt_row_widths.clearRetainingCapacity();
     cli.working_rule_up = cli.prompt_cursor_row - top_rule_row;
-    cli.working_rule_width = rule_w;
+    cli.prompt_size = size;
     CliContext.writeStdoutUnlocked(aw.written(), cli.io);
 }
 
@@ -5352,12 +5371,8 @@ test "working rule advances with time and fits the composer" {
 // Refresh only the status line. The active cursor and draft stay where they are.
 fn repaintWorkingRuleLocked(cli: *CliContext, ticks: u64) void {
     if (!cli.working_input or !cli.prompt_active or cli.approval_active.load(.acquire)) return;
-    const cols = termCols();
-    const width = if (cols > 4) cols - 4 else 16;
-    if (width != cli.working_rule_width) {
-        drawWorkingComposerLocked(cli);
-        return;
-    }
+    if (refreshInlinePromptOnResizeLocked(cli)) return;
+    const width = cli.prompt_size.cols - 4;
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
     aw.writer.print(sync_update_begin ++ "\x1b7\x1b[{d}A\r", .{cli.working_rule_up}) catch return;
