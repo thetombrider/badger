@@ -499,6 +499,56 @@ fn buildToolContentLines(
     return lines;
 }
 
+fn sanitizeTerminalText(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == 0x1b) {
+            // Strip ANSI CSI / OSC / single-char escape sequences from untrusted tool output
+            i += 1;
+            if (i < raw.len and raw[i] == '[') {
+                i += 1;
+                while (i < raw.len and !(raw[i] >= 0x40 and raw[i] <= 0x7e)) : (i += 1) {}
+                if (i < raw.len) i += 1;
+            } else if (i < raw.len and raw[i] == ']') {
+                i += 1;
+                while (i < raw.len) : (i += 1) {
+                    if (raw[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+            } else if (i < raw.len) {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '\t') {
+            try out.appendSlice(gpa, "  ");
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        // Strip UTF-8 C1 control characters (U+0080..U+009F = 0xC2 0x80..0x9F)
+        if (b == 0xc2 and i + 1 < raw.len and raw[i + 1] >= 0x80 and raw[i + 1] <= 0x9f) {
+            i += 2;
+            continue;
+        }
+        try out.append(gpa, b);
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 fn writeToolCallBlock(
     gpa: std.mem.Allocator,
     w: *Io.Writer,
@@ -571,7 +621,9 @@ fn writeToolCallBlock(
             .err => md.FG_RED,
             .normal => md.FG_SECONDARY,
         };
-        var wrapped = try wrapTextUtf8(gpa, cl.text, content_w);
+        const safe_text = try sanitizeTerminalText(gpa, cl.text);
+        defer gpa.free(safe_text);
+        var wrapped = try wrapTextUtf8(gpa, safe_text, content_w);
         defer wrapped.deinit(gpa);
         for (wrapped.items) |wl| {
             if (is_tty) {
