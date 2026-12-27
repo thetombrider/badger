@@ -618,10 +618,32 @@ fn writeToolCallBlock(
 
     const max_visual_rows: usize = 16;
     const max_wrap_per_line: usize = 3;
+    var has_diff_add = false;
+    for (content.items) |cl| {
+        if (cl.kind == .diff_add) {
+            has_diff_add = true;
+            break;
+        }
+    }
+    const max_del_rows: usize = if (has_diff_add) max_visual_rows / 2 else max_visual_rows;
+    var del_rows: usize = 0;
+    var del_truncated = false;
     var visual_rows: usize = 0;
     var truncated_preview = false;
 
     for (content.items) |cl| {
+        if (cl.kind == .diff_del and del_rows >= max_del_rows) {
+            if (!del_truncated and visual_rows < max_visual_rows) {
+                if (is_tty) {
+                    try w.print("    {s}│{s} {s}… (more removed lines){s}\n", .{ md.FG_DIM, md.RESET, md.FG_DIM, md.RESET });
+                } else {
+                    try w.print("    | … (more removed lines)\n", .{});
+                }
+                visual_rows += 1;
+                del_truncated = true;
+            }
+            continue;
+        }
         if (visual_rows >= max_visual_rows) {
             truncated_preview = true;
             break;
@@ -638,7 +660,10 @@ fn writeToolCallBlock(
         defer gpa.free(safe_text);
         var wrapped = try wrapTextUtf8(gpa, safe_text, content_w);
         defer wrapped.deinit(gpa);
-        const rem_rows = max_visual_rows - visual_rows;
+        const rem_rows = if (cl.kind == .diff_del)
+            @min(max_visual_rows - visual_rows, max_del_rows - del_rows)
+        else
+            max_visual_rows - visual_rows;
         const allowed = @min(wrapped.items.len, @min(max_wrap_per_line, rem_rows));
         const clipped_line = wrapped.items.len > allowed;
         for (wrapped.items[0..allowed], 0..) |wl, wi| {
@@ -649,8 +674,9 @@ fn writeToolCallBlock(
                 try w.print("    | {s}{s}\n", .{ wl, ell });
             }
             visual_rows += 1;
+            if (cl.kind == .diff_del) del_rows += 1;
         }
-        if (clipped_line and visual_rows >= max_visual_rows) {
+        if (clipped_line and cl.kind != .diff_del and visual_rows >= max_visual_rows) {
             truncated_preview = true;
             break;
         }
@@ -5740,4 +5766,19 @@ test "buildToolContentLines formats edit_file diff, bash output, and generic too
     }
     try std.testing.expect(long_rows <= 5);
     try std.testing.expect(std.mem.indexOf(u8, long_aw.written(), "…") != null);
+
+    // edit_file with many long removed lines still shows replacement (+ ) lines
+    const big_edit_args =
+        "{\"path\":\"src/x.zig\",\"old_string\":\"" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++
+        "\",\"new_string\":\"const replacement = true;\"}";
+    var edit_aw: Io.Writer.Allocating = .init(gpa);
+    defer edit_aw.deinit();
+    try writeToolCallBlock(gpa, &edit_aw.writer, false, 40, "main", true, "edit_file", big_edit_args, "edit_file src/x.zig (ok)", "Edited", &.{}, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, edit_aw.written(), "| + const replacement = true;") != null);
 }
