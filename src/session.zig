@@ -212,7 +212,10 @@ pub fn loadSession(
     const path = try agentFilePath(gpa, session_id, agent_name);
     defer gpa.free(path);
 
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch return msgs;
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return msgs,
+        else => return err,
+    };
     defer gpa.free(raw);
 
     var lines = std.mem.splitScalar(u8, raw, '\n');

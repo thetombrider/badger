@@ -755,12 +755,7 @@ pub fn main(init: std.process.Init) !void {
     if (cwd_owned) |c| try hub.setCwd(c);
     if (parsed.mode == .interactive and hub.owns_bus) {
         // A saved session may have a shutdown marker from /quit or /new.
-        const shutdown_path = try std.fs.path.join(gpa, &.{ hub.bus_dir, "shutdown" });
-        defer gpa.free(shutdown_path);
-        Io.Dir.cwd().deleteFile(io, shutdown_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
+        try hub.clearShutdown();
     }
     if (parsed.mode == .interactive and is_tty) {
         hub.spawn_mode = detectSpawnMode(gpa, io, env);
@@ -781,7 +776,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (parsed.continue_latest or parsed.resume_id != null) {
         var saved = try badger.session.loadSession(gpa, io, session_id, my_name);
-        defer saved.deinit(gpa);
+        defer {
+            for (saved.items) |*message| message.deinit(gpa);
+            saved.deinit(gpa);
+        }
         try main_agent.loadSavedMessages(&saved);
     }
 

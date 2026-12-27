@@ -52,6 +52,7 @@ pub const CliContext = struct {
     pending_events: std.ArrayList([]u8) = .empty,
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     prompt_active: bool = false,
+    picker_active: bool = false,
     prompt_cursor_row: usize = 0,
     working_rule_up: usize = 0,
     working_rule_width: usize = 0,
@@ -68,6 +69,8 @@ pub const CliContext = struct {
         is_tty: bool,
         json_mode: bool,
     ) CliContext {
+        var renderer = md.StreamRenderer.init(gpa, is_tty and !json_mode);
+        renderer.get_terminal_cols = stdoutCols;
         return .{
             .gpa = gpa,
             .io = io,
@@ -76,7 +79,7 @@ pub const CliContext = struct {
             .is_tty = is_tty,
             .approval_policy = approvals.ApprovalPolicy.init(gpa),
             .json_mode = json_mode,
-            .renderer = md.StreamRenderer.init(gpa, is_tty and !json_mode),
+            .renderer = renderer,
         };
     }
 
@@ -781,7 +784,7 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
         return;
     }
 
-    if (cli.turn_active and (!cli.working_input or cli.approval_active.load(.acquire))) {
+    if (cli.picker_active or (cli.turn_active and (!cli.working_input or cli.approval_active.load(.acquire)))) {
         // Do not overwrite a modal or interrupt a non-interactive turn.
         if (cli.gpa.dupe(u8, line)) |dup| {
             cli.pending_events.append(cli.gpa, dup) catch cli.gpa.free(dup);
@@ -1181,28 +1184,68 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
 }
 
 fn startNewSession(cli: *CliContext) !void {
-    const hub = cli.hub;
-    const agent = cli.agent;
-    if (!hub.owns_bus) return error.SharedBus;
+    if (!cli.hub.owns_bus) return error.SharedBus;
 
     const sid = try session.generateSessionId(cli.gpa, cli.io);
-    errdefer cli.gpa.free(sid);
+    defer cli.gpa.free(sid);
     const dir = try session.sessionDirPath(cli.gpa, sid);
     defer cli.gpa.free(dir);
     try Io.Dir.cwd().createDir(cli.io, dir, .default_dir);
     errdefer Io.Dir.cwd().deleteTree(cli.io, dir) catch {};
 
+    var saved: std.ArrayList(types.Message) = .empty;
+    try switchSession(cli, sid, &saved, false);
+}
+
+fn resumeSession(cli: *CliContext, sid: []const u8) !void {
+    if (!cli.hub.owns_bus) return error.SharedBus;
+
+    var saved = try session.loadSession(cli.gpa, cli.io, sid, cli.agent.name);
+    defer {
+        for (saved.items) |*msg| msg.deinit(cli.gpa);
+        saved.deinit(cli.gpa);
+    }
+    try switchSession(cli, sid, &saved, true);
+}
+
+fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.Message), resuming: bool) !void {
+    const hub = cli.hub;
+    const agent = cli.agent;
+    const owned_sid = try cli.gpa.dupe(u8, sid);
+    errdefer cli.gpa.free(owned_sid);
+    // Reserve before switching so restoring history cannot fail mid-transition.
+    try agent.messages.ensureTotalCapacity(cli.gpa, 1 + saved.items.len);
+
     const bus = try session.sessionBusDirPath(cli.gpa, sid);
     defer cli.gpa.free(bus);
     var provider = agent.provider_config;
-    provider.session_id = sid;
+    provider.session_id = owned_sid;
     var next = try hub_mod.AgentHub.init(cli.gpa, cli.io, bus, hub.self_exe, provider, hub.hook_reg, hub.mcp_mgr, hub.plugin_mgr);
+    // A failed switch must not signal shutdown on the target bus.
+    next.owns_bus = false;
     errdefer next.deinit();
     try next.setSessionId(sid);
     next.provider_config.session_id = next.session_id;
     if (hub.cwd.len > 0) try next.setCwd(hub.cwd);
     next.spawn_mode = hub.spawn_mode;
     next.max_peers = hub.max_peers;
+    const was_shutdown = resuming and next.isShutdownSignaled();
+    if (resuming) {
+        var peers = try next.listPeers();
+        defer {
+            for (peers.items) |*peer| peer.deinit(cli.gpa);
+            peers.deinit(cli.gpa);
+        }
+        for (peers.items) |peer| {
+            if ((peer.status != .done or peer.restartable) and hub_mod.isPidAlive(peer.pid)) {
+                return error.SessionActive;
+            }
+        }
+        // Index past events without redisplaying them in the current pane.
+        next.pollEvents();
+        try next.clearShutdown();
+    }
+    errdefer if (was_shutdown) next.signalShutdown();
     try next.registerPeer(agent.name, provider.model, .idle);
 
     // Keep the existing session active until the new bus is ready. Join the
@@ -1213,12 +1256,14 @@ fn startNewSession(cli: *CliContext) !void {
     end.deinit(cli.gpa);
     hub.setPeerStatus(agent.name, provider.model, .done);
     hub.deinit();
+    next.owns_bus = true;
     hub.* = next;
 
     if (agent.session_id) |old| cli.gpa.free(old);
-    agent.session_id = sid;
+    agent.session_id = owned_sid;
     agent.provider_config = provider;
     agent.clearHistory();
+    agent.loadSavedMessages(saved) catch unreachable; // capacity reserved above
     agent.clearLastError();
     agent.usage = .{};
     cli.peer_completed = false;
@@ -1266,6 +1311,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
             \\    {s}/status{s}                            Show session, provider, usage, and bus path
             \\    {s}/new{s}                               Start a new session and shut down current peers
+            \\    {s}/resume [id]{s}                       List or reopen saved sessions in this workspace
             \\    {s}/compact{s}                           Compact older conversation turns
             \\    {s}/clear{s}                             Clear conversation history
             \\    {s}/quit{s}                              Shut down peers and exit
@@ -1274,6 +1320,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\
             \\
         , .{
+            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -1345,6 +1392,15 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             return true;
         };
         cli.printStdout("  {s}New session: {s}{s}\n\n", .{ md.FG_DIM, cli.hub.session_id, md.RESET });
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/resume")) {
+        runResumeCommand(cli, std.mem.trim(u8, it.rest(), " \t")) catch |err| switch (err) {
+            error.SharedBus => cli.printStderr("  Run /resume from the pane that owns the session.\n\n", .{}),
+            error.SessionActive => cli.printStderr("  That session is still active in another process. Close it before resuming.\n\n", .{}),
+            else => cli.printStderr("  Could not resume session: {s}.\n\n", .{@errorName(err)}),
+        };
         return true;
     }
 
@@ -2459,14 +2515,19 @@ fn termRows() usize {
 }
 
 fn termCols() usize {
+    const cols = stdoutCols();
+    return if (cols >= 20) cols else 80;
+}
+
+fn stdoutCols() usize {
     if (builtin.os.tag == .linux) {
         var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
         const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
-        if (rc == 0 and ws.col >= 20) return ws.col;
+        if (rc == 0 and ws.col != 0) return ws.col;
     } else if (builtin.os.tag == .macos) {
         var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
         const tiocgwinsz = 0x40087468; // Darwin's TIOCGWINSZ
-        if (std.c.ioctl(std.posix.STDOUT_FILENO, tiocgwinsz, &ws) == 0 and ws.col >= 20) return ws.col;
+        if (std.c.ioctl(std.posix.STDOUT_FILENO, tiocgwinsz, &ws) == 0 and ws.col != 0) return ws.col;
     }
     return 80;
 }
@@ -3403,6 +3464,7 @@ const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/detail", .desc = "Show full output of recent tool calls" },
     .{ .name = "/status", .desc = "Show session, provider, usage & bus path" },
     .{ .name = "/new", .desc = "Start a new session and shut down current peers" },
+    .{ .name = "/resume", .desc = "List or reopen saved sessions in this workspace" },
     .{ .name = "/compact", .desc = "Compact older conversation turns" },
     .{ .name = "/clear", .desc = "Clear conversation history" },
     .{ .name = "/help", .desc = "List all commands" },
@@ -3647,6 +3709,11 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
     std.posix.tcsetattr(fd, .FLUSH, raw) catch return null;
     defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
 
+    cli.out_mutex.lockUncancelable(cli.io);
+    cli.picker_active = true;
+    cli.out_mutex.unlock(cli.io);
+    defer cli.flushPendingEvents();
+
     var selected: usize = @min(initial_idx, items.len - 1);
     var drawn_up_rows = renderPickerCard(cli, title, items, selected, 0, false);
 
@@ -3699,11 +3766,66 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
     // Clear the picker card + composer cleanly
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
+    cli.picker_active = false;
     var seq_buf: [32]u8 = undefined;
     const seq = std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{drawn_up_rows}) catch "\r\x1b[J";
     CliContext.writeStdoutUnlocked(seq, cli.io);
 
     return chosen;
+}
+
+fn runResumeCommand(cli: *CliContext, requested_id: []const u8) !void {
+    var list = try session.listSessions(cli.gpa, cli.io);
+    defer {
+        for (list.items) |*entry| entry.deinit(cli.gpa);
+        list.deinit(cli.gpa);
+    }
+
+    const sid = if (requested_id.len > 0) find: {
+        for (list.items) |entry| {
+            if (std.mem.eql(u8, entry.id, requested_id)) break :find entry.id;
+        }
+        cli.printStderr("  No saved session with that ID. Run /resume to list sessions.\n\n", .{});
+        return;
+    } else choose: {
+        if (list.items.len == 0) {
+            cli.printStdout("  No saved sessions in this workspace.\n\n", .{});
+            return;
+        }
+
+        var arena = std.heap.ArenaAllocator.init(cli.gpa);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const items = try alloc.alloc(PickerItem, list.items.len);
+        for (list.items, items) |entry, *item| {
+            const current = std.mem.eql(u8, cli.hub.session_id, entry.id);
+            item.* = .{
+                .label = try sanitizeTerminalAlloc(alloc, entry.id),
+                .detail = try std.fmt.allocPrint(alloc, "{d} room, {d} main msgs{s}", .{
+                    entry.room_count, entry.message_count,
+                    if (current) " · current" else "",
+                }),
+                .active = current,
+            };
+        }
+        if (!cli.is_tty or cli.json_mode) {
+            for (items) |item| cli.printStdout("  {s}  ({s})\n", .{ item.label, item.detail });
+            cli.printStdout("\n  Use /resume <id> to reopen a session.\n\n", .{});
+            return;
+        }
+
+        const selected = promptPickerCardTty(cli, "Resume saved session", items, 0) orelse return;
+        break :choose list.items[selected].id;
+    };
+
+    if (std.mem.eql(u8, cli.hub.session_id, sid)) {
+        cli.printStdout("  That session is already open in this pane.\n\n", .{});
+        return;
+    }
+    const label = try sanitizeTerminalAlloc(cli.gpa, sid);
+    defer cli.gpa.free(label);
+    try resumeSession(cli, sid);
+    cli.printStdout("  Resumed session: {s}\n\n", .{label});
 }
 
 const ALL_PROVIDER_PRESETS = [_]types.ProviderPreset{
@@ -4480,6 +4602,85 @@ fn runModelPicker(cli: *CliContext) !void {
     }
 }
 
+test "session switching restores saved history and preserves the active session on failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var hook_reg = hooks.HookRegistry.init(gpa, io);
+    defer hook_reg.deinit();
+    var mcp_mgr = mcp.McpManager.init(gpa, io);
+    defer mcp_mgr.deinit();
+    var plugin_mgr = @import("plugins.zig").PluginManager.init(gpa, io);
+    defer plugin_mgr.deinit();
+
+    const sid = try session.generateSessionId(gpa, io);
+    defer gpa.free(sid);
+    const dir = try session.sessionDirPath(gpa, sid);
+    defer gpa.free(dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const bus = try session.sessionBusDirPath(gpa, sid);
+    defer gpa.free(bus);
+    const provider: types.ProviderConfig = .{
+        .preset = .ollama,
+        .base_url = "http://localhost",
+        .api_key = "",
+        .model = "test-model",
+        .session_id = sid,
+    };
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
+    defer hub.deinit();
+    try hub.setSessionId(sid);
+    try hub.registerPeer("main", provider.model, .idle);
+    try session.appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("saved question") });
+    try session.appendMessage(gpa, io, sid, "main", .{ .role = .assistant, .content = @constCast("saved reply") });
+
+    var agent = try agent_mod.Agent.init(gpa, io, "main", &hub, provider, "test system prompt", sid);
+    defer agent.deinit();
+    var cli = CliContext.init(gpa, io, &agent, &hub, false, false);
+    defer cli.deinit();
+    try hub.startEventWatcher(&cli, onBusEvent);
+    defer hub.stopEventWatcher();
+
+    try startNewSession(&cli);
+    const new_dir = try session.sessionDirPath(gpa, hub.session_id);
+    defer gpa.free(new_dir);
+    defer Io.Dir.cwd().deleteTree(io, new_dir) catch {};
+    const new_bus = try gpa.dupe(u8, hub.bus_dir);
+    defer gpa.free(new_bus);
+    const shutdown = try std.fs.path.join(gpa, &.{ bus, "shutdown" });
+    defer gpa.free(shutdown);
+    try Io.Dir.cwd().access(io, shutdown, .{});
+    try std.testing.expectEqual(@as(usize, 1), agent.messages.items.len);
+
+    try agent.messages.append(gpa, .{ .role = .user, .content = try gpa.dupe(u8, "new session question") });
+    try resumeSession(&cli, sid);
+    try std.testing.expectEqualStrings(sid, hub.session_id);
+    try std.testing.expectEqualStrings(sid, agent.session_id.?);
+    try std.testing.expectEqualStrings(sid, hub.provider_config.session_id.?);
+    try std.testing.expectEqualStrings(sid, agent.provider_config.session_id.?);
+    try std.testing.expectEqualStrings(bus, hub.bus_dir);
+    try std.testing.expect(!hub.isShutdownSignaled());
+    try std.testing.expect(hub.watcher_thread != null);
+    try std.testing.expectEqual(@as(usize, 3), agent.messages.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, agent.messages.items[0].content.?, "test system prompt"));
+    try std.testing.expectEqualStrings("saved question", agent.messages.items[1].content.?);
+    try std.testing.expectEqualStrings("saved reply", agent.messages.items[2].content.?);
+
+    var other = try hub_mod.AgentHub.init(gpa, io, new_bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
+    other.owns_bus = false;
+    defer other.deinit();
+    try other.clearShutdown();
+    try other.registerPeer("main", provider.model, .running);
+    const new_sid = std.fs.path.basename(new_dir);
+    try std.testing.expectError(error.SessionActive, resumeSession(&cli, new_sid));
+    try std.testing.expect(!other.isShutdownSignaled());
+    try std.testing.expectEqualStrings(sid, hub.session_id);
+    try std.testing.expectEqualStrings("saved reply", agent.messages.items[2].content.?);
+
+    hub.owns_bus = false;
+    defer hub.owns_bus = true;
+    try std.testing.expectError(error.SharedBus, resumeSession(&cli, new_sid));
+}
+
 test "picker viewport keeps each selected item on screen" {
     try std.testing.expectEqual(@as(usize, 0), pickerFirstVisible(5, 4));
     const count = types.opencode_go_models.len;
@@ -4499,6 +4700,10 @@ test "matchingSlashCommands filters prefix and respects dismissed flag" {
     const pro = matchingSlashCommands("/pro", false, &buf);
     try std.testing.expectEqual(@as(usize, 1), pro.len);
     try std.testing.expectEqualStrings("/provider", SLASH_COMMANDS[pro[0]].name);
+
+    const resume_matches = matchingSlashCommands("/res", false, &buf);
+    try std.testing.expectEqual(@as(usize, 1), resume_matches.len);
+    try std.testing.expectEqualStrings("/resume", SLASH_COMMANDS[resume_matches[0]].name);
 
     const dismissed = matchingSlashCommands("/pro", true, &buf);
     try std.testing.expectEqual(@as(usize, 0), dismissed.len);

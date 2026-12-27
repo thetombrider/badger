@@ -273,6 +273,15 @@ pub const AgentHub = struct {
         Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = "1\n" }) catch {};
     }
 
+    pub fn clearShutdown(self: *AgentHub) !void {
+        const path = try std.fs.path.join(self.gpa, &.{ self.bus_dir, "shutdown" });
+        defer self.gpa.free(path);
+        Io.Dir.cwd().deleteFile(self.io, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
     pub fn isShutdownSignaled(self: *AgentHub) bool {
         const path = std.fmt.allocPrint(self.gpa, "{s}/shutdown", .{self.bus_dir}) catch return false;
         defer self.gpa.free(path);

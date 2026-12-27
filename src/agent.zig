@@ -110,13 +110,14 @@ pub const Agent = struct {
     }
 
     pub fn loadSavedMessages(self: *Agent, saved: *std.ArrayList(types.Message)) !void {
+        try self.messages.ensureUnusedCapacity(self.gpa, saved.items.len);
         for (saved.items) |m| {
             if (m.role == .system) {
                 var tmp = m;
                 tmp.deinit(self.gpa);
                 continue;
             }
-            try self.messages.append(self.gpa, m);
+            self.messages.appendAssumeCapacity(m);
         }
         saved.clearRetainingCapacity();
     }
