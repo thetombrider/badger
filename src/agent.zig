@@ -31,6 +31,7 @@ pub const Agent = struct {
     messages: std.ArrayList(types.Message) = .empty,
     usage: types.Usage = .{},
     session_id: ?[]u8 = null,
+    last_error: ?[]u8 = null,
     max_steps: usize = 25,
     publish_tool_events: bool = false,
 
@@ -75,8 +76,16 @@ pub const Agent = struct {
     pub fn deinit(self: *Agent) void {
         self.gpa.free(self.name);
         if (self.session_id) |sid| self.gpa.free(sid);
+        if (self.last_error) |e| self.gpa.free(e);
         for (self.messages.items) |*m| m.deinit(self.gpa);
         self.messages.deinit(self.gpa);
+    }
+
+    pub fn clearLastError(self: *Agent) void {
+        if (self.last_error) |e| {
+            self.gpa.free(e);
+            self.last_error = null;
+        }
     }
 
     pub fn clearHistory(self: *Agent) void {
@@ -122,6 +131,8 @@ pub const Agent = struct {
         images: []const types.ImageAttachment,
         callbacks: AgentCallbacks,
     ) ![]u8 {
+        self.clearLastError();
+
         var pre_dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
             .event = .pre_turn,
             .agent_name = self.name,
@@ -146,17 +157,23 @@ pub const Agent = struct {
             }
             cloned_images = buf;
         }
-        errdefer if (cloned_images.len > 0) {
+        var user_msg_appended = false;
+        errdefer if (!user_msg_appended and cloned_images.len > 0) {
             for (cloned_images) |*img| img.deinit(self.gpa);
             self.gpa.free(cloned_images);
         };
 
+        const user_content = try self.gpa.dupe(u8, user_input);
+        errdefer if (!user_msg_appended) self.gpa.free(user_content);
+
         const user_msg: types.Message = .{
             .role = .user,
-            .content = try self.gpa.dupe(u8, user_input),
+            .content = user_content,
             .images = cloned_images,
         };
         try self.messages.append(self.gpa, user_msg);
+        user_msg_appended = true;
+        const user_msg_idx = self.messages.items.len - 1;
         if (self.session_id) |sid| {
             session.appendMessage(self.gpa, self.io, sid, self.name, user_msg) catch {};
         }
@@ -175,11 +192,17 @@ pub const Agent = struct {
         var step: usize = 0;
         while (step < self.max_steps) : (step += 1) {
             if (callbacks.cancel_flag) |cf| {
-                if (cf.load(.acquire)) return error.TurnCancelled;
+                if (cf.load(.acquire)) {
+                    if (step == 0 and user_msg_idx < self.messages.items.len) {
+                        var failed = self.messages.orderedRemove(user_msg_idx);
+                        failed.deinit(self.gpa);
+                    }
+                    return error.TurnCancelled;
+                }
             }
             try self.injectUnreadPeerMessages();
 
-            var comp = try provider.streamCompletion(
+            var comp = provider.streamCompletion(
                 self.gpa,
                 self.io,
                 self.provider_config,
@@ -189,29 +212,43 @@ pub const Agent = struct {
                     .ctx = callbacks.ctx,
                     .on_text_delta = callbacks.on_text_delta,
                     .cancel_flag = callbacks.cancel_flag,
+                    .error_detail = &self.last_error,
                 },
-            );
+            ) catch |err| {
+                if (step == 0 and user_msg_idx < self.messages.items.len) {
+                    var failed = self.messages.orderedRemove(user_msg_idx);
+                    failed.deinit(self.gpa);
+                }
+                return err;
+            };
             defer comp.deinit(self.gpa);
 
             self.usage.add(comp.usage);
 
             var cloned_tcs = try self.gpa.alloc(types.ToolCall, comp.tool_calls.len);
             var cloned_n: usize = 0;
-            errdefer {
+            var assistant_msg_appended = false;
+            errdefer if (!assistant_msg_appended) {
                 for (cloned_tcs[0..cloned_n]) |*tc| tc.deinit(self.gpa);
                 self.gpa.free(cloned_tcs);
-            }
+            };
             for (comp.tool_calls, 0..) |tc, i| {
                 cloned_tcs[i] = try tc.clone(self.gpa);
                 cloned_n += 1;
             }
 
+            const assistant_content = if (comp.content.len > 0) try self.gpa.dupe(u8, comp.content) else null;
+            errdefer if (!assistant_msg_appended) {
+                if (assistant_content) |c| self.gpa.free(c);
+            };
+
             const assistant_msg: types.Message = .{
                 .role = .assistant,
-                .content = if (comp.content.len > 0) try self.gpa.dupe(u8, comp.content) else null,
+                .content = assistant_content,
                 .tool_calls = cloned_tcs,
             };
             try self.messages.append(self.gpa, assistant_msg);
+            assistant_msg_appended = true;
             if (self.session_id) |sid| {
                 session.appendMessage(self.gpa, self.io, sid, self.name, assistant_msg) catch {};
             }
@@ -622,4 +659,45 @@ fn getStr(val: std.json.Value, key: []const u8) ?[]const u8 {
     if (val != .object) return null;
     const v = val.object.get(key) orelse return null;
     return if (v == .string) v.string else null;
+}
+
+test "runTurnWithImages does not double-free or leave dangling image on failed turn" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const hooks_mod = @import("hooks.zig");
+    const mcp_mod = @import("mcp.zig");
+    const plugins_mod = @import("plugins.zig");
+
+    var hook_reg = hooks_mod.HookRegistry.init(gpa, io);
+    defer hook_reg.deinit();
+    var mcp_mgr = mcp_mod.McpManager.init(gpa, io);
+    defer mcp_mgr.deinit();
+    var plugin_mgr = plugins_mod.PluginManager.init(gpa, io);
+    defer plugin_mgr.deinit();
+
+    const cfg: types.ProviderConfig = .{
+        .preset = .custom,
+        .base_url = "http://127.0.0.1:1/v1",
+        .model = "test-model",
+    };
+    const bus_dir = "/tmp/badger-agent-test-bus";
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus_dir, "badger", cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+    defer hub.deinit();
+
+    var agent = try Agent.init(gpa, io, "main", &hub, cfg, null, null);
+    defer agent.deinit();
+
+    var img = [_]types.ImageAttachment{.{
+        .mime_type = @constCast("image/png"),
+        .data_url = @constCast("data:image/png;base64,AAAA"),
+        .label = @constCast("clip.png"),
+    }};
+
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(
+        error.TurnCancelled,
+        agent.runTurnWithImages("describe this image", &img, .{ .cancel_flag = &cancelled }),
+    );
+    // Failed step-0 user message was cleanly rolled back without double-freeing images
+    try std.testing.expectEqual(@as(usize, 1), agent.messages.items.len);
 }

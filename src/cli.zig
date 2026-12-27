@@ -797,11 +797,16 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     const start_traces = cli.hub.traces.items.len;
     cli.renderer.reset();
 
-    const reply = try cli.agent.runTurn(prompt, .{
+    const reply = cli.agent.runTurn(prompt, .{
         .ctx = cli,
         .on_text_delta = onTextDelta,
         .on_tool_result = onToolResult,
-    });
+    }) catch |err| {
+        if (cli.agent.last_error) |detail| {
+            cli.printStderr("error: {s}: {s}\n", .{ @errorName(err), detail });
+        }
+        return err;
+    };
     defer cli.gpa.free(reply);
 
     cli.out_mutex.lockUncancelable(cli.io);
@@ -1127,7 +1132,14 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
         if (err == error.TurnCancelled) {
             cli.printStderr("\n  {s}✗ cancelled{s}\n\n", .{ md.FG_DIM, md.RESET });
         } else {
-            cli.printStderr("\n  {s}✗ error: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
+            cli.printStderr("\n  {s}✗ error: {s}{s}\n", .{ md.FG_RED, @errorName(err), md.RESET });
+            if (cli.agent.last_error) |detail| {
+                const clean = sanitizeTerminalText(cli.gpa, detail) catch null;
+                defer if (clean) |c| cli.gpa.free(c);
+                const text = clean orelse detail;
+                cli.printStderr("  {s}│{s} {s}{s}{s}\n", .{ md.FG_RED, md.RESET, md.FG_DIM, text, md.RESET });
+            }
+            cli.writeStderr("\n");
         }
         return;
     };
