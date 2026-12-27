@@ -187,11 +187,46 @@ fn renderStacked(
     }
 }
 
+pub fn displayWidth(text: []const u8) usize {
+    var width: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const tok = token(text[i..]);
+        width += tok.width;
+        i += tok.len;
+    }
+    return width;
+}
+
+/// Wrap one styled terminal line, reopening SGR styles after each prefix.
+pub fn writeWrappedLine(
+    gpa: std.mem.Allocator,
+    w: *Writer,
+    text: []const u8,
+    width: usize,
+    indent: usize,
+    first_prefix: []const u8,
+    continuation_prefix: []const u8,
+) !void {
+    var cursor: Cursor = .{ .text = text, .trim_edges = false };
+    defer cursor.style.deinit(gpa);
+    var prefix = first_prefix;
+    while (true) {
+        try w.splatByteAll(' ', indent);
+        try w.writeAll(prefix);
+        try cursor.emit(gpa, w, cursor.nextLine(@max(width, 2)));
+        try w.writeAll(reset ++ "\n");
+        if (cursor.pos == text.len) break;
+        prefix = continuation_prefix;
+    }
+}
+
 const Line = struct { start: usize, end: usize, next: usize, width: usize };
 
 const Cursor = struct {
     text: []const u8 = "",
     pos: usize = 0,
+    trim_edges: bool = true,
     // SGR since the last reset; restore after writing the unstyled border.
     style: std.ArrayList(u8) = .empty,
 
@@ -208,17 +243,18 @@ const Cursor = struct {
     }
 
     fn nextLine(self: Cursor, limit: usize) Line {
-        const start = self.skipSpaces(self.pos);
+        const start = if (self.trim_edges) self.skipSpaces(self.pos) else self.pos;
         var i = start;
         var width: usize = 0;
         var gap: ?Line = null;
         var in_space = false;
+        var saw_glyph = false;
         while (i < self.text.len) {
             const tok = token(self.text[i..]);
             switch (tok.kind) {
                 .sgr, .control => {},
                 .newline => {
-                    if (in_space) {
+                    if (self.trim_edges and in_space) {
                         var line = gap.?;
                         line.next = i + tok.len;
                         return line;
@@ -226,7 +262,7 @@ const Cursor = struct {
                     return .{ .start = start, .end = i, .next = i + tok.len, .width = width };
                 },
                 .space, .glyph => {
-                    if (tok.kind == .space and !in_space) {
+                    if (tok.kind == .space and !in_space and (self.trim_edges or saw_glyph)) {
                         var next = self.skipSpaces(i);
                         if (next < self.text.len and self.text[next] == '\n') next += 1;
                         gap = .{ .start = start, .end = i, .next = next, .width = width };
@@ -235,12 +271,13 @@ const Cursor = struct {
                         return gap orelse .{ .start = start, .end = i, .next = i, .width = width };
                     }
                     in_space = tok.kind == .space;
+                    saw_glyph = saw_glyph or tok.kind == .glyph;
                     width += tok.width;
                 },
             }
             i += tok.len;
         }
-        if (in_space) return gap.?;
+        if (self.trim_edges and in_space) return gap.?;
         return .{ .start = start, .end = i, .next = i, .width = width };
     }
 

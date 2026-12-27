@@ -787,8 +787,13 @@ pub const McpManager = struct {
         self.servers.deinit(self.gpa);
     }
 
+    /// Takes ownership of config, including on connection failure.
     pub fn addAndConnect(self: *McpManager, config: ServerConfig) !void {
-        const srv = try self.gpa.create(McpServer);
+        const srv = self.gpa.create(McpServer) catch |err| {
+            var owned = config;
+            owned.deinit(self.gpa);
+            return err;
+        };
         srv.* = McpServer.init(self.gpa, self.io, config);
         errdefer {
             srv.deinit();

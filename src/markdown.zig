@@ -1,6 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
 const table = @import("markdown_table.zig");
+pub const writeWrappedLine = table.writeWrappedLine;
+pub const displayWidth = table.displayWidth;
 
 // fx.sh / Geist-inspired truecolor palette
 pub const RESET = "\x1b[0m";
@@ -196,30 +198,47 @@ pub const StreamRenderer = struct {
             while (hashes < trimmed.len and trimmed[hashes] == '#') : (hashes += 1) {}
             if (hashes < trimmed.len and trimmed[hashes] == ' ') {
                 const title = std.mem.trim(u8, trimmed[hashes + 1 ..], " ");
-                w.print("  {s}{s}{s}{s}\n", .{ BOLD, FG_HEADING, title, RESET }) catch return;
+                self.wrapInline(w, title, BOLD ++ FG_HEADING, 2, "", 0) catch return;
                 write_fn(ctx, aw.written());
                 return;
             }
         }
 
-        // Unordered list items (- or *)
+        // Keep the text column after the list marker on wrapped rows.
+        const indent = 2 + line.len - trimmed.len;
         if ((std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) and trimmed.len > 2) {
-            const indent = line.len - trimmed.len;
-            w.writeAll("  ") catch return;
-            var s: usize = 0;
-            while (s < indent) : (s += 1) w.writeByte(' ') catch return;
-            w.print("{s}•{s} ", .{ FG_ACCENT, RESET }) catch return;
-            renderInline(w, trimmed[2..]) catch return;
-            w.writeByte('\n') catch return;
-            write_fn(ctx, aw.written());
-            return;
+            self.wrapInline(w, trimmed[2..], FG_TEXT, indent, FG_ACCENT ++ "•" ++ RESET ++ " ", 2) catch return;
+        } else {
+            const tail = std.mem.trimStart(u8, trimmed, "0123456789");
+            const digits = trimmed.len - tail.len;
+            if (digits > 0 and digits <= 9 and tail.len > 2 and (tail[0] == '.' or tail[0] == ')') and tail[1] == ' ') {
+                const marker_len = digits + 2;
+                self.wrapInline(w, tail[2..], FG_TEXT, indent, trimmed[0..marker_len], marker_len) catch return;
+            } else {
+                self.wrapInline(w, trimmed, FG_TEXT, indent, "", 0) catch return;
+            }
         }
-
-        // Regular paragraph / numbered list line
-        w.writeAll("  ") catch return;
-        renderInline(w, line) catch return;
-        w.writeByte('\n') catch return;
         write_fn(ctx, aw.written());
+    }
+
+    fn wrapInline(
+        self: *StreamRenderer,
+        w: *Io.Writer,
+        text: []const u8,
+        style: []const u8,
+        indent: usize,
+        marker: []const u8,
+        marker_cols: usize,
+    ) !void {
+        const cols = if (self.get_terminal_cols) |get| get() else 80;
+        var styled: Io.Writer.Allocating = .init(self.gpa);
+        defer styled.deinit();
+        try renderInlineStyled(&styled.writer, text, style);
+        const continuation = try self.gpa.alloc(u8, marker_cols);
+        defer self.gpa.free(continuation);
+        @memset(continuation, ' ');
+        const used_indent = @min(indent, cols -| (marker_cols + 2));
+        try writeWrappedLine(self.gpa, w, styled.written(), cols -| (used_indent + marker_cols), used_indent, marker, continuation);
     }
 };
 
@@ -330,10 +349,6 @@ fn renderTableCell(w: *Io.Writer, text: []const u8, header: bool) anyerror!void 
     try renderInlineStyled(w, text, style);
 }
 
-fn renderInline(w: *Io.Writer, text: []const u8) !void {
-    try renderInlineStyled(w, text, FG_TEXT);
-}
-
 fn renderInlineStyled(w: *Io.Writer, text: []const u8, style: []const u8) !void {
     try w.writeAll(style);
     var i: usize = 0;
@@ -366,6 +381,30 @@ const TestOutput = struct {
         out.writer.writeAll(bytes) catch unreachable;
     }
 };
+
+test "terminal prose and list continuations align and preserve styles" {
+    const gpa = std.testing.allocator;
+    var sr = StreamRenderer.init(gpa, true);
+    defer sr.deinit();
+    sr.get_terminal_cols = struct {
+        fn get() usize {
+            return 16;
+        }
+    }.get;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    sr.feed("**alpha beta gamma** delta\n  - one two three four\n12. alpha beta gamma\n", &out, TestOutput.write);
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    try std.testing.expect(std.mem.startsWith(u8, lines.next().?, "  " ++ FG_TEXT ++ BOLD ++ FG_HEADING ++ "alpha beta"));
+    try std.testing.expect(std.mem.startsWith(u8, lines.next().?, "  " ++ FG_TEXT ++ BOLD ++ FG_HEADING ++ "gamma"));
+    try std.testing.expect(std.mem.startsWith(u8, lines.next().?, "    " ++ FG_ACCENT ++ "•" ++ RESET ++ " " ++ FG_TEXT ++ "one two"));
+    try std.testing.expect(std.mem.startsWith(u8, lines.next().?, "      " ++ FG_TEXT ++ "three four"));
+    try std.testing.expect(std.mem.startsWith(u8, lines.next().?, "  12. " ++ FG_TEXT ++ "alpha beta"));
+    try std.testing.expect(std.mem.startsWith(u8, lines.next().?, "      " ++ FG_TEXT ++ "gamma"));
+    try std.testing.expectEqualStrings("", lines.next().?);
+    try std.testing.expect(lines.next() == null);
+}
 
 test "StreamRenderer renders headings, bold, and inline code without raw markers" {
     const gpa = std.testing.allocator;

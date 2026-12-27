@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const types = @import("types.zig");
 
+const config_file_limit = 512 * 1024;
+
 pub const ProviderSavedConfig = struct {
     base_url: ?[]u8 = null,
     model: ?[]u8 = null,
@@ -97,7 +99,7 @@ pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) Use
 }
 
 fn mergeConfigFile(gpa: std.mem.Allocator, io: Io, path: []const u8, cfg: *UserConfig) void {
-    const content = readFileAlloc(gpa, io, path, 256 * 1024) catch return;
+    const content = readFileAlloc(gpa, io, path, config_file_limit) catch return;
     defer gpa.free(content);
     parseConfigJson(gpa, content, cfg) catch {};
 }
@@ -279,9 +281,37 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
         }
         try jw.endObject();
     }
+    try writeUnmanagedConfigFields(gpa, io, cfg_path, &jw);
     try jw.endObject();
     try aw.writer.writeByte('\n');
+    try writeConfigFileAtomic(gpa, io, cfg_path, aw.written());
+}
 
+// Provider and approval updates must not discard settings owned by the plugin/MCP loader.
+fn writeUnmanagedConfigFields(gpa: std.mem.Allocator, io: Io, path: []const u8, jw: *std.json.Stringify) !void {
+    const raw = readFileAlloc(gpa, io, path, config_file_limit) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer gpa.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConfig;
+
+    var it = parsed.value.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const managed = [_][]const u8{ "provider", "base_url", "model", "api_version", "approvals", "approval_mode", "allowed_commands", "providers" };
+        for (managed) |field| {
+            if (std.mem.eql(u8, key, field)) break;
+        } else {
+            try jw.objectField(key);
+            try jw.write(entry.value_ptr.*);
+        }
+    }
+}
+
+fn writeConfigFileAtomic(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, content: []const u8) !void {
     const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
     const ts = Io.Clock.real.now(io).nanoseconds;
     const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}.{d}", .{ cfg_path, ts, seq });
@@ -294,7 +324,7 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
         });
         defer file.close(io);
         file.setPermissions(io, .fromMode(0o600)) catch {};
-        try file.writeStreamingAll(io, aw.written());
+        try file.writeStreamingAll(io, content);
     }
     try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), cfg_path, io);
 }
@@ -948,7 +978,10 @@ pub fn upsertMcpServerInConfig(
         if (dir.len > 0) Io.Dir.cwd().createDirPath(io, dir) catch {};
     }
 
-    const existing = readFileAlloc(gpa, io, config_path, 512 * 1024) catch null;
+    const existing = readFileAlloc(gpa, io, config_path, config_file_limit) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
     defer if (existing) |e| gpa.free(e);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -957,9 +990,9 @@ pub fn upsertMcpServerInConfig(
 
     var root_obj: std.json.ObjectMap = .empty;
     if (existing) |raw| {
-        if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})) |val| {
-            if (val == .object) root_obj = val.object;
-        } else |_| {}
+        const val = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        if (val != .object) return error.InvalidConfig;
+        root_obj = val.object;
     }
 
     var servers_arr = std.json.Array.init(arena);
@@ -995,10 +1028,7 @@ pub fn upsertMcpServerInConfig(
     const out_json = try std.json.Stringify.valueAlloc(gpa, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
     defer gpa.free(out_json);
 
-    var file = try Io.Dir.cwd().createFile(io, config_path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, out_json);
-    try file.writeStreamingAll(io, "\n");
+    try writeConfigFileAtomic(gpa, io, config_path, out_json);
 }
 
 pub fn removeMcpServerFromConfig(
@@ -1007,7 +1037,7 @@ pub fn removeMcpServerFromConfig(
     config_path: []const u8,
     name: []const u8,
 ) !bool {
-    const existing = readFileAlloc(gpa, io, config_path, 512 * 1024) catch return false;
+    const existing = readFileAlloc(gpa, io, config_path, config_file_limit) catch return false;
     defer gpa.free(existing);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1040,10 +1070,7 @@ pub fn removeMcpServerFromConfig(
     const out_json = try std.json.Stringify.valueAlloc(gpa, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
     defer gpa.free(out_json);
 
-    var file = try Io.Dir.cwd().createFile(io, config_path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, out_json);
-    try file.writeStreamingAll(io, "\n");
+    try writeConfigFileAtomic(gpa, io, config_path, out_json);
     return true;
 }
 
@@ -1251,7 +1278,7 @@ test "deployment API settings merge by exact Azure deployment name" {
     try std.testing.expectEqual(.chat_completions, cfg.deploymentApi(.openai, "prod-assistant"));
 }
 
-test "saveProviderConfig persists non-secret params and saveGlobalConfig keeps them in sync" {
+test "saving provider settings keeps deployment and MCP configuration" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1263,6 +1290,10 @@ test "saveProviderConfig persists non-secret params and saveGlobalConfig keeps t
         .sub_path = fake_home ++ "/.badger/config.json",
         .data = "{\"providers\":{\"azure-foundry\":{\"deployments\":{\"prod-assistant\":{\"api\":\"responses\"}}}}}",
     });
+
+    const path = fake_home ++ "/.badger/config.json";
+    try upsertMcpServerInConfig(gpa, io, path, "local", null, null, "mcp-demo", &.{"arg with spaces"});
+    try upsertMcpServerInConfig(gpa, io, path, "remote", "https://example.test/mcp", "Bearer test-token", null, &.{});
 
     try saveProviderConfig(gpa, io, fake_home, .azure_foundry, .{
         .base_url = "https://my-foundry.openai.azure.com",
@@ -1302,4 +1333,15 @@ test "saveProviderConfig persists non-secret params and saveGlobalConfig keeps t
 
     const oa = reloaded.getProviderConfig(.openai).?;
     try std.testing.expectEqualStrings("gpt-4o", oa.model.?);
+
+    const raw = try readFileAlloc(gpa, io, path, config_file_limit);
+    defer gpa.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+    defer parsed.deinit();
+    const servers = parsed.value.object.get("mcp_servers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), servers.len);
+    try std.testing.expectEqualStrings("mcp-demo", servers[0].object.get("command").?.string);
+    try std.testing.expectEqualStrings("arg with spaces", servers[0].object.get("args").?.array.items[0].string);
+    try std.testing.expectEqualStrings("https://example.test/mcp", servers[1].object.get("url").?.string);
+    try std.testing.expectEqualStrings("Bearer test-token", servers[1].object.get("authorization").?.string);
 }

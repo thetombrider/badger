@@ -1,6 +1,22 @@
 # badger
 Native Zig coding agent with multi-process sibling peers, hybrid room, MCP, hooks, and plugins
 
+## Connect an MCP server
+
+In an interactive terminal, type `/mcp` and choose **Add server**, **List
+connections**, or **Disconnect server**. Use **↑/↓** to navigate, **Enter** to
+select, and **Esc** to cancel. The setup wizard asks for an HTTP endpoint and
+optional masked Authorization value, or a local executable and its arguments
+(one per field; spaces don't need quoting).
+
+The wizard defaults to a session-only connection. To reconnect at startup,
+choose project config (`.badger/config.json`) or global config
+(`~/.badger/config.json`). Badger also loads MCP servers declared in plugins.
+Only start Badger in workspaces you trust: configured stdio servers run local
+commands. Saving an Authorization value to `config.json` writes it in plaintext.
+
+`/mcp list`, `/mcp add ...`, and `/mcp remove ...` work without opening the menu.
+
 ## Resume a saved session
 
 In an interactive Badger session, type `/resume` to list saved sessions in the

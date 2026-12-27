@@ -712,7 +712,7 @@ pub const PluginManager = struct {
 
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
-            if (entry.kind != .directory) continue;
+            if (entry.kind != .directory and entry.kind != .sym_link) continue;
             const manifest_path = try std.fmt.allocPrint(self.gpa, "{s}/{s}/plugin.json", .{ dir_path, entry.name });
             defer self.gpa.free(manifest_path);
             self.loadManifestFile(manifest_path, entry.name, hook_reg, mcp_mgr, true) catch {};
@@ -1662,6 +1662,32 @@ fn resolvePluginArg(gpa: std.mem.Allocator, plugin_dir: []const u8, arg: []const
 fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     return if (v == .string) v.string else null;
+}
+
+test "PluginManager discovers symlinked plugin directories" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "plugins", .default_dir);
+    try tmp.dir.createDir(io, "example", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "example/plugin.json", .data = "{}" });
+    try tmp.dir.symLink(io, "../example", "plugins/linked", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../missing", "plugins/broken", .{ .is_directory = true });
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/plugins", .{tmp.sub_path});
+    defer gpa.free(path);
+    try pm.scanPluginsDir(path, &hr, &mm);
+    try std.testing.expectEqual(@as(usize, 1), pm.plugins.items.len);
+    try std.testing.expect(pm.isPluginEnabled("linked"));
 }
 
 test "PluginManager parses plugin manifest hooks and peer profiles" {
