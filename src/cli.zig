@@ -43,6 +43,8 @@ pub const CliContext = struct {
     approval_overlay: ?[]u8 = null,
     approval_frame_rows: usize = 4,
     working_input: bool = false,
+    working_started_ns: i128 = 0,
+    cancelling_started_ns: ?i128 = null,
     working_total_tokens: u64 = 0,
     working_draft: std.ArrayList(u8) = .empty,
     queued_input: std.ArrayList([]u8) = .empty,
@@ -51,6 +53,8 @@ pub const CliContext = struct {
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     prompt_active: bool = false,
     prompt_cursor_row: usize = 0,
+    working_rule_up: usize = 0,
+    working_rule_width: usize = 0,
     prompt_text: []const u8 = "",
     prompt_cursor: usize = 0,
     slash_menu_idx: usize = 0,
@@ -1116,6 +1120,8 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
     cli.cancel_flag.store(false, .release);
     cli.out_mutex.lockUncancelable(cli.io);
     cli.turn_active = true;
+    cli.working_started_ns = Io.Clock.awake.now(cli.io).nanoseconds;
+    cli.cancelling_started_ns = null;
     cli.working_total_tokens = cli.agent.usage.total_tokens;
     cli.tool_approval = null;
     cli.out_mutex.unlock(cli.io);
@@ -1174,6 +1180,56 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
     cli.flushPendingEvents();
 }
 
+fn startNewSession(cli: *CliContext) !void {
+    const hub = cli.hub;
+    const agent = cli.agent;
+    if (!hub.owns_bus) return error.SharedBus;
+
+    const sid = try session.generateSessionId(cli.gpa, cli.io);
+    errdefer cli.gpa.free(sid);
+    const dir = try session.sessionDirPath(cli.gpa, sid);
+    defer cli.gpa.free(dir);
+    try Io.Dir.cwd().createDir(cli.io, dir, .default_dir);
+    errdefer Io.Dir.cwd().deleteTree(cli.io, dir) catch {};
+
+    const bus = try session.sessionBusDirPath(cli.gpa, sid);
+    defer cli.gpa.free(bus);
+    var provider = agent.provider_config;
+    provider.session_id = sid;
+    var next = try hub_mod.AgentHub.init(cli.gpa, cli.io, bus, hub.self_exe, provider, hub.hook_reg, hub.mcp_mgr, hub.plugin_mgr);
+    errdefer next.deinit();
+    try next.setSessionId(sid);
+    next.provider_config.session_id = next.session_id;
+    if (hub.cwd.len > 0) try next.setCwd(hub.cwd);
+    next.spawn_mode = hub.spawn_mode;
+    next.max_peers = hub.max_peers;
+    try next.registerPeer(agent.name, provider.model, .idle);
+
+    // Keep the existing session active until the new bus is ready. Join the
+    // watcher before replacing the hub it reads from.
+    const watching = hub.watcher_thread != null;
+    hub.stopEventWatcher();
+    var end = hub.hook_reg.dispatch(.{ .event = .session_end, .agent_name = agent.name }) catch hooks.Decision{};
+    end.deinit(cli.gpa);
+    hub.setPeerStatus(agent.name, provider.model, .done);
+    hub.deinit();
+    hub.* = next;
+
+    if (agent.session_id) |old| cli.gpa.free(old);
+    agent.session_id = sid;
+    agent.provider_config = provider;
+    agent.clearHistory();
+    agent.clearLastError();
+    agent.usage = .{};
+    cli.peer_completed = false;
+
+    var start = hub.hook_reg.dispatch(.{ .event = .session_start, .agent_name = agent.name }) catch hooks.Decision{};
+    start.deinit(cli.gpa);
+    if (watching) hub.startEventWatcher(cli, onBusEvent) catch |err| {
+        cli.printStderr("  Could not restart the peer event watcher: {s}.\n", .{@errorName(err)});
+    };
+}
+
 fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
     var it = std.mem.tokenizeScalar(u8, cmd, ' ');
     const head = it.next() orelse return true;
@@ -1209,6 +1265,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/reload{s}                            Hot-reload plugins and skills without restarting
             \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
             \\    {s}/status{s}                            Show session, provider, usage, and bus path
+            \\    {s}/new{s}                               Start a new session and shut down current peers
             \\    {s}/compact{s}                           Compact older conversation turns
             \\    {s}/clear{s}                             Clear conversation history
             \\    {s}/quit{s}                              Shut down peers and exit
@@ -1217,6 +1274,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\
             \\
         , .{
+            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -1270,6 +1328,23 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             cli.printStdout("  {s}Saved allows (this dir):{s} {s}\n", .{ md.FG_DIM, md.RESET, rules_aw.written() });
         }
         cli.printStdout("\n", .{});
+        return true;
+    }
+
+    if (std.mem.eql(u8, head, "/new")) {
+        if (it.next() != null) {
+            cli.printStdout("  Usage: /new\n\n", .{});
+            return true;
+        }
+        startNewSession(cli) catch |err| {
+            if (err == error.SharedBus) {
+                cli.printStderr("  Run /new from the pane that owns the session.\n\n", .{});
+            } else {
+                cli.printStderr("  Could not start a new session: {s}.\n\n", .{@errorName(err)});
+            }
+            return true;
+        };
+        cli.printStdout("  {s}New session: {s}{s}\n\n", .{ md.FG_DIM, cli.hub.session_id, md.RESET });
         return true;
     }
 
@@ -2668,19 +2743,19 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
         if (cli.queue_selected != null) {
             break :blk std.fmt.allocPrint(
                 cli.gpa,
-                "working · {s} · ↑/↓ select · Backspace/Del remove · Esc composer",
+                "{s} · ↑/↓ select · Backspace/Del remove · Esc composer",
                 .{tok_str},
             ) catch return;
         } else if (cli.queued_input.items.len > 0) {
             break :blk std.fmt.allocPrint(
                 cli.gpa,
-                "working · {s} · Enter queue · ↑/↓ edit queue · Esc cancel",
+                "{s} · Enter queue · ↑/↓ edit queue · Esc cancel",
                 .{tok_str},
             ) catch return;
         } else {
             break :blk std.fmt.allocPrint(
                 cli.gpa,
-                "working · {s} · Type to queue next message · Esc cancel",
+                "{s} · Type to queue next message · Esc cancel",
                 .{tok_str},
             ) catch return;
         }
@@ -2808,10 +2883,15 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
 
     const rule_w = if (cols > 4) cols - 4 else 16;
 
-    // Top full-width composer rule
-    aw.writer.print("  {s}", .{md.FG_DIM}) catch {};
-    writeRule(&aw.writer, rule_w) catch {};
-    aw.writer.print("{s}\n", .{md.RESET}) catch {};
+    const top_rule_row = card_rows;
+    if (cli.working_input) {
+        writeWorkingRule(&aw.writer, rule_w, workingTicks(cli), cli.cancel_flag.load(.acquire)) catch return;
+    } else {
+        aw.writer.print("  {s}", .{md.FG_DIM}) catch return;
+        writeRule(&aw.writer, rule_w) catch return;
+        aw.writer.writeAll(md.RESET) catch return;
+    }
+    aw.writer.writeByte('\n') catch return;
     card_rows += 1;
 
     // Attached image chips (if any)
@@ -2871,6 +2951,8 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     cli.prompt_cursor = cursor;
     cli.prompt_active = true;
     cli.prompt_cursor_row = card_rows + comp_layout.cur_row;
+    cli.working_rule_up = cli.prompt_cursor_row - top_rule_row;
+    cli.working_rule_width = rule_w;
     CliContext.writeStdoutUnlocked(aw.written(), cli.io);
 }
 
@@ -3320,6 +3402,7 @@ const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/reload", .desc = "Hot-reload plugins and skills" },
     .{ .name = "/detail", .desc = "Show full output of recent tool calls" },
     .{ .name = "/status", .desc = "Show session, provider, usage & bus path" },
+    .{ .name = "/new", .desc = "Start a new session and shut down current peers" },
     .{ .name = "/compact", .desc = "Compact older conversation turns" },
     .{ .name = "/clear", .desc = "Clear conversation history" },
     .{ .name = "/help", .desc = "List all commands" },
@@ -4777,6 +4860,67 @@ fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
     return try aw.toOwnedSlice();
 }
 
+const working_tick_ms = 125;
+
+fn workingTicks(cli: *const CliContext) u64 {
+    const started = cli.cancelling_started_ns orelse cli.working_started_ns;
+    const elapsed = @max(0, Io.Clock.awake.now(cli.io).nanoseconds - started);
+    return @intCast(@divTrunc(elapsed, working_tick_ms * std.time.ns_per_ms));
+}
+
+fn requestTurnCancellationLocked(cli: *CliContext) void {
+    if (cli.cancelling_started_ns == null) cli.cancelling_started_ns = Io.Clock.awake.now(cli.io).nanoseconds;
+    cli.cancel_flag.store(true, .release);
+}
+
+fn writeWorkingRule(w: *Io.Writer, width: usize, ticks: u64, cancelling: bool) !void {
+    const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+    var label_buf: [64]u8 = undefined;
+    const label = std.fmt.bufPrint(&label_buf, "{s} {s} · {d}s", .{
+        frames[ticks % frames.len], if (cancelling) "Cancelling" else "Working", ticks / (1000 / working_tick_ms),
+    }) catch unreachable;
+    const clipped = truncateUtf8Safe(label, width -| 4);
+    const color = if (cancelling) md.FG_WARN else md.FG_ACCENT;
+    try w.print("  {s}── {s}{s}{s}{s} ", .{ md.FG_DIM, md.BOLD, color, clipped, md.RESET ++ md.FG_DIM });
+    try writeRule(w, width -| (utf8DisplayCols(clipped) + 4));
+    try w.writeAll(md.RESET);
+}
+
+test "working rule advances with time and fits the composer" {
+    const gpa = std.testing.allocator;
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try writeWorkingRule(&aw.writer, 40, 0, false);
+    const first = try sanitizeTerminalText(gpa, aw.written());
+    defer gpa.free(first);
+    try std.testing.expect(std.mem.startsWith(u8, first, "  ── ⠋ Working · 0s "));
+    try std.testing.expectEqual(@as(usize, 42), utf8DisplayCols(first));
+
+    aw.clearRetainingCapacity();
+    try writeWorkingRule(&aw.writer, 40, 9, true);
+    const later = try sanitizeTerminalText(gpa, aw.written());
+    defer gpa.free(later);
+    try std.testing.expect(std.mem.startsWith(u8, later, "  ── ⠏ Cancelling · 1s "));
+    try std.testing.expectEqual(@as(usize, 42), utf8DisplayCols(later));
+}
+
+// Refresh only the status line. The active cursor and draft stay where they are.
+fn repaintWorkingRuleLocked(cli: *CliContext, ticks: u64) void {
+    if (!cli.working_input or !cli.prompt_active or cli.approval_active.load(.acquire)) return;
+    const cols = termCols();
+    const width = if (cols > 4) cols - 4 else 16;
+    if (width != cli.working_rule_width) {
+        drawWorkingComposerLocked(cli);
+        return;
+    }
+    var aw: Io.Writer.Allocating = .init(cli.gpa);
+    defer aw.deinit();
+    aw.writer.print(sync_update_begin ++ "\x1b7\x1b[{d}A\r", .{cli.working_rule_up}) catch return;
+    writeWorkingRule(&aw.writer, width, ticks, cli.cancel_flag.load(.acquire)) catch return;
+    aw.writer.writeAll("\x1b8" ++ sync_update_end) catch return;
+    CliContext.writeStdoutUnlocked(aw.written(), cli.io);
+}
+
 fn drawWorkingComposerLocked(cli: *CliContext) void {
     if (!cli.working_input or cli.approval_active.load(.acquire)) return;
     const draft = cli.working_draft.items[0..completeDraftLength(cli.working_draft.items)];
@@ -5107,13 +5251,23 @@ fn watchWorkingInput(cli: *CliContext, stop_flag: *std.atomic.Value(bool)) void 
         std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
     }
 
+    var last_tick: u64 = 0;
     while (!stop_flag.load(.acquire)) {
         if (cli.approval_active.load(.acquire)) {
             Io.sleep(cli.io, Io.Duration.fromMilliseconds(30), .awake) catch {};
             continue;
         }
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((std.posix.poll(&fds, 30) catch 0) <= 0) continue;
+        if ((std.posix.poll(&fds, 30) catch 0) <= 0) {
+            cli.out_mutex.lockUncancelable(cli.io);
+            defer cli.out_mutex.unlock(cli.io);
+            const ticks = workingTicks(cli);
+            if (ticks != last_tick and !stop_flag.load(.acquire)) {
+                repaintWorkingRuleLocked(cli, ticks);
+                last_tick = ticks;
+            }
+            continue;
+        }
         const submitted = input: {
             cli.out_mutex.lockUncancelable(cli.io);
             defer cli.out_mutex.unlock(cli.io);
@@ -5122,13 +5276,13 @@ fn watchWorkingInput(cli: *CliContext, stop_flag: *std.atomic.Value(bool)) void 
             if ((std.posix.read(fd, &byte) catch 0) != 1) continue;
             const draft = &cli.working_draft;
             switch (byte[0]) {
-                3 => cli.cancel_flag.store(true, .release),
+                3 => requestTurnCancellationLocked(cli),
                 27 => switch (readWorkingEscape(fd)) {
                     .cancel => {
                         if (cli.queue_selected != null) {
                             cli.queue_selected = null;
                         } else {
-                            cli.cancel_flag.store(true, .release);
+                            requestTurnCancellationLocked(cli);
                         }
                     },
                     .up => cli.queue_selected = moveQueueSelection(cli.queued_input.items.len, cli.queue_selected, -1),

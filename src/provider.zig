@@ -724,7 +724,39 @@ pub fn streamCompletion(
     callbacks: StreamCallbacks,
 ) !CompletionResult {
     const initial_mct = usesMaxCompletionTokens(config);
-    return streamCompletionWithTokenParam(gpa, io, config, messages, tools, callbacks, initial_mct, true);
+    const flag = callbacks.cancel_flag orelse
+        return streamCompletionWithTokenParam(gpa, io, config, messages, tools, callbacks, initial_mct, true);
+    if (flag.load(.acquire)) return error.TurnCancelled;
+
+    // Cancel the actual I/O task, even if the server has not sent headers or an SSE line.
+    const Event = union(enum) { completion: anyerror!CompletionResult, cancelled: void };
+    var events: [2]Event = undefined;
+    var race: Io.Select(Event) = .init(io, &events);
+    defer while (race.cancel()) |event| {
+        if (event == .completion) {
+            if (event.completion) |value| {
+                var discarded = value;
+                discarded.deinit(gpa);
+            } else |_| {}
+        }
+    };
+    try race.concurrent(.cancelled, waitForCancellation, .{ io, flag });
+    try race.concurrent(.completion, streamCompletionWithTokenParam, .{ gpa, io, config, messages, tools, callbacks, initial_mct, true });
+    switch (try race.await()) {
+        .cancelled => return error.TurnCancelled,
+        .completion => |result| {
+            if (!flag.load(.acquire)) return result;
+            if (result) |value| {
+                var discarded = value;
+                discarded.deinit(gpa);
+            } else |_| {}
+            return error.TurnCancelled;
+        },
+    }
+}
+
+fn waitForCancellation(io: Io, flag: *const std.atomic.Value(bool)) void {
+    while (!flag.load(.acquire)) Io.sleep(io, Io.Duration.fromMilliseconds(20), .awake) catch return;
 }
 
 fn streamCompletionWithTokenParam(
@@ -903,6 +935,47 @@ fn streamCompletionWithTokenParam(
     }
 
     return acc.finalize();
+}
+
+test "provider cancellation interrupts a silent HTTP connection" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const Mock = struct {
+        fn stall(server: *Io.net.Server, mock_io: Io, flag: *std.atomic.Value(bool), send_headers: bool) !void {
+            const socket = try server.accept(mock_io);
+            defer socket.close(mock_io);
+            var buf: [4096]u8 = undefined;
+            var reader = socket.reader(mock_io, &buf);
+            while (try reader.interface.takeDelimiter('\n')) |line| {
+                if (std.mem.eql(u8, line, "\r")) break;
+            }
+            if (send_headers) {
+                var writer = socket.writer(mock_io, &.{});
+                try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                try writer.interface.flush();
+            }
+            // Let the client enter the read, then cancel while the connection is still open.
+            try Io.sleep(mock_io, Io.Duration.fromMilliseconds(50), .awake);
+            flag.store(true, .release);
+            try Io.sleep(mock_io, Io.Duration.fromSeconds(2), .awake);
+        }
+    };
+    for ([_]bool{ false, true }) |send_headers| {
+        const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try bind.listen(io, .{});
+        defer server.deinit(io);
+        const base_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer gpa.free(base_url);
+        var flag: std.atomic.Value(bool) = .init(false);
+        var fixture = try io.concurrent(Mock.stall, .{ &server, io, &flag, send_headers });
+        defer fixture.cancel(io) catch {};
+        const start = Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.TurnCancelled, streamCompletion(gpa, io, .{
+            .preset = .ollama,
+            .base_url = base_url,
+        }, &.{}, &.{}, .{ .cancel_flag = &flag }));
+        try std.testing.expect(Io.Clock.awake.now(io).nanoseconds - start < std.time.ns_per_s);
+    }
 }
 
 test "SseAccumulator parses streamed text and tool call deltas" {

@@ -753,6 +753,15 @@ pub fn main(init: std.process.Init) !void {
     hub.owns_bus = (parsed.bus_dir == null);
     try hub.setSessionId(session_id);
     if (cwd_owned) |c| try hub.setCwd(c);
+    if (parsed.mode == .interactive and hub.owns_bus) {
+        // A saved session may have a shutdown marker from /quit or /new.
+        const shutdown_path = try std.fs.path.join(gpa, &.{ hub.bus_dir, "shutdown" });
+        defer gpa.free(shutdown_path);
+        Io.Dir.cwd().deleteFile(io, shutdown_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
     if (parsed.mode == .interactive and is_tty) {
         hub.spawn_mode = detectSpawnMode(gpa, io, env);
     }
