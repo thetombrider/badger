@@ -612,7 +612,16 @@ fn writeToolCallBlock(
     var content = try buildToolContentLines(gpa, tool_name, tool_args, tool_output, is_error);
     defer deinitToolContentLines(gpa, &content);
 
+    const max_visual_rows: usize = 16;
+    const max_wrap_per_line: usize = 3;
+    var visual_rows: usize = 0;
+    var truncated_preview = false;
+
     for (content.items) |cl| {
+        if (visual_rows >= max_visual_rows) {
+            truncated_preview = true;
+            break;
+        }
         const line_color = switch (cl.kind) {
             .command => md.FG_CODE,
             .diff_add => md.FG_GREEN,
@@ -625,12 +634,28 @@ fn writeToolCallBlock(
         defer gpa.free(safe_text);
         var wrapped = try wrapTextUtf8(gpa, safe_text, content_w);
         defer wrapped.deinit(gpa);
-        for (wrapped.items) |wl| {
+        const rem_rows = max_visual_rows - visual_rows;
+        const allowed = @min(wrapped.items.len, @min(max_wrap_per_line, rem_rows));
+        const clipped_line = wrapped.items.len > allowed;
+        for (wrapped.items[0..allowed], 0..) |wl, wi| {
+            const ell = if (clipped_line and wi + 1 == allowed) "…" else "";
             if (is_tty) {
-                try w.print("    {s}│{s} {s}{s}{s}\n", .{ md.FG_DIM, md.RESET, line_color, wl, md.RESET });
+                try w.print("    {s}│{s} {s}{s}{s}{s}\n", .{ md.FG_DIM, md.RESET, line_color, wl, ell, md.RESET });
             } else {
-                try w.print("    | {s}\n", .{wl});
+                try w.print("    | {s}{s}\n", .{ wl, ell });
             }
+            visual_rows += 1;
+        }
+        if (clipped_line and visual_rows >= max_visual_rows) {
+            truncated_preview = true;
+            break;
+        }
+    }
+    if (truncated_preview) {
+        if (is_tty) {
+            try w.print("    {s}│{s} {s}… (preview truncated){s}\n", .{ md.FG_DIM, md.RESET, md.FG_DIM, md.RESET });
+        } else {
+            try w.print("    | … (preview truncated)\n", .{});
         }
     }
 }
