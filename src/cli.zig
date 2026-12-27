@@ -5031,9 +5031,15 @@ fn watchWorkingInput(cli: *CliContext, stop_flag: *std.atomic.Value(bool)) void 
                     draft.clearRetainingCapacity();
                 },
                 '\r', '\n' => {
-                    cli.queue_selected = null;
                     const trimmed = std.mem.trim(u8, draft.items, " \t");
-                    if (trimmed.len == 0 or cli.queued_input.items.len >= 32) continue;
+                    if (trimmed.len == 0 or cli.queued_input.items.len >= 32) {
+                        if (cli.queue_selected != null) {
+                            cli.queue_selected = null;
+                            drawWorkingComposerLocked(cli);
+                        }
+                        continue;
+                    }
+                    cli.queue_selected = null;
                     const line = cli.gpa.dupe(u8, trimmed) catch continue;
                     draft.clearRetainingCapacity();
                     drawWorkingComposerLocked(cli);
