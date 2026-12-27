@@ -1,6 +1,41 @@
 # badger
 Native Zig coding agent with multi-process sibling peers, hybrid room, MCP, hooks, and plugins
 
+## Performance
+
+Measured on an Apple M1 Mac (8 GiB RAM, macOS 27.3), using a native Zig 0.17.1
+`ReleaseFast` build. The binary was **2.54 MiB**. In 30 clean-profile terminal
+launches after 3 warmups, the prompt accepted input in **28 ms median / 43 ms
+p95**, with **5.5 MiB median peak RSS**. This measures startup, not the memory
+footprint of a long session.
+
+### Headless turns
+
+`badger ask --stream-json` against a zero-delay localhost model, with 50 runs
+per build and workload after 5 warmups. Cells are median / p95; before and after
+used the same build mode and were interleaved.
+
+| Workload | Launch to exit, before → after | `done` to exit, before → after |
+| --- | ---: | ---: |
+| Response only | 95.89 / 101.03 → **13.18 / 21.19 ms** | 84.46 / 87.60 → **1.39 / 2.56 ms** |
+| One `read_file` call | 95.00 / 104.29 → **12.67 / 15.18 ms** | 82.84 / 87.10 → **1.99 / 2.53 ms** |
+
+The peer event watcher used to sleep for 80 ms between polls; stopping it
+changed a flag but still had to wait for the sleep to end. It now waits on an
+event with the same 80 ms timeout, so shutdown can wake it and drain pending
+notifications immediately. This does not remove the separate grace period for
+turns that spawn peers. The benchmark excludes provider latency and measures
+local overhead, not coding quality.
+
+Reproduce the headless benchmark (Python 3, no API key or model download):
+
+```sh
+zig build -Doptimize=ReleaseFast
+python3 benchmarks/ask.py zig-out/bin/badger
+```
+
+Pass two binary paths to compare builds in the same run.
+
 ## Connect an MCP server
 
 In an interactive terminal, type `/mcp` and choose **Add server**, **List

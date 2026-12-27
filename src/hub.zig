@@ -198,8 +198,9 @@ pub const AgentHub = struct {
     traces: std.ArrayList(types.ToolTrace) = .empty,
 
     // Event watcher for live cross-process UI display
+    event_poll_mutex: Io.Mutex = .init,
     seen_events: std.StringHashMapUnmanaged(void) = .empty,
-    watcher_stop: std.atomic.Value(bool) = .init(false),
+    watcher_stop: Io.Event = .unset,
     watcher_thread: ?std.Thread = null,
     event_ctx: ?*anyopaque = null,
     event_cb: ?EventCallback = null,
@@ -312,29 +313,35 @@ pub const AgentHub = struct {
     }
 
     pub fn startEventWatcher(self: *AgentHub, ctx: ?*anyopaque, cb: EventCallback) !void {
+        std.debug.assert(self.watcher_thread == null);
         self.event_ctx = ctx;
         self.event_cb = cb;
-        self.watcher_stop.store(false, .release);
+        self.watcher_stop.reset();
         self.watcher_thread = try std.Thread.spawn(.{}, watcherLoop, .{self});
     }
 
     pub fn stopEventWatcher(self: *AgentHub) void {
-        self.watcher_stop.store(true, .release);
         if (self.watcher_thread) |th| {
+            self.watcher_stop.set(self.io);
             th.join();
             self.watcher_thread = null;
         }
     }
 
     fn watcherLoop(self: *AgentHub) void {
-        while (!self.watcher_stop.load(.acquire)) {
+        while (!self.watcher_stop.isSet()) {
             self.pollEvents();
-            Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(80), .clock = .awake }, self.io) catch {};
+            // Poll at the same cadence, but let shutdown interrupt the wait.
+            self.watcher_stop.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(80), .clock = .awake } }) catch {};
         }
         self.pollEvents();
     }
 
     pub fn pollEvents(self: *AgentHub) void {
+        // Foreground refreshes can race the watcher's scan of seen_events.
+        self.event_poll_mutex.lockUncancelable(self.io);
+        defer self.event_poll_mutex.unlock(self.io);
+
         const events_dir = std.fmt.allocPrint(self.gpa, "{s}/events", .{self.bus_dir}) catch return;
         defer self.gpa.free(events_dir);
 
@@ -1167,6 +1174,52 @@ test "AgentHub IPC bus delivers direct and broadcast messages between peers" {
     }
     try std.testing.expectEqual(@as(usize, 1), tester_msgs.items.len);
     try std.testing.expectEqualStrings("looks clean!", tester_msgs.items[0].body);
+}
+
+test "event watcher delivers pending events once across stops and restarts" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+    var pm = plugins.PluginManager.init(gpa, io);
+    defer pm.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bus = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path});
+    defer gpa.free(bus);
+
+    const Observer = struct {
+        io: Io,
+        notified: Io.Event = .unset,
+        calls: usize = 0,
+
+        fn receive(ctx: ?*anyopaque, _: BusEvent) void {
+            const observer: *@This() = @ptrCast(@alignCast(ctx.?));
+            observer.calls += 1;
+            observer.notified.set(observer.io);
+        }
+    };
+    var observer: Observer = .{ .io = io };
+    var hub = try AgentHub.init(gpa, io, bus, "badger", .{}, &hr, &mm, &pm);
+    defer hub.deinit();
+
+    try hub.startEventWatcher(&observer, Observer.receive);
+    hub.publishEvent("msg", "peer", "main", "live", null, false);
+    try observer.notified.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    hub.publishEvent("msg", "peer", "main", "before stop", null, false);
+    hub.stopEventWatcher();
+    try std.testing.expectEqual(2, observer.calls);
+
+    hub.publishEvent("msg", "peer", "main", "while stopped", null, false);
+    hub.stopEventWatcher();
+    try std.testing.expectEqual(2, observer.calls);
+    try hub.startEventWatcher(&observer, Observer.receive);
+    hub.pollEvents();
+    hub.stopEventWatcher();
+    try std.testing.expectEqual(3, observer.calls);
 }
 
 test "restartPeer queues work only for a live completed sibling at the recorded PID" {

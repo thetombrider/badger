@@ -858,10 +858,9 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
 }
 
 pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
+    const start_traces = cli.hub.traces.items.len;
     try cli.hub.startEventWatcher(cli, onBusEvent);
     defer cli.hub.stopEventWatcher();
-
-    const start_traces = cli.hub.traces.items.len;
     cli.renderer.reset();
 
     const reply = cli.agent.runTurn(prompt, .{
@@ -880,8 +879,9 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     cli.flushMarkdownLocked();
     cli.out_mutex.unlock(cli.io);
 
-    cli.hub.pollEvents();
     cli.hub.shutdownChildren();
+    // Join after the final scan so no watcher can append traces while we serialize them.
+    cli.hub.stopEventWatcher();
 
     if (cli.stream_json) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
