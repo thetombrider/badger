@@ -524,6 +524,10 @@ fn sanitizeTerminalText(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
                         break;
                     }
                 }
+            } else if (i < raw.len and raw[i] >= 0x20 and raw[i] <= 0x2f) {
+                // Intermediate bytes (e.g. ESC ( B from `tput sgr0`) followed by final byte
+                while (i < raw.len and raw[i] >= 0x20 and raw[i] <= 0x2f) : (i += 1) {}
+                if (i < raw.len) i += 1;
             } else if (i < raw.len) {
                 i += 1;
             }
@@ -5720,8 +5724,8 @@ test "buildToolContentLines formats edit_file diff, bash output, and generic too
     try std.testing.expect(std.mem.indexOf(u8, rendered, "| - old") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "| + new") != null);
 
-    // sanitizeTerminalText strips ANSI CSI/OSC escape sequences while preserving UTF-8
-    const clean = try sanitizeTerminalText(gpa, "ok \x1b[31mred\x1b[0m \x1b]52;c;abc\x07café");
+    // sanitizeTerminalText strips ANSI CSI/OSC and charset escape sequences while preserving UTF-8
+    const clean = try sanitizeTerminalText(gpa, "ok \x1b[31mred\x1b[0m \x1b(B\x1b]52;c;abc\x07café");
     defer gpa.free(clean);
     try std.testing.expectEqualStrings("ok red café", clean);
 
