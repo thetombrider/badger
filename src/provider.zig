@@ -423,6 +423,17 @@ fn buildRequestBodyWithTokenParam(
     try jw.endArray();
 
     if (tools.len > 0) {
+        // GPT-6 defaults to a non-none reasoning effort on Chat Completions,
+        // where that combination is incompatible with function tools.
+        const base_name = if (std.mem.lastIndexOfScalar(u8, config.model, '/')) |idx|
+            config.model[idx + 1 ..]
+        else
+            config.model;
+        if (std.ascii.startsWithIgnoreCase(base_name, "gpt-6")) {
+            try jw.objectField("reasoning_effort");
+            try jw.write("none");
+        }
+
         try jw.objectField("tools");
         try jw.beginArray();
         for (tools) |tool| {
@@ -733,6 +744,40 @@ test "chatCompletionsUrl handles OpenCode Go and Azure AI Foundry deployment URL
     });
     defer gpa.free(url4);
     try std.testing.expectEqualStrings("https://my-foundry.services.ai.azure.com/models/chat/completions", url4);
+}
+
+test "buildRequestBody disables reasoning for GPT-6 function tool requests" {
+    const gpa = std.testing.allocator;
+    const msgs = [_]types.Message{.{
+        .role = .user,
+        .content = @constCast("read a file"),
+    }};
+    const tools = [_]types.ToolDef{.{
+        .name = "read_file",
+        .description = "Read a file",
+        .parameters_json = "{\"type\":\"object\"}",
+    }};
+
+    const gpt6_body = try buildRequestBody(gpa, .{
+        .preset = .azure_foundry,
+        .base_url = "https://example.openai.azure.com/openai/v1",
+        .model = "gpt-6-2-sol",
+    }, &msgs, &tools);
+    defer gpa.free(gpt6_body);
+    try std.testing.expect(std.mem.indexOf(u8, gpt6_body, "\"reasoning_effort\":\"none\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gpt6_body, "\"name\":\"read_file\"") != null);
+
+    const without_tools = try buildRequestBody(gpa, .{
+        .model = "gpt-6-2-sol",
+    }, &msgs, &.{});
+    defer gpa.free(without_tools);
+    try std.testing.expect(std.mem.indexOf(u8, without_tools, "reasoning_effort") == null);
+
+    const other_model = try buildRequestBody(gpa, .{
+        .model = "gpt-5",
+    }, &msgs, &tools);
+    defer gpa.free(other_model);
+    try std.testing.expect(std.mem.indexOf(u8, other_model, "reasoning_effort") == null);
 }
 
 test "buildRequestBody uses max_completion_tokens for Azure/OpenAI/reasoning and serializes images" {

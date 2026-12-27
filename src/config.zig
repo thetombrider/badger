@@ -727,9 +727,35 @@ pub fn parseSkillMarkdown(
     var desc: []const u8 = "Workspace skill";
     var body: []const u8 = std.mem.trim(u8, content, " \t\r\n");
 
+    // Parse YAML-style frontmatter only when the opening marker occupies a line.
+    // Requiring a line break avoids treating content such as `---draft` as metadata.
+    var opening_ok = false;
     if (std.mem.startsWith(u8, body, "---")) {
+        var marker_end: usize = 3;
+        while (marker_end < body.len and (body[marker_end] == ' ' or body[marker_end] == '\t')) : (marker_end += 1) {}
+        opening_ok = marker_end == body.len or body[marker_end] == '\n' or body[marker_end] == '\r';
+    }
+    if (opening_ok) {
         const after_first = body[3..];
-        if (std.mem.indexOf(u8, after_first, "\n---")) |end_idx| {
+        // A closing marker must also be a complete line; otherwise a body line
+        // like `---not-a-delimiter` would be mistaken for the terminator.
+        var closing: ?usize = null;
+        var search_from: usize = 0;
+        while (std.mem.indexOfPos(u8, after_first, search_from, "\n---")) |idx| {
+            var marker_end = idx + 4;
+            while (marker_end < after_first.len and
+                (after_first[marker_end] == ' ' or after_first[marker_end] == '\t')) : (marker_end += 1)
+            {}
+            if (marker_end == after_first.len or
+                after_first[marker_end] == '\n' or
+                after_first[marker_end] == '\r')
+            {
+                closing = idx;
+                break;
+            }
+            search_from = idx + 1;
+        }
+        if (closing) |end_idx| {
             const fm = after_first[0..end_idx];
             var lines = std.mem.splitScalar(u8, fm, '\n');
             while (lines.next()) |raw_line| {
@@ -1124,6 +1150,24 @@ test "parseSkillMarkdown parses YAML frontmatter and body" {
     try std.testing.expectEqualStrings("zig-review", s.name);
     try std.testing.expectEqualStrings("Audit Zig allocator lifetimes and error paths", s.description);
     try std.testing.expectEqualStrings("Check every `errdefer` and `defer` pair carefully.", s.body);
+}
+
+test "parseSkillMarkdown requires complete frontmatter delimiters" {
+    const gpa = std.testing.allocator;
+    var s = try parseSkillMarkdown(gpa, "fallback", "SKILL.md", "---draft\nname: wrong\n---\nBody");
+    defer s.deinit(gpa);
+    try std.testing.expectEqualStrings("fallback", s.name);
+    try std.testing.expectEqualStrings("---draft\nname: wrong\n---\nBody", s.body);
+
+    var s2 = try parseSkillMarkdown(gpa, "fallback", "SKILL.md", "---\nname: parsed\n---not-a-delimiter\nBody");
+    defer s2.deinit(gpa);
+    try std.testing.expectEqualStrings("fallback", s2.name);
+    try std.testing.expectEqualStrings("---\nname: parsed\n---not-a-delimiter\nBody", s2.body);
+
+    var s3 = try parseSkillMarkdown(gpa, "fallback", "SKILL.md", "--- \t\nname: spaced\n---\t\nBody");
+    defer s3.deinit(gpa);
+    try std.testing.expectEqualStrings("spaced", s3.name);
+    try std.testing.expectEqualStrings("Body", s3.body);
 }
 
 test "discoverSkills ships built-in badger-plugins skill by default" {
