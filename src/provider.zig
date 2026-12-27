@@ -6,7 +6,88 @@ pub const StreamCallbacks = struct {
     ctx: ?*anyopaque = null,
     on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    error_detail: ?*?[]u8 = null,
 };
+
+pub fn formatHttpErrorDetail(gpa: std.mem.Allocator, status: std.http.Status, err_body: []const u8) ![]u8 {
+    const code = @intFromEnum(status);
+    const phrase = status.phrase() orelse "";
+    const trimmed = std.mem.trim(u8, err_body, " \t\r\n");
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    if (phrase.len > 0) {
+        try aw.writer.print("HTTP {d} ({s})", .{ code, phrase });
+    } else {
+        try aw.writer.print("HTTP {d}", .{code});
+    }
+
+    if (trimmed.len == 0) return aw.toOwnedSlice();
+
+    if (std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            const root = parsed.value.object;
+            if (root.get("error")) |err_val| {
+                switch (err_val) {
+                    .string => |s| {
+                        if (s.len > 0) {
+                            try aw.writer.print(": {s}", .{s});
+                            return aw.toOwnedSlice();
+                        }
+                    },
+                    .object => |eo| {
+                        const msg = if (eo.get("message")) |m| (if (m == .string) m.string else null) else null;
+                        const err_type = if (eo.get("type")) |t| (if (t == .string) t.string else null) else null;
+                        const err_code = if (eo.get("code")) |c| switch (c) {
+                            .string => |s| s,
+                            else => null,
+                        } else null;
+                        const raw_meta = if (eo.get("metadata")) |md_val| blk: {
+                            if (md_val == .object) {
+                                if (md_val.object.get("raw")) |r| {
+                                    if (r == .string and r.string.len > 0) break :blk r.string;
+                                }
+                            }
+                            break :blk null;
+                        } else null;
+
+                        if (msg) |m| {
+                            try aw.writer.print(": {s}", .{m});
+                            if (err_code) |c| {
+                                try aw.writer.print(" [{s}]", .{c});
+                            } else if (err_type) |t| {
+                                try aw.writer.print(" [{s}]", .{t});
+                            }
+                            if (raw_meta) |raw| {
+                                const cap = @min(raw.len, 300);
+                                try aw.writer.print(" — {s}", .{raw[0..cap]});
+                            }
+                            return aw.toOwnedSlice();
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (root.get("message")) |m| {
+                if (m == .string and m.string.len > 0) {
+                    try aw.writer.print(": {s}", .{m.string});
+                    return aw.toOwnedSlice();
+                }
+            }
+            if (root.get("detail")) |d| {
+                if (d == .string and d.string.len > 0) {
+                    try aw.writer.print(": {s}", .{d.string});
+                    return aw.toOwnedSlice();
+                }
+            }
+        }
+    } else |_| {}
+
+    const preview = if (trimmed.len > 600) trimmed[0..600] else trimmed;
+    try aw.writer.print(": {s}", .{preview});
+    return aw.toOwnedSlice();
+}
 
 pub const CompletionResult = struct {
     content: []u8,
@@ -533,8 +614,17 @@ fn streamCompletionWithTokenParam(
         {
             return streamCompletionWithTokenParam(gpa, io, config, messages, tools, callbacks, !use_max_completion_tokens, false);
         }
-        const preview = if (err_body.len > 600) err_body[0..600] else err_body;
-        std.debug.print("\n[provider error {d}] {s}\n", .{ @intFromEnum(status), preview });
+        const detail = formatHttpErrorDetail(gpa, status, err_body) catch null;
+        if (callbacks.error_detail) |out| {
+            if (out.*) |prev| gpa.free(prev);
+            out.* = detail;
+        } else if (detail) |d| {
+            defer gpa.free(d);
+            std.debug.print("\n[provider error] {s}\n", .{d});
+        } else {
+            const preview = if (err_body.len > 600) err_body[0..600] else err_body;
+            std.debug.print("\n[provider error {d}] {s}\n", .{ @intFromEnum(status), preview });
+        }
         return error.ProviderHttpError;
     }
 
@@ -677,4 +767,27 @@ test "buildRequestBody uses max_completion_tokens for Azure/OpenAI/reasoning and
     }, &msgs, &.{});
     defer gpa.free(or_body);
     try std.testing.expect(std.mem.indexOf(u8, or_body, "\"max_tokens\"") != null);
+}
+
+test "formatHttpErrorDetail extracts JSON provider error details and plain text" {
+    const gpa = std.testing.allocator;
+
+    const json_err = try formatHttpErrorDetail(
+        gpa,
+        .bad_request,
+        "{\"error\":{\"message\":\"No endpoints found that support image input\",\"code\":\"unsupported_media\",\"metadata\":{\"raw\":\"vision not supported\"}}}",
+    );
+    defer gpa.free(json_err);
+    try std.testing.expectEqualStrings(
+        "HTTP 400 (Bad Request): No endpoints found that support image input [unsupported_media] — vision not supported",
+        json_err,
+    );
+
+    const plain_err = try formatHttpErrorDetail(gpa, .too_many_requests, "  rate limit exceeded\n");
+    defer gpa.free(plain_err);
+    try std.testing.expectEqualStrings("HTTP 429 (Too Many Requests): rate limit exceeded", plain_err);
+
+    const empty_err = try formatHttpErrorDetail(gpa, .internal_server_error, "   ");
+    defer gpa.free(empty_err);
+    try std.testing.expectEqualStrings("HTTP 500 (Internal Server Error)", empty_err);
 }
