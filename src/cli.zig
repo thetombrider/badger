@@ -417,7 +417,7 @@ fn buildToolContentLines(
         }
         if (parsed_opt) |p| {
             if (jsonStringField(p.value, "content")) |content| {
-                try appendPrefixedLines(gpa, &lines, content, "+ ", "+ ", .diff_add, 8, "lines · Ctrl+O");
+                try appendPrefixedLines(gpa, &lines, content, "+ ", "+ ", .diff_add, 8, "lines");
             }
         }
         return lines;
@@ -5719,4 +5719,21 @@ test "buildToolContentLines formats edit_file diff, bash output, and generic too
     try std.testing.expect(std.mem.indexOf(u8, rendered, "edit_file src/a.zig (ok)") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "| - old") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "| + new") != null);
+
+    // sanitizeTerminalText strips ANSI CSI/OSC escape sequences while preserving UTF-8
+    const clean = try sanitizeTerminalText(gpa, "ok \x1b[31mred\x1b[0m \x1b]52;c;abc\x07café");
+    defer gpa.free(clean);
+    try std.testing.expectEqualStrings("ok red café", clean);
+
+    // Long single line in read_file is capped instead of flooding scrollback
+    const long_line: [400]u8 = @splat('a');
+    var long_aw: Io.Writer.Allocating = .init(gpa);
+    defer long_aw.deinit();
+    try writeToolCallBlock(gpa, &long_aw.writer, false, 40, "main", true, "read_file", "{}", "read_file big.js (1/1 lines)", &long_line, &.{}, null, false);
+    var long_rows: usize = 0;
+    for (long_aw.written()) |c| {
+        if (c == '\n') long_rows += 1;
+    }
+    try std.testing.expect(long_rows <= 5);
+    try std.testing.expect(std.mem.indexOf(u8, long_aw.written(), "…") != null);
 }
