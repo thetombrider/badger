@@ -636,6 +636,15 @@ fn copyTree(ctx: *const Context, from: []const u8, to: []const u8) !void {
             .sym_link => {
                 var buf: [Io.Dir.max_path_bytes]u8 = undefined;
                 const n = try src.readLink(io, entry.path, &buf);
+                if (!std.fs.path.isAbsolute(buf[0..n])) {
+                    const parent = std.fs.path.dirname(entry.path) orelse "";
+                    const dest = try std.fs.path.resolve(ctx.arena, &.{ parent, buf[0..n] });
+                    if (eql(dest, "..") or std.mem.startsWith(u8, dest, "../")) {
+                        return fail(ctx, "{s} links to {s}, outside the plugin directory, and would not work once installed", .{
+                            try printable(ctx.arena, entry.path), try printable(ctx.arena, buf[0..n]),
+                        });
+                    }
+                }
                 try dst.symLink(io, buf[0..n], entry.path, .{});
             },
             else => {},
@@ -897,4 +906,17 @@ test "plugin add does not print URL credentials" {
         try std.testing.expect(std.mem.indexOf(u8, t.err.written(), "s3cret") == null);
     }
     try std.testing.expectEqualStrings("https://h/a@b", try redactUrl(t.arena.allocator(), "https://h/a@b"));
+}
+
+test "plugin add rejects links that leave the plugin directory" {
+    var t: TestEnv = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.write("shared/p.py", "x");
+    try t.write("src/plugin.json", "{\"name\":\"demo\"}");
+    try t.write("src/sub/x", "x");
+    try t.tmp.dir.symLink(std.testing.io, "../../shared/p.py", "src/sub/p.py", .{});
+    try std.testing.expectEqual(1, try t.exec(&.{ "add", try t.path("src"), "--yes" }));
+    try expectContains(t.err.written(), "sub/p.py links to");
+    try std.testing.expect(!t.exists("home/.badger/plugins/demo"));
 }
