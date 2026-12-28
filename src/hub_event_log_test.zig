@@ -1,41 +1,25 @@
 const std = @import("std");
-const hub_mod = @import("hub.zig");
-const hooks = @import("hooks.zig");
-const mcp = @import("mcp.zig");
-const plugins = @import("plugins.zig");
+const ipc = @import("ipc_bus.zig");
 
 const Fixture = struct {
     tmp: std.testing.TmpDir,
-    hook_registry: hooks.HookRegistry,
-    mcp_manager: mcp.McpManager,
-    plugin_manager: plugins.PluginManager,
-    hub: hub_mod.AgentHub,
+    hub: ipc.IpcBus,
 
-    // Initialize in place because the hub borrows pointers to the managers.
     fn init(self: *Fixture, gpa: std.mem.Allocator) !void {
         const io = std.testing.io;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        self.hook_registry = hooks.HookRegistry.init(gpa, io);
-        errdefer self.hook_registry.deinit();
-        self.mcp_manager = mcp.McpManager.init(gpa, io);
-        errdefer self.mcp_manager.deinit();
-        self.plugin_manager = plugins.PluginManager.init(gpa, io);
-        errdefer self.plugin_manager.deinit();
         var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const len = try self.tmp.dir.realPath(io, &path);
-        self.hub = try hub_mod.AgentHub.init(gpa, io, path[0..len], "badger", .{}, &self.hook_registry, &self.mcp_manager, &self.plugin_manager);
+        self.hub = try ipc.IpcBus.init(gpa, io, path[0..len]);
     }
 
     fn deinit(self: *Fixture) void {
         self.hub.deinit();
-        self.plugin_manager.deinit();
-        self.mcp_manager.deinit();
-        self.hook_registry.deinit();
         self.tmp.cleanup();
     }
 
-    fn drain(self: *Fixture, ctx: *anyopaque, callback: hub_mod.EventCallback) !void {
+    fn drain(self: *Fixture, ctx: *anyopaque, callback: ipc.EventCallback) !void {
         try self.hub.startEventWatcher("lead", ctx, callback);
         self.hub.pollEvents();
         self.hub.stopEventWatcher();
@@ -46,7 +30,7 @@ test "event log restores historical local traces without duplicating live local 
     const Observer = struct {
         count: usize = 0,
 
-        fn receive(ctx: ?*anyopaque, _: hub_mod.BusEvent) void {
+        fn receive(ctx: ?*anyopaque, _: ipc.BusEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.count += 1;
         }
@@ -81,7 +65,7 @@ test "event log does not duplicate a non-main session's own tool trace" {
     const Observer = struct {
         count: usize = 0,
 
-        fn receive(ctx: ?*anyopaque, _: hub_mod.BusEvent) void {
+        fn receive(ctx: ?*anyopaque, _: ipc.BusEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.count += 1;
         }
@@ -118,7 +102,7 @@ const NumberedEvents = struct {
     count: usize = 0,
     failure: ?anyerror = null,
 
-    fn receive(ctx: ?*anyopaque, event: hub_mod.BusEvent) void {
+    fn receive(ctx: ?*anyopaque, event: ipc.BusEvent) void {
         const self: *NumberedEvents = @ptrCast(@alignCast(ctx.?));
         if (self.failure != null) return;
         self.check(event) catch |err| {
@@ -128,7 +112,7 @@ const NumberedEvents = struct {
         self.count += 1;
     }
 
-    fn check(self: *const NumberedEvents, event: hub_mod.BusEvent) !void {
+    fn check(self: *const NumberedEvents, event: ipc.BusEvent) !void {
         try std.testing.expectEqualStrings("msg", event.kind);
         try std.testing.expectEqualStrings("peer", event.agent);
         try std.testing.expectEqualStrings("lead", event.target);

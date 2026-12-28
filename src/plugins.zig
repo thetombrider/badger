@@ -487,9 +487,17 @@ pub const RpcPluginProcess = struct {
     }
 };
 
+/// Borrowed for one dispatch; never retained by the manager.
+pub const ToolCallContext = struct {
+    peer: ?struct {
+        ctx: *anyopaque,
+        call: *const fn (*anyopaque, []const u8, []const u8) anyerror!?tools.ToolOutcome,
+    } = null,
+};
+
 pub const ToolProviderCallFn = *const fn (
     pm: *PluginManager,
-    ctx: ?*anyopaque,
+    context: ToolCallContext,
     tool_name: []const u8,
     arguments_json: []const u8,
 ) anyerror!?tools.ToolOutcome;
@@ -497,8 +505,7 @@ pub const ToolProviderCallFn = *const fn (
 pub const ToolProvider = struct {
     plugin_name: []const u8,
     definitions: []const types.ToolDef,
-    ctx: ?*anyopaque = null,
-    call: ?ToolProviderCallFn = null,
+    call: ToolProviderCallFn,
 };
 
 pub const PluginManager = struct {
@@ -569,30 +576,11 @@ pub const PluginManager = struct {
     pub fn registerToolProvider(self: *PluginManager, provider: ToolProvider) !void {
         for (self.providers.items) |*existing| {
             if (std.mem.eql(u8, existing.plugin_name, provider.plugin_name)) {
-                existing.definitions = provider.definitions;
-                if (provider.call != null) {
-                    existing.ctx = provider.ctx;
-                    existing.call = provider.call;
-                }
+                existing.* = provider;
                 return;
             }
         }
         try self.providers.append(self.gpa, provider);
-    }
-
-    pub fn bindToolProviderHandler(
-        self: *PluginManager,
-        plugin_name: []const u8,
-        ctx: ?*anyopaque,
-        call: ?ToolProviderCallFn,
-    ) void {
-        for (self.providers.items) |*existing| {
-            if (std.mem.eql(u8, existing.plugin_name, plugin_name)) {
-                existing.ctx = ctx;
-                existing.call = call;
-                return;
-            }
-        }
     }
 
     pub fn registerBuiltins(self: *PluginManager) !void {
@@ -620,12 +608,23 @@ pub const PluginManager = struct {
         try self.registerToolProvider(.{
             .plugin_name = "peers",
             .definitions = tools.peer_tool_defs,
+            .call = callPeerToolsProvider,
         });
+    }
+
+    fn callPeerToolsProvider(
+        _: *PluginManager,
+        context: ToolCallContext,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+    ) !?tools.ToolOutcome {
+        const peer = context.peer orelse return null;
+        return peer.call(peer.ctx, tool_name, arguments_json);
     }
 
     fn callCoreToolsProvider(
         pm: *PluginManager,
-        _: ?*anyopaque,
+        _: ToolCallContext,
         tool_name: []const u8,
         arguments_json: []const u8,
     ) !?tools.ToolOutcome {
@@ -1485,7 +1484,7 @@ pub const PluginManager = struct {
     }
 
     /// Executes a tool registered by an enabled external RPC plugin, or returns null if not found.
-    pub fn tryCallTool(self: *PluginManager, tool_name: []const u8, arguments_json: []const u8) !?tools.ToolOutcome {
+    pub fn tryCallTool(self: *PluginManager, tool_name: []const u8, arguments_json: []const u8, context: ToolCallContext) !?tools.ToolOutcome {
         for (self.tools.items) |t| {
             if (!std.mem.eql(u8, t.name, tool_name)) continue;
             if (!self.isPluginEnabled(t.plugin_name)) continue;
@@ -1523,7 +1522,6 @@ pub const PluginManager = struct {
         // Fall back to enabled in-process tool providers
         for (self.providers.items) |p| {
             if (!self.isPluginEnabled(p.plugin_name)) continue;
-            const call_fn = p.call orelse continue;
             var declares_tool = false;
             for (p.definitions) |def| {
                 if (std.mem.eql(u8, def.name, tool_name)) {
@@ -1532,7 +1530,7 @@ pub const PluginManager = struct {
                 }
             }
             if (!declares_tool) continue;
-            if (try call_fn(self, p.ctx, tool_name, arguments_json)) |out| {
+            if (try p.call(self, context, tool_name, arguments_json)) |out| {
                 return out;
             }
         }
@@ -2054,12 +2052,12 @@ test "End-to-end RPC plugin todo-board: tools, hooks, commands, and 3-tier UI" {
     try std.testing.expectEqual(@as(usize, 1), hr.plugin_hooks.items.len);
 
     // 1. Plugin tool calls + Tier-2 render_lines + Tier-1 status/widget/notify
-    var out1 = (try pm.tryCallTool("todo_add", "{\"text\":\"Build plugin runtime\"}")).?;
+    var out1 = (try pm.tryCallTool("todo_add", "{\"text\":\"Build plugin runtime\"}", .{})).?;
     defer out1.deinit(gpa);
     try std.testing.expect(!out1.is_error);
     try std.testing.expect(out1.render_lines.len >= 1);
 
-    var out2 = (try pm.tryCallTool("todo_add", "{\"text\":\"Write tests\"}")).?;
+    var out2 = (try pm.tryCallTool("todo_add", "{\"text\":\"Write tests\"}", .{})).?;
     defer out2.deinit(gpa);
     try std.testing.expect(!out2.is_error);
     try std.testing.expectEqual(@as(usize, 2), mock_state.notify_count);
@@ -2189,10 +2187,10 @@ test "PluginManager dispatches core-tools through ToolProvider and respects disa
 
     try pm.registerBuiltins();
 
-    var out = (try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}")).?;
+    var out = (try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}", .{})).?;
     defer out.deinit(gpa);
     try std.testing.expect(!out.is_error);
 
     try std.testing.expect(try pm.togglePlugin("core-tools", false, &hr, &mm));
-    try std.testing.expect((try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}")) == null);
+    try std.testing.expect((try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}", .{})) == null);
 }

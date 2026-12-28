@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const badger = @import("badger");
 
@@ -519,20 +518,7 @@ pub fn main(init: std.process.Init) !void {
             };
             defer target.deinit(gpa);
 
-            var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
-            defer hook_reg.deinit();
-            var mcp_mgr = badger.mcp.McpManager.init(gpa, io);
-            defer mcp_mgr.deinit();
-            var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
-            defer plugin_mgr.deinit();
-
-            const dummy_cfg: badger.types.ProviderConfig = .{
-                .preset = .openrouter,
-                .base_url = "",
-                .api_key = "",
-                .model = "",
-            };
-            var hub = try badger.hub.AgentHub.init(gpa, io, target.bus_dir, "badger", dummy_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+            var hub = try badger.ipc_bus.IpcBus.init(gpa, io, target.bus_dir);
             defer hub.deinit();
             hub.owns_bus = false;
             try hub.setSession(target.session_id, parsed.session_root);
@@ -592,13 +578,6 @@ pub fn main(init: std.process.Init) !void {
         .interactive, .ask, .peer, .spawn => {},
     }
 
-    var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
-    defer hook_reg.deinit();
-    var mcp_mgr = badger.mcp.McpManager.init(gpa, io);
-    defer mcp_mgr.deinit();
-    var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
-    defer plugin_mgr.deinit();
-
     // Claim the launch before credential lookup or RPC plugin initialization.
     var startup_lock: ?Io.File = null;
     defer if (startup_lock) |lock| lock.close(io);
@@ -608,7 +587,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const bus = parsed.bus_dir orelse return error.InvalidPeerReservation;
         const name = parsed.peer_name orelse return error.InvalidPeerReservation;
-        var launch_hub = try badger.hub.AgentHub.init(gpa, io, bus, "", .{}, &hook_reg, &mcp_mgr, &plugin_mgr);
+        var launch_hub = try badger.ipc_bus.IpcBus.init(gpa, io, bus);
         defer launch_hub.deinit();
         launch_hub.owns_bus = false;
         startup_lock = try launch_hub.claimPeerStartup(name, id);
@@ -697,10 +676,6 @@ pub fn main(init: std.process.Init) !void {
         .api_version = api_version,
     };
 
-    const is_tty_init = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
-    plugin_mgr.ui_host.backend.has_ui = is_tty_init and parsed.mode == .interactive and !parsed.json_output;
-    try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, &user_cfg, env.get("HOME"));
-
     const raw_exe = if (args.len > 0) args[0] else "badger";
     const abs_exe_owned: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, raw_exe, gpa) catch null;
     defer if (abs_exe_owned) |p| gpa.free(p);
@@ -708,6 +683,57 @@ pub fn main(init: std.process.Init) !void {
 
     const cwd_owned: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
     defer if (cwd_owned) |p| gpa.free(p);
+
+    var launcher: badger.peer_launcher.PeerLauncher = .{
+        .gpa = gpa,
+        .io = io,
+        .self_exe = self_exe,
+        .cwd = cwd_owned orelse "",
+        .environ = env,
+        .cli_key = explicit_key,
+    };
+
+    // Scriptable swarm spawn (`badger spawn <name> ...`)
+    if (parsed.mode == .spawn) {
+        const peer_name = parsed.prompt orelse parsed.peer_name orelse {
+            std.debug.print("Usage: badger spawn <name> [--task \"...\"] [--session <id>] [--model <m>] [--skill <s>] [--pane] [--json]\n", .{});
+            std.process.exit(2);
+        };
+        var target = try badger.swarm.resolveTarget(gpa, io, env, parsed.bus_dir, parsed.session_id, true);
+        defer target.deinit(gpa);
+
+        var hub = try badger.ipc_bus.IpcBus.init(gpa, io, target.bus_dir);
+        defer hub.deinit();
+        hub.owns_bus = false;
+        defer launcher.shutdownChildren(&hub);
+        try hub.setSession(target.session_id, parsed.session_root);
+        if (parsed.pane_mode) {
+            launcher.spawn_mode = badger.peer_launcher.detectSpawnMode(gpa, io, env);
+        }
+
+        try badger.swarm.cmdSpawn(gpa, io, &hub, &launcher, provider_cfg, .{
+            .name = peer_name,
+            .task = parsed.task,
+            .spawner = parsed.from_name orelse parsed.spawner_name orelse "cli",
+            .pane_mode = parsed.pane_mode,
+            .use_worktree = !parsed.shared_workspace,
+            .skills = parsed.skillsSlice(),
+            .system_prompt = parsed.system_prompt,
+            .json_output = parsed.json_output,
+        });
+        return;
+    }
+
+    var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
+    defer hook_reg.deinit();
+    var mcp_mgr = badger.mcp.McpManager.init(gpa, io);
+    defer mcp_mgr.deinit();
+    var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
+    defer plugin_mgr.deinit();
+
+    const is_tty_init = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
+    plugin_mgr.ui_host.backend.has_ui = is_tty_init and parsed.mode == .interactive and !parsed.json_output;
+    try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, &user_cfg, env.get("HOME"));
 
     // Build combined system prompt: base + AGENTS.md/BADGER.md + Agent Skills index & --skill bodies
     const workspace_instructions = badger.config.loadWorkspaceInstructions(gpa, io, home_dir) catch null;
@@ -748,39 +774,6 @@ pub fn main(init: std.process.Init) !void {
         combined_system_prompt = try sp_aw.toOwnedSlice();
     }
 
-    // Scriptable swarm spawn (`badger spawn <name> ...`)
-    if (parsed.mode == .spawn) {
-        const peer_name = parsed.prompt orelse parsed.peer_name orelse {
-            std.debug.print("Usage: badger spawn <name> [--task \"...\"] [--session <id>] [--model <m>] [--skill <s>] [--pane] [--json]\n", .{});
-            std.process.exit(2);
-        };
-        var target = try badger.swarm.resolveTarget(gpa, io, env, parsed.bus_dir, parsed.session_id, true);
-        defer target.deinit(gpa);
-
-        var hub = try badger.hub.AgentHub.init(gpa, io, target.bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
-        defer hub.deinit();
-        hub.owns_bus = false;
-        hub.environ = env;
-        hub.cli_key = explicit_key;
-        try hub.setSession(target.session_id, parsed.session_root);
-        if (cwd_owned) |c| try hub.setCwd(c);
-        if (parsed.pane_mode) {
-            hub.spawn_mode = detectSpawnMode(gpa, io, env);
-        }
-
-        try badger.swarm.cmdSpawn(gpa, io, &hub, .{
-            .name = peer_name,
-            .task = parsed.task,
-            .spawner = parsed.from_name orelse parsed.spawner_name orelse "cli",
-            .pane_mode = parsed.pane_mode,
-            .use_worktree = !parsed.shared_workspace,
-            .skills = parsed.skillsSlice(),
-            .system_prompt = parsed.system_prompt,
-            .json_output = parsed.json_output,
-        });
-        return;
-    }
-
     // Standalone headless peer process mode (`badger peer ...`)
     if (parsed.mode == .peer) {
         const bus_dir = parsed.bus_dir orelse {
@@ -791,16 +784,14 @@ pub fn main(init: std.process.Init) !void {
         const spawner_name = parsed.spawner_name orelse "main";
         const task = parsed.task orelse "";
 
-        var hub = try badger.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+        var hub = try badger.ipc_bus.IpcBus.init(gpa, io, bus_dir);
         defer hub.deinit();
         hub.owns_bus = false;
-        hub.environ = env;
-        hub.cli_key = explicit_key;
+        defer launcher.shutdownChildren(&hub);
         if (parsed.session_id) |sid| try hub.setSession(sid, parsed.session_root);
-        if (cwd_owned) |c| try hub.setCwd(c);
 
         try registerWorker(&hub, peer_name, model, parsed.peer_reservation, &startup_lock);
-        try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, combined_system_prompt orelse parsed.system_prompt);
+        try badger.agent.runPeerProcess(gpa, io, .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider_cfg, peer_name, spawner_name, task, combined_system_prompt orelse parsed.system_prompt);
         return;
     }
 
@@ -824,31 +815,29 @@ pub fn main(init: std.process.Init) !void {
     const my_name = parsed.peer_name orelse "main";
     const is_tty = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
 
-    var hub = try badger.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+    var hub = try badger.ipc_bus.IpcBus.init(gpa, io, bus_dir);
     defer hub.deinit();
     hub.owns_bus = (parsed.bus_dir == null);
-    hub.environ = env;
-    hub.cli_key = explicit_key;
+    defer launcher.shutdownChildren(&hub);
     try hub.setSession(session_id, parsed.session_root);
-    if (cwd_owned) |c| try hub.setCwd(c);
     if (hub.owns_bus) {
         // Both interactive and ask owners can reopen a stopped session.
         try hub.clearShutdown();
     }
     if (parsed.mode == .interactive and is_tty) {
-        hub.spawn_mode = detectSpawnMode(gpa, io, env);
+        launcher.spawn_mode = badger.peer_launcher.detectSpawnMode(gpa, io, env);
     }
 
     try registerWorker(&hub, my_name, model, parsed.peer_reservation, &startup_lock);
     defer hub.setPeerStatus(my_name, model, .done);
 
     if (parsed.bus_dir != null) {
-        const join_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{badger.hub.currentPid()});
+        const join_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{badger.ipc_bus.currentPid()});
         defer gpa.free(join_note);
         hub.publishEvent("spawn", my_name, parsed.spawner_name orelse "main", join_note, null, false);
     }
 
-    var main_agent = try badger.agent.Agent.init(gpa, io, my_name, &hub, provider_cfg, combined_system_prompt orelse parsed.system_prompt, session_id);
+    var main_agent = try badger.agent.Agent.init(gpa, io, my_name, .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider_cfg, combined_system_prompt orelse parsed.system_prompt, session_id);
     defer main_agent.deinit();
     main_agent.publish_tool_events = true;
 
@@ -874,7 +863,7 @@ pub fn main(init: std.process.Init) !void {
         end_dec.deinit(gpa);
     }
 
-    var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, is_tty, parsed.json_output);
+    var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, &launcher, is_tty, parsed.json_output);
     cli_ctx.stream_json = parsed.stream_json;
     cli_ctx.is_sibling_pane = parsed.bus_dir != null and parsed.spawner_name != null and is_tty;
     cli_ctx.env = env;
@@ -892,7 +881,7 @@ pub fn main(init: std.process.Init) !void {
     for (user_cfg.allowed_commands.items) |cmd_prefix| {
         cli_ctx.approval_policy.addAllowedPrefix(cmd_prefix) catch {};
     }
-    var pwd_approvals = badger.config.loadPwdApprovals(gpa, io, home_dir, hub.cwd) catch badger.config.PwdApprovals{};
+    var pwd_approvals = badger.config.loadPwdApprovals(gpa, io, home_dir, launcher.cwd) catch badger.config.PwdApprovals{};
     defer pwd_approvals.deinit(gpa);
     if (pwd_approvals.approval_mode) |am| {
         if (badger.approvals.ApprovalMode.fromString(am)) |m| {
@@ -939,7 +928,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn registerWorker(hub: *badger.hub.AgentHub, name: []const u8, model: []const u8, reservation: ?[]const u8, startup_lock: *?Io.File) !void {
+fn registerWorker(hub: *badger.ipc_bus.IpcBus, name: []const u8, model: []const u8, reservation: ?[]const u8, startup_lock: *?Io.File) !void {
     if (reservation) |id| {
         try hub.registerClaimedPeer(name, model, id);
         startup_lock.*.?.close(hub.io);
@@ -947,52 +936,6 @@ fn registerWorker(hub: *badger.hub.AgentHub, name: []const u8, model: []const u8
     } else {
         try hub.registerPeer(name, model, .running);
     }
-}
-
-fn detectSpawnMode(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) badger.hub.SpawnMode {
-    if (env.get("REX_BLOCK") != null or env.get("REX_SERVER") != null) return .rex;
-    if (env.get("TMUX") != null) return .tmux;
-
-    const path_env = env.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin";
-
-    if (builtin.os.tag == .macos) {
-        if (env.get("TERM_PROGRAM")) |tp| {
-            if (std.mem.eql(u8, tp, "iTerm.app")) return .macos_iterm;
-            if (std.mem.eql(u8, tp, "ghostty") and existsInPath(gpa, io, path_env, "ghostty")) return .ghostty;
-            if (std.mem.eql(u8, tp, "WezTerm") and existsInPath(gpa, io, path_env, "wezterm")) return .wezterm;
-        }
-        if (env.get("KITTY_WINDOW_ID") != null and existsInPath(gpa, io, path_env, "kitty")) return .kitty;
-        return .macos_terminal;
-    }
-
-    if (env.get("DISPLAY") != null or env.get("WAYLAND_DISPLAY") != null) {
-        const candidates = [_]struct { bin: []const u8, mode: badger.hub.SpawnMode }{
-            .{ .bin = "konsole", .mode = .konsole },
-            .{ .bin = "kitty", .mode = .kitty },
-            .{ .bin = "ghostty", .mode = .ghostty },
-            .{ .bin = "wezterm", .mode = .wezterm },
-            .{ .bin = "alacritty", .mode = .alacritty },
-            .{ .bin = "gnome-terminal", .mode = .gnome_terminal },
-            .{ .bin = "xterm", .mode = .xterm },
-        };
-        for (candidates) |c| {
-            if (existsInPath(gpa, io, path_env, c.bin)) return c.mode;
-        }
-    }
-    return .headless;
-}
-
-fn existsInPath(gpa: std.mem.Allocator, io: Io, path_env: []const u8, bin: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path_env, ':');
-    while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        const full = std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, bin }) catch continue;
-        defer gpa.free(full);
-        const f = Io.Dir.cwd().openFile(io, full, .{}) catch continue;
-        f.close(io);
-        return true;
-    }
-    return false;
 }
 
 test "parseArgs handles ask, peer, provider, model, and json flags" {
