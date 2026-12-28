@@ -55,8 +55,8 @@ commands. Saving an Authorization value to `config.json` writes it in plaintext.
 ## Install plugins
 
 ```sh
-badger plugin add thetombrider/badger/examples/plugins/jev-guard   # GitHub: owner/repo[/subdir][#ref]
-badger plugin add ./my-plugin                                      # local directory, or any git URL
+badger plugin add thetombrider/badger-jev-guard   # GitHub: owner/repo[/subdir][#ref]
+badger plugin add ./my-plugin                     # local directory, or any git URL
 badger plugin list
 badger plugin remove jev-guard
 ```
