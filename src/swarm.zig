@@ -456,6 +456,11 @@ pub fn cmdWait(
         for (peers.items) |p| {
             if (!wait_all and !std.mem.eql(u8, p.name, target)) continue;
             matched_any = true;
+            // A reserved peer has not started yet; it has not exited.
+            if (p.pending_registration) {
+                all_ready = false;
+                continue;
+            }
             const alive = isPidAlive(p.pid);
             const ready = switch (until) {
                 .idle => (!alive) or (p.status != .running and p.unread == 0),

@@ -54,6 +54,16 @@ class PeerLaunchFailureTests(unittest.TestCase):
                         self.fail(f"Spawner exited before invoking the fake launcher: {stderr}")
                     self.assertLess(time.monotonic(), deadline, "The fake launcher did not start")
                     time.sleep(0.01)
+                for target in (PEER, "all"):
+                    for until in ("idle", "done"):
+                        with self.subTest(target=target, until=until):
+                            wait = subprocess.run(
+                                self.command("wait", target, "--until", until, "--timeout-ms", "0"),
+                                cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=5,
+                            )
+                            self.assertEqual(wait.returncode, 124, (wait.stdout, wait.stderr))
+                            self.assertEqual(json.loads(wait.stdout), {"timeout": True})
+                # Verify the reservation did not disappear before the waits ran.
                 pending = self.peers()
                 _, stderr = proc.communicate(timeout=8)
             finally:

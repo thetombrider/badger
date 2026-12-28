@@ -49,6 +49,7 @@ pub const PeerInfo = struct {
     model: []u8,
     status: PeerStatus,
     unread: usize,
+    pending_registration: bool = false,
     restartable: bool = false,
     worktree: ?[]u8 = null,
     branch: ?[]u8 = null,
@@ -1041,6 +1042,7 @@ pub const AgentHub = struct {
                 .model = try self.gpa.dupe(u8, model),
                 .status = PeerStatus.fromString(status_s),
                 .unread = unread,
+                .pending_registration = pid == 0 and getJsonStr(obj, "reservation") != null,
                 .restartable = if (obj.get("restartable")) |v| v == .bool and v.bool else false,
                 .worktree = if (wt_s) |w| try self.gpa.dupe(u8, w) else null,
                 .branch = if (br_s) |b| try self.gpa.dupe(u8, b) else null,
@@ -1270,6 +1272,7 @@ test "failed launch rollback leaves a peer that already registered intact" {
     try std.testing.expectEqual(1, peers.items.len);
     const peer = peers.items[0];
     try std.testing.expectEqual(currentPid(), peer.pid);
+    try std.testing.expect(!peer.pending_registration);
     try std.testing.expectEqual(.idle, peer.status);
     try std.testing.expectEqualStrings("isolated-checkout", peer.worktree.?);
     try std.testing.expectEqualStrings("review-branch", peer.branch.?);
