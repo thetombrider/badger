@@ -605,6 +605,12 @@ pub const AgentHub = struct {
         try self.writePeerMetaLocked(path, name, model, 0, .running, opts);
     }
 
+    fn peerReservation(obj: std.json.ObjectMap) ?[]const u8 {
+        const pid = obj.get("pid") orelse return null;
+        if (pid != .integer or pid.integer != 0) return null;
+        return getJsonStr(obj, "reservation");
+    }
+
     fn rollbackPeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8) void {
         const previous = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(previous);
@@ -613,9 +619,41 @@ pub const AgentHub = struct {
         const parsed = self.readPeerMeta(path) catch return;
         defer parsed.deinit();
         if (parsed.value != .object) return;
-        const id = getJsonStr(parsed.value.object, "reservation") orelse return;
+        const id = peerReservation(parsed.value.object) orelse return;
         // Keep the check and deletion under the same lock as registration.
         if (std.mem.eql(u8, reservation, id)) Io.Dir.cwd().deleteFile(self.io, path) catch {};
+    }
+
+    // Detached launchers can report success without leaving a child to watch.
+    // Allow startup longer than the credential relay, but less than the default wait timeout.
+    const peer_startup_timeout_ns = 15 * std.time.ns_per_s;
+
+    fn peerReservationExpired(self: *AgentHub, path: []const u8, now: Io.Timestamp) !bool {
+        // A reservation is written once and replaced at registration. Its mtime
+        // gives callers in other processes (and older buses) the same deadline.
+        const stat = try Io.Dir.cwd().statFile(self.io, path, .{});
+        return now.nanoseconds - stat.mtime.nanoseconds >= peer_startup_timeout_ns;
+    }
+
+    fn failExpiredPeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, now: Io.Timestamp) !bool {
+        if (!try self.peerReservationExpired(path, now)) return false;
+        const lock = try self.lockPeerMetadata();
+        defer lock.close(self.io);
+        const parsed = try self.readPeerMeta(path);
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const obj = parsed.value.object;
+        const id = peerReservation(obj) orelse return false;
+        if (!std.mem.eql(u8, reservation, id) or !try self.peerReservationExpired(path, now)) return false;
+
+        // Keep a failed record for named waits and worktree cleanup, but remove
+        // the reservation marker so it no longer blocks waits as pending.
+        const name = getJsonStr(obj, "name") orelse return false;
+        try self.writePeerMetaLocked(path, name, getJsonStr(obj, "model") orelse "", 0, .failed, .{
+            .worktree = getJsonStr(obj, "worktree"),
+            .branch = getJsonStr(obj, "branch"),
+        });
+        return true;
     }
 
     pub fn peerSpawnSpec(self: *const AgentHub, name: []const u8, spawner: []const u8, task: []const u8, model: []const u8) peer_spawn.PeerSpawnSpec {
@@ -1030,8 +1068,17 @@ pub const AgentHub = struct {
 
             const name = getJsonStr(obj, "name") orelse continue;
             const model = getJsonStr(obj, "model") orelse "";
-            const status_s = getJsonStr(obj, "status") orelse "idle";
+            var status = PeerStatus.fromString(getJsonStr(obj, "status") orelse "idle");
             const pid: i64 = if (obj.get("pid")) |pv| (if (pv == .integer) pv.integer else 0) else 0;
+            var pending_registration = false;
+            if (peerReservation(obj)) |id| {
+                const now = Io.Clock.real.now(self.io);
+                if (self.failExpiredPeerReservation(fpath, id, now) catch false) {
+                    status = .failed;
+                } else {
+                    pending_registration = true;
+                }
+            }
 
             const unread = self.countInbox(name);
             const wt_s = getJsonStr(obj, "worktree");
@@ -1040,9 +1087,9 @@ pub const AgentHub = struct {
                 .name = try self.gpa.dupe(u8, name),
                 .pid = pid,
                 .model = try self.gpa.dupe(u8, model),
-                .status = PeerStatus.fromString(status_s),
+                .status = status,
                 .unread = unread,
-                .pending_registration = pid == 0 and getJsonStr(obj, "reservation") != null,
+                .pending_registration = pending_registration,
                 .restartable = if (obj.get("restartable")) |v| v == .bool and v.bool else false,
                 .worktree = if (wt_s) |w| try self.gpa.dupe(u8, w) else null,
                 .branch = if (br_s) |b| try self.gpa.dupe(u8, b) else null,
@@ -1229,7 +1276,7 @@ test "AgentHub IPC bus delivers direct and broadcast messages between peers" {
     try std.testing.expectEqualStrings("looks clean!", tester_msgs.items[0].body);
 }
 
-test "failed launch rollback leaves a peer that already registered intact" {
+test "reservation rollback and expiry leave newer launches and registered peers intact" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var hr = hooks.HookRegistry.init(gpa, io);
@@ -1259,10 +1306,13 @@ test "failed launch rollback leaves a peer that already registered intact" {
         .branch = "review-branch",
     });
     parent.rollbackPeerReservation(path, "older-launch");
+    const after_startup: Io.Timestamp = .{ .nanoseconds = Io.Clock.real.now(io).nanoseconds + 2 * AgentHub.peer_startup_timeout_ns };
+    try std.testing.expect(!try parent.failExpiredPeerReservation(path, "older-launch", after_startup));
     try std.testing.expectEqual(1, try parent.sendMessage("main", "reviewer", "Queued before startup"));
 
     try worker.registerPeer("reviewer", "test-model", .idle);
     parent.rollbackPeerReservation(path, "current-launch");
+    try std.testing.expect(!try parent.failExpiredPeerReservation(path, "current-launch", after_startup));
 
     var peers = try parent.listPeers();
     defer {
