@@ -1,4 +1,5 @@
 const std = @import("std");
+const version = @import("build_options").version;
 const Io = std.Io;
 const types = @import("types.zig");
 
@@ -131,9 +132,7 @@ pub const McpServer = struct {
         }
 
         // Send MCP initialize request
-        const init_params =
-            \\{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"badger","version":"0.1.0"}}
-        ;
+        const init_params = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"badger\",\"version\":\"" ++ version ++ "\"}}";
         const init_resp = try self.rpcRequest("initialize", init_params);
         self.gpa.free(init_resp);
 
@@ -1033,6 +1032,7 @@ test "McpManager end-to-end stdio tools, resources, and prompts" {
         \\    if mid is None:
         \\        continue
         \\    if method == "initialize":
+        \\        assert msg["params"]["clientInfo"] == {"name": "badger", "version": sys.argv[1]}
         \\        res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "resources": {}, "prompts": {}}, "serverInfo": {"name": "demo", "version": "0.1"}}
         \\    elif method == "tools/list":
         \\        res = {"tools": [{"name": "ping", "description": "Ping tool", "inputSchema": {"type": "object"}}]}
@@ -1057,9 +1057,10 @@ test "McpManager end-to-end stdio tools, resources, and prompts" {
     var mm = McpManager.init(gpa, io);
     defer mm.deinit();
 
-    var args = try gpa.alloc([]u8, 2);
+    var args = try gpa.alloc([]u8, 3);
     args[0] = try gpa.dupe(u8, "-c");
     args[1] = try gpa.dupe(u8, py_server);
+    args[2] = try gpa.dupe(u8, @import("build_options").version);
 
     try mm.addAndConnect(.{
         .name = try gpa.dupe(u8, "demo"),

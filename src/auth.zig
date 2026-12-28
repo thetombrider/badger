@@ -36,7 +36,7 @@ pub fn saveApiKey(
     api_key: []const u8,
 ) !StoreBackend {
     if (builtin.os.tag == .macos) {
-        if (saveMacOsKeychain(gpa, io, provider_name, api_key)) {
+        if (saveMacOsKeychain(io, provider_name, api_key)) {
             return .keychain;
         }
     } else if (builtin.os.tag == .linux) {
@@ -97,18 +97,65 @@ pub fn deleteApiKey(
     deleteAuthFileKey(gpa, io, home_dir, provider_name) catch {};
 }
 
-fn saveMacOsKeychain(gpa: std.mem.Allocator, io: Io, provider_name: []const u8, api_key: []const u8) bool {
-    const res = std.process.run(gpa, io, .{
-        .argv = &.{ "security", "add-generic-password", "-U", "-a", provider_name, "-s", "badger", "-w", api_key },
-    }) catch return false;
-    defer {
-        gpa.free(res.stdout);
-        gpa.free(res.stderr);
+const keychain_save_argv = &.{ "/usr/bin/security", "-i", "-q" };
+// security's interactive reader has a 4 KiB buffer. Leave room for its NUL;
+// a truncated line could store a truncated key and still report success.
+const keychain_line_limit = 4095;
+
+fn keychainSaveCommand(buf: []u8, provider_name: []const u8, api_key: []const u8) ![]const u8 {
+    var writer: Io.Writer = .fixed(buf[0..@min(buf.len, keychain_line_limit)]);
+    try writer.writeAll("add-generic-password -U -a \"");
+    for (provider_name) |byte| {
+        if (std.ascii.isControl(byte)) return error.InvalidKeychainAccount;
+        if (byte == '"' or byte == '\\') try writer.writeByte('\\');
+        try writer.writeByte(byte);
     }
-    return switch (res.term) {
+    // -X takes hex password data. No byte of the key can change the command
+    // grammar, and security never receives the password in process argv.
+    try writer.writeAll("\" -s badger -X \"");
+    for (api_key) |byte| try writer.writeAll(&std.fmt.hex(byte));
+    try writer.writeAll("\"\n");
+    return writer.buffered();
+}
+
+fn saveMacOsKeychain(io: Io, provider_name: []const u8, api_key: []const u8) bool {
+    var buf: [keychain_line_limit]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const command = keychainSaveCommand(&buf, provider_name, api_key) catch return false;
+    var child = std.process.spawn(io, .{
+        .argv = keychain_save_argv,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false;
+    defer child.kill(io);
+
+    const stdin_file = child.stdin.?;
+    stdin_file.writeStreamingAll(io, command) catch return false;
+    stdin_file.close(io);
+    child.stdin = null;
+    return switch (child.wait(io) catch return false) {
         .exited => |c| c == 0,
         else => false,
     };
+}
+
+test "Keychain save sends a single encoded command on stdin and no secret in argv" {
+    try std.testing.expectEqualSlices([]const u8, &.{ "/usr/bin/security", "-i", "-q" }, keychain_save_argv);
+    const cases = [_]struct { account: []const u8, key: []const u8, line: []const u8 }{
+        .{ .account = "openrouter", .key = "sk-test", .line = "add-generic-password -U -a \"openrouter\" -s badger -X \"736b2d74657374\"\n" },
+        .{ .account = "some \"quoted\" \\ account", .key = "-\"'\\\n\r\x00\xff", .line = "add-generic-password -U -a \"some \\\"quoted\\\" \\\\ account\" -s badger -X \"2d22275c0a0d00ff\"\n" },
+        .{ .account = "custom", .key = "", .line = "add-generic-password -U -a \"custom\" -s badger -X \"\"\n" },
+    };
+    var buf: [keychain_line_limit + 16]u8 = undefined;
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.line, try keychainSaveCommand(&buf, case.account, case.key));
+    }
+    for ([_][]const u8{ "bad\naccount", "bad\raccount", "bad\x00account" }) |account| {
+        try std.testing.expectError(error.InvalidKeychainAccount, keychainSaveCommand(&buf, account, "key"));
+    }
+    const oversized: [2048]u8 = @splat('a');
+    try std.testing.expectError(error.WriteFailed, keychainSaveCommand(&buf, "custom", &oversized));
 }
 
 fn loadMacOsKeychain(gpa: std.mem.Allocator, io: Io, provider_name: []const u8) ?[]u8 {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const version = @import("build_options").version;
 const Io = std.Io;
 const types = @import("types.zig");
 const tools = @import("tools.zig");
@@ -593,7 +594,7 @@ pub const PluginManager = struct {
             if (self.findPluginIndex(b.name) != null) continue;
             try self.plugins.append(self.gpa, .{
                 .name = try self.gpa.dupe(u8, b.name),
-                .version = try self.gpa.dupe(u8, "0.1.0"),
+                .version = try self.gpa.dupe(u8, version),
                 .description = try self.gpa.dupe(u8, b.desc),
                 .path = try self.gpa.dupe(u8, "builtin"),
                 .kind = .builtin,
@@ -629,29 +630,9 @@ pub const PluginManager = struct {
         arguments_json: []const u8,
     ) !?tools.ToolOutcome {
         if (std.mem.eql(u8, tool_name, "read_file")) {
-            if (try pm.tryReadPluginSkill(arguments_json)) |skill_out| {
-                return skill_out;
-            }
+            return try tools.execReadFile(pm.gpa, pm.io, arguments_json, .{ .context = pm, .find = findPluginSkill });
         }
         return tools.executeBuiltin(pm.gpa, pm.io, tool_name, arguments_json);
-    }
-
-    fn tryReadPluginSkill(self: *PluginManager, arguments_json: []const u8) !?tools.ToolOutcome {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{}) catch return null;
-        defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        const path = getStr(parsed.value.object, "path") orelse return null;
-        if (!std.mem.startsWith(u8, path, "plugin://")) return null;
-        const body = self.readPluginSkill(path) orelse return .{
-            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s} (not found)", .{path}),
-            .output = try std.fmt.allocPrint(self.gpa, "Plugin skill not found or plugin disabled: {s}", .{path}),
-            .is_error = true,
-        };
-        return .{
-            .summary = try std.fmt.allocPrint(self.gpa, "read_file {s}", .{path}),
-            .output = try self.gpa.dupe(u8, body),
-            .is_error = false,
-        };
     }
 
     /// Loads typed config features, then project-local and user-global plugin manifests.
@@ -844,6 +825,7 @@ pub const PluginManager = struct {
         const root = parsed.value.object;
 
         const name_str = getStr(root, "name") orelse fallback_name;
+        // Third-party manifest versions are independent of Badger's release.
         const ver_str = getStr(root, "version") orelse "0.1.0";
         const desc_str = getStr(root, "description") orelse "";
 
@@ -1294,9 +1276,8 @@ pub const PluginManager = struct {
         }
     }
 
-    /// Resolves virtual `plugin://<plugin>/skills/<name>/SKILL.md` paths for `read_file`.
-    pub fn readPluginSkill(self: *const PluginManager, path: []const u8) ?[]const u8 {
-        if (!std.mem.startsWith(u8, path, "plugin://")) return null;
+    fn findPluginSkill(context: *const anyopaque, path: []const u8) ?[]const u8 {
+        const self: *const PluginManager = @ptrCast(@alignCast(context));
         for (self.skills.items) |sk| {
             if (!self.isPluginEnabled(sk.plugin_name)) continue;
             if (std.mem.eql(u8, sk.path, path)) return sk.body;
@@ -1967,6 +1948,7 @@ test "PluginManager registers built-ins and respects disable toggle" {
     try std.testing.expect(pm.isPluginEnabled("core-tools"));
     try std.testing.expect(pm.isPluginEnabled("peers"));
     try std.testing.expect(pm.isPluginEnabled("approvals"));
+    for (pm.plugins.items) |p| try std.testing.expectEqualStrings(@import("build_options").version, p.version);
 
     var defs: std.ArrayList(types.ToolDef) = .empty;
     defer defs.deinit(gpa);
@@ -2158,7 +2140,7 @@ test "PluginManager inline virtual plugin skills" {
     defer pm.deinit();
     try pm.plugins.append(gpa, .{
         .name = try gpa.dupe(u8, "inline-p"),
-        .version = try gpa.dupe(u8, "0.1.0"),
+        .version = try gpa.dupe(u8, "1.0.0"),
         .description = try gpa.dupe(u8, "test"),
         .path = try gpa.dupe(u8, "test"),
         .kind = .manifest,
@@ -2170,8 +2152,22 @@ test "PluginManager inline virtual plugin skills" {
     defer parsed.deinit();
 
     try pm.appendPluginSkillsFromJson(parsed.value.array.items, "inline-p", ".", false);
-    const body = pm.readPluginSkill("plugin://inline-p/skills/inline-skill/SKILL.md").?;
-    try std.testing.expectEqualStrings("Follow inline rules.", body);
+    const cases = [_]struct { path: []const u8, enabled: bool = true, output: []const u8, is_error: bool = false }{
+        .{ .path = "plugin://inline-p/skills/inline-skill/SKILL.md", .output = "Follow inline rules." },
+        .{ .path = "plugin://inline-p/skills/inline-skill/SKILL.md", .enabled = false, .output = "Plugin skill not found or plugin disabled", .is_error = true },
+        .{ .path = "plugin://inline-p/skills/missing/SKILL.md", .output = "Plugin skill not found or plugin disabled", .is_error = true },
+        .{ .path = "builtin://skills/badger-plugins/SKILL.md", .output = "    1| ---\n" },
+        .{ .path = "builtin://skills/missing/SKILL.md", .output = "FileNotFound", .is_error = true },
+    };
+    for (cases) |case| {
+        pm.plugins.items[0].enabled = case.enabled;
+        const args = try std.fmt.allocPrint(gpa, "{{\"path\":\"{s}\",\"limit\":1}}", .{case.path});
+        defer gpa.free(args);
+        var result = (try PluginManager.callCoreToolsProvider(&pm, .{}, "read_file", args)).?;
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(case.is_error, result.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, case.output) != null);
+    }
 }
 
 test "PluginManager dispatches core-tools through ToolProvider and respects disable" {

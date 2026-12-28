@@ -1,3 +1,5 @@
+pub const version = @import("build_options").version;
+
 pub const types = @import("types.zig");
 pub const config = @import("config.zig");
 pub const auth = @import("auth.zig");
@@ -39,5 +41,25 @@ test {
     _ = @import("hub_event_log_test.zig");
     _ = agent;
     _ = markdown;
+    _ = @import("markdown_table.zig");
+    _ = @import("workspace.zig");
     _ = cli;
+}
+
+test "markdown table renderer tests are discovered" {
+    const std = @import("std");
+    const cases = [_][]const u8{
+        "table column alignment and row separators",
+        "wrapped styled text reopens styles after borders",
+        "narrow fallback preserves cells and compact grid fits wide characters",
+    };
+    for (cases) |name| {
+        for (@import("builtin").test_functions) |test_fn| {
+            const prefix = "markdown_table.test.";
+            if (std.mem.startsWith(u8, test_fn.name, prefix) and std.mem.eql(u8, test_fn.name[prefix.len..], name)) break;
+        } else {
+            std.debug.print("Missing markdown_table test: {s}\n", .{name});
+            return error.TestNotDiscovered;
+        }
+    }
 }
