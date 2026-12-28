@@ -52,6 +52,29 @@ commands. Saving an Authorization value to `config.json` writes it in plaintext.
 
 `/mcp list`, `/mcp add ...`, and `/mcp remove ...` work without opening the menu.
 
+## Install plugins
+
+```sh
+badger plugin add thetombrider/badger/examples/plugins/jev-guard   # GitHub: owner/repo[/subdir][#ref]
+badger plugin add ./my-plugin                                      # local directory, or any git URL
+badger plugin list
+badger plugin remove jev-guard
+```
+
+`add` shows the commands, hooks, and MCP servers in the plugin's `plugin.json` and asks before
+installing. Plugins run with your user's permissions, so only install code you trust. Run
+`/reload` in sessions that are already open.
+
+| Option | Effect |
+| --- | --- |
+| `--project` | Use `.badger/plugins` in the current directory instead of `~/.badger/plugins`. |
+| `--force` | Replace an installed plugin, for example to update it. |
+| `--link` | Symlink a local directory, so your edits apply after `/reload`. |
+| `--yes`, `--json` | Skip the confirmation and print JSON, for scripts. |
+
+`remove` deletes the plugin's directory. For a linked plugin it deletes only the link. Files a
+plugin saved elsewhere, such as API keys, are kept.
+
 ## Resume a saved session
 
 In an interactive Badger session, type `/resume` to list saved sessions in the

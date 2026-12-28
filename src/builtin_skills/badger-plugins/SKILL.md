@@ -9,6 +9,8 @@ Badger discovers plugins automatically from:
 - Project-local: `.badger/plugins/<name>/plugin.json`
 - Global: `~/.badger/plugins/<name>/plugin.json`
 
+Use `badger plugin add <dir> --link` to install a plugin you are developing, `badger plugin remove <name>` to remove it, and `badger plugin list` to list installed plugins.
+
 After creating or editing a plugin, run `/reload` inside Badger to hot-reload it without restarting the session, and `/plugins` to inspect or toggle plugins (`/plugins disable <name>`, `/plugins enable <name>`).
 
 ## 1. Directory Layout & Manifest (`plugin.json`)
