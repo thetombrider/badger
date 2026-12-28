@@ -208,7 +208,9 @@ fn add(ctx: *const Context, opts: Options) !void {
     }
 
     const target = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, name });
-    const existing = findInstalled(try readInstalled(ctx, scope), name);
+    const installed = try readInstalled(ctx, scope);
+    try checkUnique(ctx, installed, name);
+    const existing = findInstalled(installed, name);
     if (existing) |e| {
         if (!opts.force) {
             return fail(ctx, "'{s}' is already installed in {s}. Pass --force to replace it", .{ name, e.path });
@@ -277,7 +279,9 @@ fn remove(ctx: *const Context, opts: Options) !void {
         if (opts.scope) |wanted| if (wanted != scope) continue;
         if (scope == .project and same) continue;
         if (scope == .global and opts.scope == null and ctx.home == null) continue;
-        if (findInstalled(try readInstalled(ctx, scope), opts.target)) |p| try matches.append(ctx.arena, p);
+        const installed = try readInstalled(ctx, scope);
+        try checkUnique(ctx, installed, opts.target);
+        if (findInstalled(installed, opts.target)) |p| try matches.append(ctx.arena, p);
     }
     if (matches.items.len == 0) {
         for (builtin_names) |b| {
@@ -615,6 +619,21 @@ fn findInstalled(installed: []const Installed, name: []const u8) ?Installed {
     return null;
 }
 
+fn checkUnique(ctx: *const Context, installed: []const Installed, name: []const u8) !void {
+    var first: ?Installed = null;
+    for (installed) |p| {
+        if (!eql(p.name, name)) continue;
+        const f = first orelse {
+            first = p;
+            continue;
+        };
+        const other = if (eql(f.dir_name, name)) p else f;
+        return fail(ctx, "{s} and {s} both contain '{s}'. Remove one first with `badger plugin remove {s}`", .{
+            try printable(ctx.arena, f.path), try printable(ctx.arena, p.path), name, try printable(ctx.arena, other.dir_name),
+        });
+    }
+}
+
 fn copyTree(ctx: *const Context, from: []const u8, to: []const u8) !void {
     const io = ctx.io;
     var src = try Io.Dir.cwd().openDir(io, from, .{ .iterate = true });
@@ -919,4 +938,19 @@ test "plugin add rejects links that leave the plugin directory" {
     try std.testing.expectEqual(1, try t.exec(&.{ "add", try t.path("src"), "--yes" }));
     try expectContains(t.err.written(), "sub/p.py links to");
     try std.testing.expect(!t.exists("home/.badger/plugins/demo"));
+}
+
+test "plugin commands do not guess between plugins with the same name" {
+    var t: TestEnv = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.write("src/plugin.json", "{\"name\":\"demo\"}");
+    try t.write("home/.badger/plugins/demo/plugin.json", "{\"name\":\"demo\"}");
+    try t.write("home/.badger/plugins/old/plugin.json", "{\"name\":\"demo\"}");
+    try std.testing.expectEqual(1, try t.exec(&.{ "remove", "demo", "--yes" }));
+    try expectContains(t.err.written(), "badger plugin remove old");
+    try std.testing.expectEqual(1, try t.exec(&.{ "add", try t.path("src"), "--force", "--yes" }));
+    try std.testing.expectEqual(0, try t.exec(&.{ "remove", "old", "--yes" }));
+    try std.testing.expect(t.exists("home/.badger/plugins/demo"));
+    try std.testing.expectEqual(0, try t.exec(&.{ "remove", "demo", "--yes" }));
 }
