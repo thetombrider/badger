@@ -3,7 +3,12 @@ const Io = std.Io;
 const types = @import("types.zig");
 const provider = @import("provider.zig");
 const tools = @import("tools.zig");
-const hub_mod = @import("hub.zig");
+const ipc = @import("ipc_bus.zig");
+const peer_launcher = @import("peer_launcher.zig");
+const PluginManager = @import("plugins.zig").PluginManager;
+const HookRegistry = @import("hooks.zig").HookRegistry;
+const McpManager = @import("mcp.zig").McpManager;
+const ToolCallContext = @import("plugins.zig").ToolCallContext;
 const session = @import("session.zig");
 
 pub const AgentCallbacks = struct {
@@ -22,11 +27,19 @@ pub const AgentCallbacks = struct {
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
+pub const Dependencies = struct {
+    hooks: *HookRegistry,
+    mcp: *McpManager,
+    plugins: *PluginManager,
+    bus: ?*ipc.IpcBus = null,
+    launcher: ?*peer_launcher.PeerLauncher = null,
+};
+
 pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: Io,
     name: []u8,
-    hub: *hub_mod.AgentHub,
+    deps: Dependencies,
     provider_config: types.ProviderConfig,
     provider_client: provider.ProviderClient,
     messages: std.ArrayList(types.Message) = .empty,
@@ -40,7 +53,7 @@ pub const Agent = struct {
         gpa: std.mem.Allocator,
         io: Io,
         name: []const u8,
-        hub: *hub_mod.AgentHub,
+        deps: Dependencies,
         provider_config: types.ProviderConfig,
         custom_system_prompt: ?[]const u8,
         session_id: ?[]const u8,
@@ -49,7 +62,7 @@ pub const Agent = struct {
             .gpa = gpa,
             .io = io,
             .name = try gpa.dupe(u8, name),
-            .hub = hub,
+            .deps = deps,
             .provider_config = provider_config,
             .provider_client = provider.ProviderClient.init(gpa, io),
             .session_id = if (session_id) |sid| try gpa.dupe(u8, sid) else null,
@@ -137,7 +150,7 @@ pub const Agent = struct {
     ) ![]u8 {
         self.clearLastError();
 
-        var pre_dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
+        var pre_dec: @import("hooks.zig").Decision = self.deps.hooks.dispatch(.{
             .event = .pre_turn,
             .agent_name = self.name,
             .message = user_input,
@@ -183,13 +196,10 @@ pub const Agent = struct {
             session.appendMessage(self.gpa, self.io, sid, self.name, user_msg) catch {};
         }
 
-        self.hub.plugin_mgr.bindToolProviderHandler("peers", self, callPeerToolProvider);
-        defer self.hub.plugin_mgr.bindToolProviderHandler("peers", null, null);
-
         var tool_defs: std.ArrayList(types.ToolDef) = .empty;
         defer tool_defs.deinit(self.gpa);
-        try self.hub.plugin_mgr.appendToolDefs(&tool_defs);
-        try self.hub.mcp_mgr.appendToolDefs(&tool_defs);
+        try self.deps.plugins.appendToolDefs(&tool_defs);
+        try self.deps.mcp.appendToolDefs(&tool_defs);
 
         var final_text: std.ArrayList(u8) = .empty;
         errdefer final_text.deinit(self.gpa);
@@ -269,9 +279,11 @@ pub const Agent = struct {
                 var outcome = try self.dispatchToolCall(tc);
                 defer outcome.deinit(self.gpa);
 
-                self.hub.recordTrace(self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
-                if (self.publish_tool_events) {
-                    self.hub.publishEvent("tool", self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
+                if (self.deps.bus) |bus| {
+                    bus.recordTrace(self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
+                    if (self.publish_tool_events) {
+                        bus.publishEvent("tool", self.name, tc.name, outcome.summary, outcome.output, outcome.is_error);
+                    }
                 }
                 if (callbacks.on_tool_result) |cb| {
                     cb(callbacks.ctx, self.name, tc.name, tc.arguments, outcome.summary, outcome.output, outcome.render_lines, outcome.is_error);
@@ -300,7 +312,7 @@ pub const Agent = struct {
             }
         }
 
-        var post_dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
+        var post_dec: @import("hooks.zig").Decision = self.deps.hooks.dispatch(.{
             .event = .post_turn,
             .agent_name = self.name,
             .message = final_text.items,
@@ -311,7 +323,8 @@ pub const Agent = struct {
     }
 
     fn injectUnreadPeerMessages(self: *Agent) !void {
-        var unread = try self.hub.readMessages(self.name, 0);
+        const bus = self.deps.bus orelse return;
+        var unread = try bus.readMessages(self.name, 0);
         defer {
             for (unread.items) |*m| m.deinit(self.gpa);
             unread.deinit(self.gpa);
@@ -332,7 +345,7 @@ pub const Agent = struct {
     }
 
     fn dispatchToolCall(self: *Agent, tc: types.ToolCall) !tools.ToolOutcome {
-        var pre: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
+        var pre: @import("hooks.zig").Decision = self.deps.hooks.dispatch(.{
             .event = .pre_tool,
             .agent_name = self.name,
             .tool_name = tc.name,
@@ -349,11 +362,14 @@ pub const Agent = struct {
             };
         }
 
+        const context: ToolCallContext = .{
+            .peer = if (self.deps.bus != null) .{ .ctx = self, .call = callPeerToolProvider } else null,
+        };
         const outcome: tools.ToolOutcome = blk: {
-            if (try self.hub.plugin_mgr.tryCallTool(tc.name, tc.arguments)) |plugin_out| {
+            if (try self.deps.plugins.tryCallTool(tc.name, tc.arguments, context)) |plugin_out| {
                 break :blk plugin_out;
             }
-            if (try self.hub.mcp_mgr.tryCallTool(tc.name, tc.arguments)) |mcp_text| {
+            if (try self.deps.mcp.tryCallTool(tc.name, tc.arguments)) |mcp_text| {
                 break :blk .{
                     .summary = try std.fmt.allocPrint(self.gpa, "{s} (mcp ok)", .{tc.name}),
                     .output = mcp_text,
@@ -367,7 +383,7 @@ pub const Agent = struct {
             };
         };
 
-        var post: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
+        var post: @import("hooks.zig").Decision = self.deps.hooks.dispatch(.{
             .event = .post_tool,
             .agent_name = self.name,
             .tool_name = tc.name,
@@ -380,18 +396,18 @@ pub const Agent = struct {
     }
 
     fn callPeerToolProvider(
-        _: *@import("plugins.zig").PluginManager,
-        ctx: ?*anyopaque,
+        ctx: *anyopaque,
         tool_name: []const u8,
         arguments_json: []const u8,
     ) !?tools.ToolOutcome {
-        const self: *Agent = @ptrCast(@alignCast(ctx orelse return null));
+        const self: *Agent = @ptrCast(@alignCast(ctx));
         return self.tryExecPeerTool(tool_name, arguments_json);
     }
 
     fn tryExecPeerTool(self: *Agent, name: []const u8, arguments_json: []const u8) !?tools.ToolOutcome {
+        const bus = self.deps.bus orelse return null;
         if (std.mem.eql(u8, name, "list_agents")) {
-            const listing = try self.hub.listAgentsFormatted(self.gpa);
+            const listing = try bus.listAgentsFormatted(self.gpa);
             return .{
                 .summary = try self.gpa.dupe(u8, "list_agents"),
                 .output = listing,
@@ -405,7 +421,7 @@ pub const Agent = struct {
             defer parsed.deinit();
             const target = getStr(parsed.value, "name") orelse return try self.restartToolError("Missing required parameter: name");
             const task = getStr(parsed.value, "task") orelse return try self.restartToolError("Missing required parameter: task");
-            const pid = self.hub.restartPeer(self.name, target, task) catch |err| return try self.restartToolError(switch (err) {
+            const pid = bus.restartPeer(self.name, target, task, .{ .ctx = self, .check = checkPeerMessage }) catch |err| return try self.restartToolError(switch (err) {
                 error.PeerNotRestartable => "The peer is not in a restartable done state.",
                 error.PeerNotAlive => "The peer process has exited. Its PID cannot be reused.",
                 error.PeerNotFound => "No sibling peer with that name is registered.",
@@ -443,7 +459,7 @@ pub const Agent = struct {
                 .output = try self.gpa.dupe(u8, "Missing required parameter: message"),
                 .is_error = true,
             };
-            const delivered = self.hub.sendMessage(self.name, to, body) catch |err| {
+            const delivered = self.sendPeerMessage(self.name, to, body) catch |err| {
                 return .{
                     .summary = try std.fmt.allocPrint(self.gpa, "send_message -> {s} ({s})", .{ to, @errorName(err) }),
                     .output = try std.fmt.allocPrint(self.gpa, "Failed to send message: {s}", .{@errorName(err)}),
@@ -470,7 +486,7 @@ pub const Agent = struct {
                 }
             } else |_| {}
 
-            var msgs = try self.hub.readMessages(self.name, wait_ms);
+            var msgs = try bus.readMessages(self.name, wait_ms);
             defer {
                 for (msgs.items) |*m| m.deinit(self.gpa);
                 msgs.deinit(self.gpa);
@@ -497,6 +513,7 @@ pub const Agent = struct {
         }
 
         if (std.mem.eql(u8, name, "spawn_agent")) {
+            const launcher = self.deps.launcher orelse return null;
             var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, arguments_json, .{}) catch {
                 return .{
                     .summary = try self.gpa.dupe(u8, "spawn_agent (invalid json)"),
@@ -520,13 +537,13 @@ pub const Agent = struct {
             var sp_ov = getStr(parsed.value, "system_prompt");
 
             if (getStr(parsed.value, "profile")) |prof_name| {
-                if (self.hub.plugin_mgr.findPeerProfile(prof_name)) |prof| {
+                if (self.deps.plugins.findPeerProfile(prof_name)) |prof| {
                     if (sp_ov == null) sp_ov = prof.system_prompt;
                     if (model_ov == null) model_ov = prof.model;
                 }
             }
 
-            var dec: @import("hooks.zig").Decision = self.hub.hook_reg.dispatch(.{
+            var dec: @import("hooks.zig").Decision = self.deps.hooks.dispatch(.{
                 .event = .peer_spawn,
                 .agent_name = self.name,
                 .peer_name = peer_name,
@@ -548,7 +565,14 @@ pub const Agent = struct {
                 break :blk false;
             } else false;
 
-            self.hub.spawnPeerProcess(self.name, peer_name, task, model_ov, sp_ov, use_worktree) catch |err| {
+            launcher.spawnPeer(bus, self.provider_config, .{
+                .spawner = self.name,
+                .name = peer_name,
+                .task = task,
+                .model = model_ov,
+                .system_prompt = sp_ov,
+                .use_worktree = use_worktree,
+            }) catch |err| {
                 return .{
                     .summary = try std.fmt.allocPrint(self.gpa, "spawn_agent {s} ({s})", .{ peer_name, @errorName(err) }),
                     .output = try std.fmt.allocPrint(self.gpa, "Failed to spawn sibling peer process '{s}': {s}", .{ peer_name, @errorName(err) }),
@@ -566,6 +590,24 @@ pub const Agent = struct {
         return null;
     }
 
+    pub fn sendPeerMessage(self: *Agent, from: []const u8, to: []const u8, body: []const u8) !usize {
+        const bus = self.deps.bus orelse return error.NoPeerBus;
+        try checkPeerMessage(self, from, to, body);
+        return bus.sendMessage(from, to, body);
+    }
+
+    fn checkPeerMessage(ctx: *anyopaque, from: []const u8, to: []const u8, body: []const u8) !void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        var dec: @import("hooks.zig").Decision = self.deps.hooks.dispatch(.{
+            .event = .peer_message,
+            .agent_name = from,
+            .peer_name = to,
+            .message = body,
+        }) catch .{ .allow = true };
+        defer dec.deinit(self.gpa);
+        if (!dec.allow) return error.BlockedByHook;
+    }
+
     fn restartToolError(self: *Agent, detail: []const u8) !tools.ToolOutcome {
         const summary = try self.gpa.dupe(u8, "restart_agent (rejected)");
         errdefer self.gpa.free(summary);
@@ -578,17 +620,19 @@ pub const Agent = struct {
 pub fn runPeerProcess(
     gpa: std.mem.Allocator,
     io: Io,
-    hub: *hub_mod.AgentHub,
+    deps: Dependencies,
+    config: types.ProviderConfig,
     peer_name: []const u8,
     spawner_name: []const u8,
     task: []const u8,
     system_prompt_override: ?[]const u8,
 ) !void {
-    const spawn_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{hub_mod.currentPid()});
+    const hub = deps.bus orelse return error.NoPeerBus;
+    const spawn_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{ipc.currentPid()});
     defer gpa.free(spawn_note);
     hub.publishEvent("spawn", peer_name, spawner_name, spawn_note, null, false);
 
-    var peer = try Agent.init(gpa, io, peer_name, hub, hub.provider_config, system_prompt_override, if (hub.session_id.len > 0) hub.session_id else null);
+    var peer = try Agent.init(gpa, io, peer_name, deps, config, system_prompt_override, if (hub.session_id.len > 0) hub.session_id else null);
     defer peer.deinit();
     peer.publish_tool_events = true;
 
@@ -596,22 +640,22 @@ pub fn runPeerProcess(
         const initial_prompt = try std.fmt.allocPrint(
             gpa,
             "Sibling peer '{s}' spawned you (separate process, pid {d}) with this task:\n{s}\n\nCollaborate directly with '{s}' and other peers via `send_message` and `read_messages`. After your turn you will remain online to receive follow-up messages.",
-            .{ spawner_name, hub_mod.currentPid(), task, spawner_name },
+            .{ spawner_name, ipc.currentPid(), task, spawner_name },
         );
         defer gpa.free(initial_prompt);
 
         const first_reply = peer.runTurn(initial_prompt, .{}) catch |err| {
-            hub.setPeerStatus(peer_name, hub.provider_config.model, .failed);
+            hub.setPeerStatus(peer_name, config.model, .failed);
             const fail_msg = try std.fmt.allocPrint(gpa, "Peer '{s}' failed: {s}", .{ peer_name, @errorName(err) });
             defer gpa.free(fail_msg);
-            _ = hub.sendMessage(peer_name, spawner_name, fail_msg) catch {};
+            _ = peer.sendPeerMessage(peer_name, spawner_name, fail_msg) catch {};
             return;
         };
         defer gpa.free(first_reply);
         if (first_reply.len > 0) hub.appendRoomMessage(peer_name, spawner_name, first_reply);
-        hub.markPeerReadyToRestart(peer_name, hub.provider_config.model);
+        hub.markPeerReadyToRestart(peer_name, config.model);
     } else {
-        hub.setPeerStatus(peer_name, hub.provider_config.model, .idle);
+        hub.setPeerStatus(peer_name, config.model, .idle);
     }
 
     while (!hub.isShutdownSignaled()) {
@@ -624,7 +668,7 @@ pub fn runPeerProcess(
         if (hub.isShutdownSignaled()) break;
         if (incoming.items.len == 0) continue;
 
-        hub.setPeerStatus(peer_name, hub.provider_config.model, .running);
+        hub.setPeerStatus(peer_name, config.model, .running);
 
         var aw: Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
@@ -635,15 +679,15 @@ pub fn runPeerProcess(
         try aw.writer.writeAll("\nRespond using `send_message` to the peer(s) if a reply is needed.");
 
         const follow_reply = peer.runTurn(aw.written(), .{}) catch {
-            hub.setPeerStatus(peer_name, hub.provider_config.model, .failed);
+            hub.setPeerStatus(peer_name, config.model, .failed);
             return;
         };
         defer gpa.free(follow_reply);
         if (follow_reply.len > 0) hub.appendRoomMessage(peer_name, incoming.items[0].from, follow_reply);
-        hub.markPeerReadyToRestart(peer_name, hub.provider_config.model);
+        hub.markPeerReadyToRestart(peer_name, config.model);
     }
 
-    hub.setPeerStatus(peer_name, hub.provider_config.model, .done);
+    hub.setPeerStatus(peer_name, config.model, .done);
 }
 
 fn getStr(val: std.json.Value, key: []const u8) ?[]const u8 {
@@ -738,11 +782,11 @@ test "runTurn replays tool results through the provider seam and rolls back a ca
     const bus_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path});
     defer gpa.free(bus_dir);
     const cfg: types.ProviderConfig = .{ .preset = .custom, .base_url = "http://127.0.0.1:1/v1", .api_key = "fake-agent-key" };
-    var hub = try hub_mod.AgentHub.init(gpa, io, bus_dir, "badger", cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+    var hub = try ipc.IpcBus.init(gpa, io, bus_dir);
     defer hub.deinit();
     try hub.registerPeer("fixture-peer", "mock", .idle);
 
-    var agent = try Agent.init(gpa, io, "main", &hub, cfg, null, null);
+    var agent = try Agent.init(gpa, io, "main", .{ .bus = &hub, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, cfg, null, null);
     defer agent.deinit();
     agent.provider_client.stream_fn = Mock.stream;
     agent.provider_client.stream_ctx = &mock;
@@ -762,7 +806,94 @@ test "runTurn replays tool results through the provider seam and rolls back a ca
     try std.testing.expectEqualSlices(hooks.Event, &.{ .pre_turn, .pre_tool, .post_tool, .post_turn, .pre_turn }, mock.events.items);
 }
 
-test "a later turn opens a fresh connection after the provider closes its idle socket" {
+test "overlapping turns sharing plugins dispatch peer tools to their own bus" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Gate = struct {
+        io: Io,
+        entered: Io.Event = .unset,
+        resume_turn: Io.Event = .unset,
+    };
+    const Mock = struct {
+        expected_peer: []const u8,
+        gate: ?*Gate = null,
+
+        fn stream(ctx: ?*anyopaque, allocator: std.mem.Allocator, _: types.ProviderConfig, messages: []const types.Message, _: []const types.ToolDef, _: provider.StreamCallbacks) !provider.CompletionResult {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            const last = messages[messages.len - 1];
+            if (last.role == .user) {
+                if (self.gate) |gate| {
+                    gate.entered.set(gate.io);
+                    try gate.resume_turn.waitTimeout(gate.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+                }
+                const calls = try allocator.alloc(types.ToolCall, 1);
+                errdefer allocator.free(calls);
+                calls[0] = try (types.ToolCall{
+                    .id = @constCast("list-1"),
+                    .name = @constCast("list_agents"),
+                    .arguments = @constCast("{}"),
+                }).clone(allocator);
+                return .{ .content = &.{}, .tool_calls = calls, .usage = .{}, .finish_reason = &.{} };
+            }
+            try std.testing.expectEqual(.tool, last.role);
+            try std.testing.expect(std.mem.indexOf(u8, last.content.?, self.expected_peer) != null);
+            return .{ .content = try allocator.dupe(u8, self.expected_peer), .tool_calls = &.{}, .usage = .{}, .finish_reason = &.{} };
+        }
+
+        fn run(agent: *Agent) !void {
+            const reply = try agent.runTurn("List peers", .{});
+            defer agent.gpa.free(reply);
+            const self: *const @This() = @ptrCast(@alignCast(agent.provider_client.stream_ctx.?));
+            try std.testing.expectEqualStrings(self.expected_peer, reply);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const first_path = try std.fs.path.join(gpa, &.{ root, "first" });
+    defer gpa.free(first_path);
+    const second_path = try std.fs.path.join(gpa, &.{ root, "second" });
+    defer gpa.free(second_path);
+    var first_bus = try ipc.IpcBus.init(gpa, io, first_path);
+    defer first_bus.deinit();
+    var second_bus = try ipc.IpcBus.init(gpa, io, second_path);
+    defer second_bus.deinit();
+    try first_bus.registerPeer("first-peer", "test", .idle);
+    try second_bus.registerPeer("second-peer", "test", .idle);
+
+    var hooks = HookRegistry.init(gpa, io);
+    defer hooks.deinit();
+    var mcp = McpManager.init(gpa, io);
+    defer mcp.deinit();
+    var plugins = PluginManager.init(gpa, io);
+    defer plugins.deinit();
+    try plugins.registerBuiltins();
+    var first = try Agent.init(gpa, io, "first", .{ .bus = &first_bus, .hooks = &hooks, .mcp = &mcp, .plugins = &plugins }, .{}, null, null);
+    defer first.deinit();
+    var second = try Agent.init(gpa, io, "second", .{ .bus = &second_bus, .hooks = &hooks, .mcp = &mcp, .plugins = &plugins }, .{}, null, null);
+    defer second.deinit();
+    var gate: Gate = .{ .io = io };
+    var first_mock: Mock = .{ .expected_peer = "first-peer", .gate = &gate };
+    var second_mock: Mock = .{ .expected_peer = "second-peer" };
+    first.provider_client.stream_fn = Mock.stream;
+    first.provider_client.stream_ctx = &first_mock;
+    second.provider_client.stream_fn = Mock.stream;
+    second.provider_client.stream_ctx = &second_mock;
+
+    var first_turn = try io.concurrent(Mock.run, .{&first});
+    defer first_turn.cancel(io) catch {};
+    defer gate.resume_turn.set(io);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try Mock.run(&second);
+    // A call with no peer context must not inherit the still-active first turn.
+    try std.testing.expect((try plugins.tryCallTool("list_agents", "{}", .{})) == null);
+    gate.resume_turn.set(io);
+    try first_turn.await(io);
+}
+
+test "an agent without an IPC bus opens a fresh connection after the provider closes its idle socket" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const Fixture = struct {
@@ -790,10 +921,6 @@ test "a later turn opens a fresh connection after the provider closes its idle s
     defer listener.deinit(io);
     const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
     defer gpa.free(url);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const bus = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path});
-    defer gpa.free(bus);
     var hooks = @import("hooks.zig").HookRegistry.init(gpa, io);
     defer hooks.deinit();
     var mcp = @import("mcp.zig").McpManager.init(gpa, io);
@@ -801,9 +928,7 @@ test "a later turn opens a fresh connection after the provider closes its idle s
     var plugins = @import("plugins.zig").PluginManager.init(gpa, io);
     defer plugins.deinit();
     const config: types.ProviderConfig = .{ .preset = .custom, .base_url = url, .api_key = "fake-turn-key" };
-    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", config, &hooks, &mcp, &plugins);
-    defer hub.deinit();
-    var agent = try Agent.init(gpa, io, "main", &hub, config, null, null);
+    var agent = try Agent.init(gpa, io, "main", .{ .hooks = &hooks, .mcp = &mcp, .plugins = &plugins }, config, null, null);
     defer agent.deinit();
     var flag: std.atomic.Value(bool) = .init(false);
     var watchdog = try io.concurrent(Fixture.deadline, .{ io, &flag });
@@ -837,11 +962,7 @@ test "runTurnWithImages does not double-free or leave dangling image on failed t
         .base_url = "http://127.0.0.1:1/v1",
         .model = "test-model",
     };
-    const bus_dir = "/tmp/badger-agent-test-bus";
-    var hub = try hub_mod.AgentHub.init(gpa, io, bus_dir, "badger", cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
-    defer hub.deinit();
-
-    var agent = try Agent.init(gpa, io, "main", &hub, cfg, null, null);
+    var agent = try Agent.init(gpa, io, "main", .{ .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, cfg, null, null);
     defer agent.deinit();
 
     var img = [_]types.ImageAttachment{.{

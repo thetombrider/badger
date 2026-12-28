@@ -3,7 +3,9 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const types = @import("types.zig");
 const agent_mod = @import("agent.zig");
-const hub_mod = @import("hub.zig");
+const ipc = @import("ipc_bus.zig");
+const PeerLauncher = @import("peer_launcher.zig").PeerLauncher;
+const PluginManager = @import("plugins.zig").PluginManager;
 const md = @import("markdown.zig");
 const session = @import("session.zig");
 const hooks = @import("hooks.zig");
@@ -17,7 +19,11 @@ pub const CliContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
     agent: *agent_mod.Agent,
-    hub: *hub_mod.AgentHub,
+    hub: *ipc.IpcBus,
+    launcher: *PeerLauncher,
+    hook_reg: *hooks.HookRegistry,
+    mcp_mgr: *mcp.McpManager,
+    plugin_mgr: *PluginManager,
     env: ?*const std.process.Environ.Map = null,
     owned_cfg_strings: std.ArrayList([]u8) = .empty,
     workspace_files: std.ArrayList([]u8) = .empty,
@@ -67,10 +73,12 @@ pub const CliContext = struct {
         gpa: std.mem.Allocator,
         io: Io,
         agent: *agent_mod.Agent,
-        hub: *hub_mod.AgentHub,
+        hub: *ipc.IpcBus,
+        launcher: *PeerLauncher,
         is_tty: bool,
         json_mode: bool,
     ) CliContext {
+        std.debug.assert(agent.deps.bus == hub and agent.deps.launcher == launcher);
         var renderer = md.StreamRenderer.init(gpa, is_tty and !json_mode);
         renderer.get_terminal_cols = stdoutCols;
         return .{
@@ -78,6 +86,10 @@ pub const CliContext = struct {
             .io = io,
             .agent = agent,
             .hub = hub,
+            .launcher = launcher,
+            .hook_reg = agent.deps.hooks,
+            .mcp_mgr = agent.deps.mcp,
+            .plugin_mgr = agent.deps.plugins,
             .is_tty = is_tty,
             .approval_policy = approvals.ApprovalPolicy.init(gpa),
             .json_mode = json_mode,
@@ -776,7 +788,7 @@ test "main sees the room while peers see their own messages and broadcasts" {
     try std.testing.expect(!showRoomMessage("worker", "you", "main"));
 }
 
-fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
+fn onBusEvent(ctx_ptr: ?*anyopaque, ev: ipc.BusEvent) void {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (cli.json_mode) return;
 
@@ -882,7 +894,7 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     cli.flushMarkdownLocked();
     cli.out_mutex.unlock(cli.io);
 
-    cli.hub.shutdownChildren();
+    cli.launcher.shutdownChildren(cli.hub);
     // Join after the final scan so no watcher can append traces while we serialize them.
     cli.hub.stopEventWatcher();
 
@@ -966,7 +978,7 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
 
 fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
     var next = config.discoverSkills(cli.gpa, cli.io, home_dir) catch return;
-    cli.hub.plugin_mgr.appendEnabledSkills(&next) catch {};
+    cli.plugin_mgr.appendEnabledSkills(&next) catch {};
     for (cli.skills.items) |*sk| sk.deinit(cli.gpa);
     cli.skills.deinit(cli.gpa);
     cli.skills = next;
@@ -993,7 +1005,7 @@ fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
 
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     if (cli.is_tty and !cli.json_mode) {
-        cli.hub.plugin_mgr.ui_host.setBackend(.{
+        cli.plugin_mgr.ui_host.setBackend(.{
             .ctx = cli,
             .has_ui = true,
             .confirm_fn = uiConfirmTty,
@@ -1003,16 +1015,16 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
             .custom_fn = uiCustomCardTty,
         });
     } else if (!cli.json_mode) {
-        cli.hub.plugin_mgr.ui_host.setBackend(.{
+        cli.plugin_mgr.ui_host.setBackend(.{
             .ctx = cli,
             .has_ui = false,
             .notify_fn = uiNotify,
         });
     }
-    defer cli.hub.plugin_mgr.ui_host.setBackend(.{});
+    defer cli.plugin_mgr.ui_host.setBackend(.{});
 
     if (cli.is_tty) {
-        try cli.hub.hook_reg.addNative(.{
+        try cli.hook_reg.addNative(.{
             .event = .pre_tool,
             .source = "approvals",
             .ctx = cli,
@@ -1030,7 +1042,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     try cli.hub.startEventWatcher(cli.agent.name, cli, onBusEvent);
     defer {
         cli.hub.stopEventWatcher();
-        cli.hub.shutdownChildren();
+        cli.launcher.shutdownChildren(cli.hub);
     }
 
     // Minimal fx.sh-style full-width header directly in native scrollback
@@ -1117,13 +1129,13 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                     const body = if (sp) |idx| std.mem.trim(u8, trimmed[idx + 1 ..], " \t") else "";
                     if (body.len > 0) {
                         if (std.mem.eql(u8, mention, "all")) {
-                            _ = cli.hub.sendMessage("you", "*", body) catch 0;
+                            _ = cli.agent.sendPeerMessage("you", "*", body) catch 0;
                             cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                             try executeInteractiveTurn(cli, body);
                             continue;
                         }
                         if (!std.mem.eql(u8, mention, cli.agent.name)) {
-                            const delivered = cli.hub.sendMessage("you", mention, body) catch 0;
+                            const delivered = cli.agent.sendPeerMessage("you", mention, body) catch 0;
                             if (delivered > 0) {
                                 cli.clearPendingImages();
                                 cli.printStdout("  {s}→ routed to @{s}{s}\n\n", .{ md.FG_DIM, mention, md.RESET });
@@ -1270,17 +1282,11 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
     defer cli.gpa.free(bus);
     var provider = agent.provider_config;
     provider.session_id = owned_sid;
-    var next = try hub_mod.AgentHub.init(cli.gpa, cli.io, bus, hub.self_exe, provider, hub.hook_reg, hub.mcp_mgr, hub.plugin_mgr);
+    var next = try ipc.IpcBus.init(cli.gpa, cli.io, bus);
     // A failed switch must not signal shutdown on the target bus.
     next.owns_bus = false;
     errdefer next.deinit();
     try next.setSession(sid, null);
-    next.provider_config.session_id = next.session_id;
-    if (hub.cwd.len > 0) try next.setCwd(hub.cwd);
-    next.spawn_mode = hub.spawn_mode;
-    next.environ = hub.environ;
-    next.cli_key = hub.cli_key;
-    next.max_peers = hub.max_peers;
     const was_shutdown = resuming and next.isShutdownSignaled();
     if (resuming) {
         var peers = try next.listPeers();
@@ -1289,7 +1295,7 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
             peers.deinit(cli.gpa);
         }
         for (peers.items) |peer| {
-            if ((peer.status != .done or peer.restartable) and hub_mod.isPidAlive(peer.pid)) {
+            if ((peer.status != .done or peer.restartable) and ipc.isPidAlive(peer.pid)) {
                 return error.SessionActive;
             }
         }
@@ -1303,9 +1309,10 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
     // watcher before replacing the hub it reads from.
     const watching = hub.watcher_thread != null;
     hub.stopEventWatcher();
-    var end = hub.hook_reg.dispatch(.{ .event = .session_end, .agent_name = agent.name }) catch hooks.Decision{};
+    var end = cli.hook_reg.dispatch(.{ .event = .session_end, .agent_name = agent.name }) catch hooks.Decision{};
     end.deinit(cli.gpa);
     hub.setPeerStatus(agent.name, provider.model, .done);
+    cli.launcher.shutdownChildren(hub);
     hub.deinit();
     next.owns_bus = true;
     hub.* = next;
@@ -1319,7 +1326,7 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
     agent.usage = .{};
     cli.peer_completed = false;
 
-    var start = hub.hook_reg.dispatch(.{ .event = .session_start, .agent_name = agent.name }) catch hooks.Decision{};
+    var start = cli.hook_reg.dispatch(.{ .event = .session_start, .agent_name = agent.name }) catch hooks.Decision{};
     start.deinit(cli.gpa);
     if (watching) hub.startEventWatcher(agent.name, cli, onBusEvent) catch |err| {
         cli.printStderr("  Could not restart the peer event watcher: {s}.\n", .{@errorName(err)});
@@ -1605,7 +1612,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             return true;
         };
         defer cli.gpa.free(args_json);
-        const expanded = cli.hub.mcp_mgr.getPromptByServerName(srv_name, prompt_name, args_json) catch |err| {
+        const expanded = cli.mcp_mgr.getPromptByServerName(srv_name, prompt_name, args_json) catch |err| {
             cli.printStdout("  {s}MCP prompt /mcp:{s}:{s} failed: {s}{s}\n\n", .{ md.FG_RED, srv_name, prompt_name, @errorName(err), md.RESET });
             return true;
         };
@@ -1639,7 +1646,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
                     return true;
                 };
                 const enable = std.ascii.eqlIgnoreCase(sub, "enable");
-                if (cli.hub.plugin_mgr.togglePlugin(target_name, enable, cli.hub.hook_reg, cli.hub.mcp_mgr) catch false) {
+                if (cli.plugin_mgr.togglePlugin(target_name, enable, cli.hook_reg, cli.mcp_mgr) catch false) {
                     const home = if (cli.env) |e| e.get("HOME") else null;
                     refreshCliSkills(cli, home);
                     cli.printStdout("  {s}Plugin '{s}' {s}.{s}\n\n", .{
@@ -1656,26 +1663,26 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         cli.printStdout(
             "  {s}Plugins:{s} {d}  {s}·{s}  {s}Tools:{s} {d}  {s}·{s}  {s}Commands:{s} {d}  {s}·{s}  {s}Hooks:{s} {d}  {s}·{s}  {s}MCP:{s} {d} ({d} tools)\n",
             .{
-                md.FG_SECONDARY,                       md.RESET,                           cli.hub.plugin_mgr.plugins.items.len,
-                md.FG_DIM,                             md.RESET,                           md.FG_SECONDARY,
-                md.RESET,                              cli.hub.plugin_mgr.tools.items.len, md.FG_DIM,
-                md.RESET,                              md.FG_SECONDARY,                    md.RESET,
-                cli.hub.plugin_mgr.commands.items.len, md.FG_DIM,                          md.RESET,
-                md.FG_SECONDARY,                       md.RESET,                           cli.hub.hook_reg.totalExternalHooks(),
-                md.FG_DIM,                             md.RESET,                           md.FG_SECONDARY,
-                md.RESET,                              cli.hub.mcp_mgr.servers.items.len,  cli.hub.mcp_mgr.tools.items.len,
+                md.FG_SECONDARY,                   md.RESET,                       cli.plugin_mgr.plugins.items.len,
+                md.FG_DIM,                         md.RESET,                       md.FG_SECONDARY,
+                md.RESET,                          cli.plugin_mgr.tools.items.len, md.FG_DIM,
+                md.RESET,                          md.FG_SECONDARY,                md.RESET,
+                cli.plugin_mgr.commands.items.len, md.FG_DIM,                      md.RESET,
+                md.FG_SECONDARY,                   md.RESET,                       cli.hook_reg.totalExternalHooks(),
+                md.FG_DIM,                         md.RESET,                       md.FG_SECONDARY,
+                md.RESET,                          cli.mcp_mgr.servers.items.len,  cli.mcp_mgr.tools.items.len,
             },
         );
-        for (cli.hub.plugin_mgr.plugins.items) |p| {
+        for (cli.plugin_mgr.plugins.items) |p| {
             const st_col = if (p.enabled) md.FG_GREEN else md.FG_DIM;
             const st_lbl = if (p.enabled) "on" else "off";
             cli.printStdout("    {s}[{s}]{s} {s}{s}{s} {s}({s} v{s}) — {s}{s}\n", .{
                 st_col, st_lbl, md.RESET, md.FG_HEADING, p.name, md.RESET, md.FG_DIM, p.kind.asString(), p.version, p.description, md.RESET,
             });
         }
-        if (cli.hub.plugin_mgr.commands.items.len > 0) {
+        if (cli.plugin_mgr.commands.items.len > 0) {
             cli.printStdout("  {s}Plugin commands:{s}", .{ md.FG_DIM, md.RESET });
-            for (cli.hub.plugin_mgr.commands.items) |pc| {
+            for (cli.plugin_mgr.commands.items) |pc| {
                 cli.printStdout(" {s}{s}{s}", .{ md.FG_LINK, pc.name, md.RESET });
             }
             cli.writeStdout("\n");
@@ -1688,7 +1695,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         const home = if (cli.env) |e| e.get("HOME") else null;
         var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
         defer user_cfg.deinit(cli.gpa);
-        cli.hub.plugin_mgr.reload(cli.hub.hook_reg, cli.hub.mcp_mgr, &user_cfg, home) catch |err| {
+        cli.plugin_mgr.reload(cli.hook_reg, cli.mcp_mgr, &user_cfg, home) catch |err| {
             cli.printStdout("  {s}Reload failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
             return true;
         };
@@ -1697,9 +1704,9 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             md.FG_GREEN,
             md.RESET,
             md.FG_DIM,
-            cli.hub.plugin_mgr.plugins.items.len,
-            cli.hub.plugin_mgr.tools.items.len,
-            cli.hub.plugin_mgr.commands.items.len,
+            cli.plugin_mgr.plugins.items.len,
+            cli.plugin_mgr.tools.items.len,
+            cli.plugin_mgr.commands.items.len,
             cli.skills.items.len,
             md.RESET,
         });
@@ -1793,7 +1800,7 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     // Dispatch plugin-registered slash commands
     const rest_args = std.mem.trim(u8, it.rest(), " \t");
-    if (try cli.hub.plugin_mgr.tryRunCommand(head, rest_args)) |res_val| {
+    if (try cli.plugin_mgr.tryRunCommand(head, rest_args)) |res_val| {
         var res = res_val;
         defer res.deinit(cli.gpa);
         if (res.output) |out| {
@@ -2673,7 +2680,7 @@ fn printHeader(cli: *CliContext) void {
 
 // Refresh between inputs so git is not invoked on every composer redraw.
 fn refreshGitBranch(cli: *CliContext) void {
-    const branch = readGitBranch(cli.gpa, cli.io, cli.hub.cwd);
+    const branch = readGitBranch(cli.gpa, cli.io, cli.launcher.cwd);
     cli.out_mutex.lockUncancelable(cli.io);
     defer cli.out_mutex.unlock(cli.io);
     if (cli.git_branch) |old| cli.gpa.free(old);
@@ -2743,7 +2750,7 @@ fn renderInlinePromptAtSizeLocked(cli: *CliContext, text: []const u8, cursor: us
         }
     } else |_| {}
 
-    const plugin_status = cli.hub.plugin_mgr.ui_host.formatStatusesAlloc(cli.gpa) catch null;
+    const plugin_status = cli.plugin_mgr.ui_host.formatStatusesAlloc(cli.gpa) catch null;
     defer if (plugin_status) |ps| cli.gpa.free(ps);
 
     const footer_base = if (cli.working_input) blk: {
@@ -2804,7 +2811,7 @@ fn renderInlinePromptAtSizeLocked(cli: *CliContext, text: []const u8, cursor: us
 
     // Persistent plugin widgets (Tier 1) rendered above the composer when no autocomplete menu is open
     if (menu.items.items.len == 0) {
-        if (cli.hub.plugin_mgr.ui_host.snapshotWidgetLines(cli.gpa)) |wlines| {
+        if (cli.plugin_mgr.ui_host.snapshotWidgetLines(cli.gpa)) |wlines| {
             defer {
                 for (wlines) |l| cli.gpa.free(l);
                 if (wlines.len > 0) cli.gpa.free(wlines);
@@ -3155,13 +3162,13 @@ test "approval details keep the full command, escape controls, and page at UTF-8
 fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
     const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
     if (!cli.is_tty or cli.json_mode) return .{ .allow = true };
-    if (!cli.hub.plugin_mgr.isPluginEnabled("approvals") and !payload.ask_requested) return .{ .allow = true };
+    if (!cli.plugin_mgr.isPluginEnabled("approvals") and !payload.ask_requested) return .{ .allow = true };
 
     const tool_name = payload.tool_name orelse return .{ .allow = true };
     // Keep cli.approvals_enabled in sync if toggled directly
     if (!cli.approvals_enabled and !payload.ask_requested) return .{ .allow = true };
 
-    const cwd = if (cli.hub.cwd.len > 0) cli.hub.cwd else "";
+    const cwd = if (cli.launcher.cwd.len > 0) cli.launcher.cwd else "";
     var eval = cli.approval_policy.evaluateWithIo(cli.io, tool_name, payload.tool_args, cwd, payload.ask_requested) catch {
         return .{ .allow = true };
     };
@@ -3493,7 +3500,7 @@ fn matchingSlashCommands(text: []const u8, dismissed: bool, out_buf: *[SLASH_COM
 
 fn persistPwdApprovals(cli: *CliContext, upd: config.PwdApprovalUpdate) bool {
     const home = if (cli.env) |e| e.get("HOME") else null;
-    config.updatePwdApprovals(cli.gpa, cli.io, home, cli.hub.cwd, upd) catch |err| {
+    config.updatePwdApprovals(cli.gpa, cli.io, home, cli.launcher.cwd, upd) catch |err| {
         if (!cli.json_mode) {
             cli.printStdout("  {s}warning: could not save ~/.badger/approvals.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
         }
@@ -3523,7 +3530,6 @@ fn applyModelHotSwap(cli: *CliContext, new_model: []const u8) !void {
         cli.agent.provider_config.api = user_cfg.deploymentApi(.azure_foundry, dup);
     }
     cli.agent.provider_config.model = dup;
-    cli.hub.provider_config = cli.agent.provider_config;
     cli.hub.setPeerStatus(cli.agent.name, dup, .idle);
     persistGlobalSettings(cli);
     cli.printStdout("  {s}Model hot-swapped to{s} {s}{s}{s} {s}({s}){s}\n\n", .{
@@ -3593,7 +3599,6 @@ fn applyProviderHotSwap(
         cli.agent.provider_config.api_version = null;
     }
 
-    cli.hub.provider_config = cli.agent.provider_config;
     cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
     persistGlobalSettings(cli);
 
@@ -3826,8 +3831,8 @@ fn connectMcpServer(
         break :blk cfg;
     };
 
-    _ = cli.hub.mcp_mgr.removeServerByName(name);
-    cli.hub.mcp_mgr.addAndConnect(srv_cfg) catch |err| {
+    _ = cli.mcp_mgr.removeServerByName(name);
+    cli.mcp_mgr.addAndConnect(srv_cfg) catch |err| {
         cli.printStdout("  {s}Failed to connect MCP server '{s}': {s}{s}\n\n", .{ md.FG_RED, name, @errorName(err), md.RESET });
         return;
     };
@@ -3858,7 +3863,7 @@ fn connectMcpServer(
 }
 
 fn removeMcpServer(cli: *CliContext, name: []const u8, scope: McpScope) !void {
-    const disconnected = cli.hub.mcp_mgr.removeServerByName(name);
+    const disconnected = cli.mcp_mgr.removeServerByName(name);
     var removed_from_cfg = false;
     if (scope != .session) {
         const path = try mcpConfigPath(cli, scope);
@@ -3873,19 +3878,19 @@ fn removeMcpServer(cli: *CliContext, name: []const u8, scope: McpScope) !void {
 }
 
 fn printMcpServers(cli: *CliContext) void {
-    if (cli.hub.mcp_mgr.servers.items.len == 0) {
+    if (cli.mcp_mgr.servers.items.len == 0) {
         cli.printStdout("  {s}(no MCP servers connected){s}\n\n", .{ md.FG_DIM, md.RESET });
         return;
     }
-    cli.printStdout("  {s}MCP Servers ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.servers.items.len, md.RESET });
-    for (cli.hub.mcp_mgr.servers.items) |srv| {
+    cli.printStdout("  {s}MCP Servers ({d}):{s}\n", .{ md.FG_SECONDARY, cli.mcp_mgr.servers.items.len, md.RESET });
+    for (cli.mcp_mgr.servers.items) |srv| {
         cli.printStdout("    {s}{s}{s} {s}({s}){s}\n", .{
             md.FG_LINK, srv.config.name, md.RESET, md.FG_DIM, @tagName(srv.config.transport), md.RESET,
         });
     }
-    if (cli.hub.mcp_mgr.tools.items.len > 0) {
-        cli.printStdout("  {s}Tools ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.tools.items.len, md.RESET });
-        for (cli.hub.mcp_mgr.tools.items) |t| {
+    if (cli.mcp_mgr.tools.items.len > 0) {
+        cli.printStdout("  {s}Tools ({d}):{s}\n", .{ md.FG_SECONDARY, cli.mcp_mgr.tools.items.len, md.RESET });
+        for (cli.mcp_mgr.tools.items) |t| {
             const tn = sanitizeTerminalAlloc(cli.gpa, t.exposed_name) catch continue;
             defer cli.gpa.free(tn);
             const td = sanitizeTerminalAlloc(cli.gpa, t.description) catch continue;
@@ -3893,9 +3898,9 @@ fn printMcpServers(cli: *CliContext) void {
             cli.printStdout("    {s}{s}{s} {s}— {s}{s}\n", .{ md.FG_HEADING, tn, md.RESET, md.FG_DIM, td, md.RESET });
         }
     }
-    if (cli.hub.mcp_mgr.resources.items.len > 0) {
-        cli.printStdout("  {s}Resources ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.resources.items.len, md.RESET });
-        for (cli.hub.mcp_mgr.resources.items) |r| {
+    if (cli.mcp_mgr.resources.items.len > 0) {
+        cli.printStdout("  {s}Resources ({d}):{s}\n", .{ md.FG_SECONDARY, cli.mcp_mgr.resources.items.len, md.RESET });
+        for (cli.mcp_mgr.resources.items) |r| {
             const rs = sanitizeTerminalAlloc(cli.gpa, r.server_name) catch continue;
             defer cli.gpa.free(rs);
             const ru = sanitizeTerminalAlloc(cli.gpa, r.uri) catch continue;
@@ -3907,9 +3912,9 @@ fn printMcpServers(cli: *CliContext) void {
             });
         }
     }
-    if (cli.hub.mcp_mgr.prompts.items.len > 0) {
-        cli.printStdout("  {s}Prompts ({d}):{s}\n", .{ md.FG_SECONDARY, cli.hub.mcp_mgr.prompts.items.len, md.RESET });
-        for (cli.hub.mcp_mgr.prompts.items) |p| {
+    if (cli.mcp_mgr.prompts.items.len > 0) {
+        cli.printStdout("  {s}Prompts ({d}):{s}\n", .{ md.FG_SECONDARY, cli.mcp_mgr.prompts.items.len, md.RESET });
+        for (cli.mcp_mgr.prompts.items) |p| {
             const ps = sanitizeTerminalAlloc(cli.gpa, p.server_name) catch continue;
             defer cli.gpa.free(ps);
             const pn = sanitizeTerminalAlloc(cli.gpa, p.name) catch continue;
@@ -3960,7 +3965,7 @@ fn runMcpAddWizard(cli: *CliContext) !void {
     const raw_name = promptMcpField(cli, "MCP — server name", "e.g. my-server", false, "Letters, digits, hyphen or underscore · Esc to cancel") orelse return;
     defer cli.gpa.free(raw_name);
     const name = std.mem.trim(u8, raw_name, " ");
-    for (cli.hub.mcp_mgr.servers.items) |server| {
+    for (cli.mcp_mgr.servers.items) |server| {
         if (std.mem.eql(u8, server.config.name, name)) {
             cli.printStdout("  A server with that name is already connected.\n\n", .{});
             return;
@@ -4025,7 +4030,7 @@ fn runMcpAddWizard(cli: *CliContext) !void {
 }
 
 fn runMcpDisconnectPicker(cli: *CliContext) !void {
-    const servers = cli.hub.mcp_mgr.servers.items;
+    const servers = cli.mcp_mgr.servers.items;
     if (servers.len == 0) {
         printMcpServers(cli);
         return;
@@ -4438,7 +4443,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
             cli.agent.provider_config.api_version = null;
-            cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             const backend = auth.saveApiKey(cli.gpa, cli.io, home, "openrouter", key_dup) catch .auth_file;
@@ -4484,7 +4488,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
             cli.agent.provider_config.api_version = null;
-            cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             const backend = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch .auth_file;
@@ -4604,7 +4607,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_version = ver_dup;
             cli.agent.provider_config.api_key = key_dup;
-            cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             var key_saved_label: ?[]const u8 = null;
@@ -4671,7 +4673,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = "";
             cli.agent.provider_config.api_version = null;
-            cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             config.saveProviderConfig(cli.gpa, cli.io, home, .ollama, .{
@@ -4766,7 +4767,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
             cli.agent.provider_config.api_version = null;
-            cli.hub.provider_config = cli.agent.provider_config;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             var key_saved_label: ?[]const u8 = null;
@@ -4894,16 +4894,18 @@ test "session switching restores saved history and preserves the active session 
         .model = "test-model",
         .session_id = sid,
     };
-    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
+    var hub = try ipc.IpcBus.init(gpa, io, bus);
     defer hub.deinit();
     try hub.setSession(sid, null);
     try hub.registerPeer("main", provider.model, .idle);
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("saved question") });
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .assistant, .content = @constCast("saved reply") });
 
-    var agent = try agent_mod.Agent.init(gpa, io, "main", &hub, provider, "test system prompt", sid);
+    var launcher: PeerLauncher = .{ .gpa = gpa, .io = io, .self_exe = "badger" };
+    defer launcher.shutdownChildren(&hub);
+    var agent = try agent_mod.Agent.init(gpa, io, "main", .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider, "test system prompt", sid);
     defer agent.deinit();
-    var cli = CliContext.init(gpa, io, &agent, &hub, false, false);
+    var cli = CliContext.init(gpa, io, &agent, &hub, &launcher, false, false);
     defer cli.deinit();
     try hub.startEventWatcher(agent.name, &cli, onBusEvent);
     defer hub.stopEventWatcher();
@@ -4923,7 +4925,6 @@ test "session switching restores saved history and preserves the active session 
     try resumeSession(&cli, sid);
     try std.testing.expectEqualStrings(sid, hub.session_id);
     try std.testing.expectEqualStrings(sid, agent.session_id.?);
-    try std.testing.expectEqualStrings(sid, hub.provider_config.session_id.?);
     try std.testing.expectEqualStrings(sid, agent.provider_config.session_id.?);
     try std.testing.expectEqualStrings(bus, hub.bus_dir);
     try std.testing.expect(!hub.isShutdownSignaled());
@@ -4933,7 +4934,7 @@ test "session switching restores saved history and preserves the active session 
     try std.testing.expectEqualStrings("saved question", agent.messages.items[1].content.?);
     try std.testing.expectEqualStrings("saved reply", agent.messages.items[2].content.?);
 
-    var other = try hub_mod.AgentHub.init(gpa, io, new_bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
+    var other = try ipc.IpcBus.init(gpa, io, new_bus);
     other.owns_bus = false;
     defer other.deinit();
     try other.clearShutdown();
@@ -4978,15 +4979,17 @@ test "resuming a session restores its persisted custom room root" {
         .model = "test-model",
         .session_id = sid,
     };
-    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
+    var hub = try ipc.IpcBus.init(gpa, io, bus);
     defer hub.deinit();
     try hub.setSession(sid, custom_root);
     try hub.registerPeer("main", provider.model, .idle);
     hub.appendRoomMessage("main", "you", "before resume");
 
-    var agent = try agent_mod.Agent.init(gpa, io, "main", &hub, provider, "test system prompt", sid);
+    var launcher: PeerLauncher = .{ .gpa = gpa, .io = io, .self_exe = "badger" };
+    defer launcher.shutdownChildren(&hub);
+    var agent = try agent_mod.Agent.init(gpa, io, "main", .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider, "test system prompt", sid);
     defer agent.deinit();
-    var cli = CliContext.init(gpa, io, &agent, &hub, false, false);
+    var cli = CliContext.init(gpa, io, &agent, &hub, &launcher, false, false);
     defer cli.deinit();
 
     try startNewSession(&cli);
@@ -5112,8 +5115,8 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
                 .insert_text = cmd.name,
             }) catch break;
         }
-        for (cli.hub.plugin_mgr.commands.items) |pc| {
-            if (!cli.hub.plugin_mgr.isPluginEnabled(pc.plugin_name)) continue;
+        for (cli.plugin_mgr.commands.items) |pc| {
+            if (!cli.plugin_mgr.isPluginEnabled(pc.plugin_name)) continue;
             if (pc.name.len >= text.len and std.ascii.eqlIgnoreCase(pc.name[0..text.len], text)) {
                 menu.items.append(cli.gpa, .{
                     .label = pc.name,
@@ -5122,7 +5125,7 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
                 }) catch break;
             }
         }
-        for (cli.hub.mcp_mgr.prompts.items) |mp| {
+        for (cli.mcp_mgr.prompts.items) |mp| {
             const full = std.fmt.allocPrint(cli.gpa, "/mcp:{s}:{s}", .{ mp.server_name, mp.name }) catch continue;
             if (full.len >= text.len and std.ascii.eqlIgnoreCase(full[0..text.len], text)) {
                 const ins = std.fmt.allocPrint(cli.gpa, "{s} ", .{full}) catch {
@@ -5172,7 +5175,7 @@ fn buildComposerMenu(cli: *CliContext, text: []const u8, cursor: usize, dismisse
         menu.title = "Files & MCP Resources (@)";
         menu.token_start = tok_start;
         menu.token_end = tok_end;
-        for (cli.hub.mcp_mgr.resources.items) |mr| {
+        for (cli.mcp_mgr.resources.items) |mr| {
             if (menu.items.items.len >= 32) break;
             const ref = std.fmt.allocPrint(cli.gpa, "mcp:{s}:{s}", .{ mr.server_name, mr.uri }) catch continue;
             if (!containsIgnoreCase(ref, query) and !containsIgnoreCase(mr.name, query)) {
@@ -5328,7 +5331,7 @@ fn buildMcpPromptArgsJson(cli: *CliContext, server_name: []const u8, prompt_name
 
     if (!has_kv) {
         // Map free-form argument text to the first declared prompt argument (if any)
-        for (cli.hub.mcp_mgr.prompts.items) |p| {
+        for (cli.mcp_mgr.prompts.items) |p| {
             if (std.mem.eql(u8, p.server_name, server_name) and std.mem.eql(u8, p.name, prompt_name)) {
                 if (p.arguments.len > 0) {
                     try jw.objectField(p.arguments[0].name);
@@ -5362,7 +5365,7 @@ fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
                 if (std.mem.indexOfScalar(u8, spec, ':')) |sep| {
                     const srv_name = spec[0..sep];
                     const uri = spec[sep + 1 ..];
-                    if (cli.hub.mcp_mgr.readResourceByServerName(srv_name, uri)) |content| {
+                    if (cli.mcp_mgr.readResourceByServerName(srv_name, uri)) |content| {
                         defer cli.gpa.free(content);
                         try aw.writer.print("\n\n<mcp_resource server=\"{s}\" uri=\"{s}\">\n{s}\n</mcp_resource>", .{ srv_name, uri, content });
                         attached_files += 1;
@@ -5544,7 +5547,7 @@ fn submitWorkingInput(cli: *CliContext, line: []u8) void {
             if (target.len > 0 and body.len > 0 and !std.mem.eql(u8, target, cli.agent.name) and
                 !std.mem.eql(u8, target, "all") and !std.mem.eql(u8, target, "*"))
             {
-                const count = cli.hub.sendMessage("you", target, body) catch 0;
+                const count = cli.agent.sendPeerMessage("you", target, body) catch 0;
                 if (count > 0) {
                     cli.out_mutex.lockUncancelable(cli.io);
                     defer cli.out_mutex.unlock(cli.io);

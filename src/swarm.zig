@@ -2,7 +2,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const types = @import("types.zig");
-const hub_mod = @import("hub.zig");
+const ipc = @import("ipc_bus.zig");
+const peer_launcher = @import("peer_launcher.zig");
+const ProviderConfig = @import("types.zig").ProviderConfig;
 const session = @import("session.zig");
 
 pub const ResolvedTarget = struct {
@@ -83,7 +85,7 @@ pub fn resolveTarget(
     return error.NoActiveSession;
 }
 
-pub const isPidAlive = hub_mod.isPidAlive;
+pub const isPidAlive = ipc.isPidAlive;
 
 pub const SpawnOptions = struct {
     name: []const u8,
@@ -99,43 +101,28 @@ pub const SpawnOptions = struct {
 pub fn cmdSpawn(
     gpa: std.mem.Allocator,
     io: Io,
-    hub: *hub_mod.AgentHub,
+    hub: *ipc.IpcBus,
+    launcher: *peer_launcher.PeerLauncher,
+    config: ProviderConfig,
     opts: SpawnOptions,
 ) !void {
-    // Clear any stale shutdown sentinel from a previous stopped run in the same session
-    const shut_path = try std.fmt.allocPrint(gpa, "{s}/shutdown", .{hub.bus_dir});
-    defer gpa.free(shut_path);
-    Io.Dir.cwd().deleteFile(io, shut_path) catch {};
+    // Clear any stale shutdown sentinel from a previous stopped run in the same session.
+    hub.clearShutdown() catch {};
 
-    var wt_info: ?hub_mod.WorktreeInfo = null;
+    const launch: peer_launcher.LaunchOptions = .{
+        .name = opts.name,
+        .spawner = opts.spawner,
+        .task = opts.task orelse "",
+        .system_prompt = opts.system_prompt,
+        .use_worktree = opts.use_worktree,
+        // Preserve the existing CLI behavior: only detached launches forward --skill.
+        .skills = if (opts.pane_mode) &.{} else opts.skills,
+    };
+    var wt_info = if (opts.pane_mode) blk: {
+        try launcher.spawnPeer(hub, config, launch);
+        break :blk null;
+    } else try launcher.spawnDetached(hub, config, launch);
     defer if (wt_info) |*w| w.deinit(gpa);
-
-    if (opts.pane_mode) {
-        // Launch interactive pane/window via existing hub strategy
-        try hub.spawnPeerProcess(
-            opts.spawner,
-            opts.name,
-            opts.task orelse "",
-            hub.provider_config.model,
-            opts.system_prompt,
-            opts.use_worktree,
-        );
-    } else {
-        const base_cwd = if (hub.cwd.len > 0) hub.cwd else ".";
-        if (opts.use_worktree) {
-            wt_info = hub_mod.createPeerWorktree(gpa, io, base_cwd, hub.session_id, opts.name);
-        }
-        if (wt_info) |w| {
-            try hub.setPeerWorktreeMeta(opts.name, hub.provider_config.model, .running, w.path, w.branch);
-        }
-
-        var spec = hub.peerSpawnSpec(opts.name, opts.spawner, opts.task orelse "", hub.provider_config.model);
-        spec.worktree = if (wt_info) |w| w.path else null;
-        spec.system_prompt = opts.system_prompt;
-        spec.skills = opts.skills;
-        // Environment and stored credentials can be resolved by the worker itself.
-        _ = try hub.spawnHeadlessPeer(spec, hub.explicitPeerKey());
-    }
 
     // Wait briefly (up to 1s) for the peer to register its PID in peers/<name>.json
     var peer_pid: i64 = 0;
@@ -185,7 +172,7 @@ pub fn cmdSpawn(
         try jw.objectField("status");
         try jw.write(peer_status);
         try jw.objectField("model");
-        try jw.write(hub.provider_config.model);
+        try jw.write(config.model);
         if (out_wt) |w| {
             try jw.objectField("worktree");
             try jw.write(w);
@@ -218,7 +205,7 @@ pub fn cmdSpawn(
 pub fn cmdSend(
     gpa: std.mem.Allocator,
     io: Io,
-    hub: *hub_mod.AgentHub,
+    hub: *ipc.IpcBus,
     from: []const u8,
     to: []const u8,
     body: []const u8,
@@ -257,7 +244,7 @@ pub fn cmdSend(
 pub fn cmdLs(
     gpa: std.mem.Allocator,
     io: Io,
-    hub: *hub_mod.AgentHub,
+    hub: *ipc.IpcBus,
     json_output: bool,
 ) !void {
     var peers = try hub.listPeers();
@@ -340,7 +327,7 @@ pub const ReadOptions = struct {
 pub fn cmdRead(
     gpa: std.mem.Allocator,
     io: Io,
-    hub: *hub_mod.AgentHub,
+    hub: *ipc.IpcBus,
     opts: ReadOptions,
 ) !void {
     // 1. Direct inbox consumption for `--as <peer>`
@@ -428,7 +415,7 @@ pub const WaitUntil = enum { idle, done };
 pub fn cmdWait(
     gpa: std.mem.Allocator,
     io: Io,
-    hub: *hub_mod.AgentHub,
+    hub: *ipc.IpcBus,
     target: []const u8,
     until: WaitUntil,
     timeout_ms: u32,
@@ -491,7 +478,7 @@ pub fn cmdWait(
 pub fn cmdStop(
     gpa: std.mem.Allocator,
     io: Io,
-    hub: *hub_mod.AgentHub,
+    hub: *ipc.IpcBus,
     target: ?[]const u8,
     clean_worktrees: bool,
     json_output: bool,
@@ -556,11 +543,11 @@ const StopSummary = struct {
     failed_cleanup: usize = 0,
 };
 
-fn stopListedPeers(hub: *hub_mod.AgentHub, peers: []const hub_mod.PeerInfo, target: ?[]const u8, clean_worktrees: bool) !StopSummary {
+fn stopListedPeers(hub: *ipc.IpcBus, peers: []const ipc.PeerInfo, target: ?[]const u8, clean_worktrees: bool) !StopSummary {
     var result: StopSummary = .{};
     for (peers) |p| {
         if (target) |name| if (!std.mem.eql(u8, p.name, name)) continue;
-        const outcome = try hub.stopPeer(p.name, clean_worktrees);
+        const outcome = try peer_launcher.stopPeer(hub, p.name, clean_worktrees);
         if (outcome.signaled) result.stopped += 1;
         switch (outcome.cleanup) {
             .none => {},
@@ -585,18 +572,11 @@ test "named stop handles registration after listing a pending peer" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const badger = @import("root.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const bus = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer gpa.free(bus);
-    var hooks = badger.hooks.HookRegistry.init(gpa, io);
-    defer hooks.deinit();
-    var mcp = badger.mcp.McpManager.init(gpa, io);
-    defer mcp.deinit();
-    var plugins = badger.plugins.PluginManager.init(gpa, io);
-    defer plugins.deinit();
-    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", .{}, &hooks, &mcp, &plugins);
+    var hub = try ipc.IpcBus.init(gpa, io, bus);
     defer hub.deinit();
 
     try tmp.dir.writeFile(io, .{
@@ -624,7 +604,7 @@ test "named stop handles registration after listing a pending peer" {
 }
 
 test "isPidAlive returns true for current process and false for invalid pid" {
-    try std.testing.expect(isPidAlive(hub_mod.currentPid()));
+    try std.testing.expect(isPidAlive(ipc.currentPid()));
     try std.testing.expect(!isPidAlive(0));
     try std.testing.expect(!isPidAlive(-1));
 }
