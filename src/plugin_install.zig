@@ -157,6 +157,7 @@ fn add(ctx: *const Context, opts: Options) !void {
     const a = ctx.arena;
     const scope = opts.scope orelse .global;
     const root = try pluginsRoot(ctx, scope);
+    if (scope == .project) try checkProjectRoot(ctx);
     const source = try resolveSource(ctx, opts.target);
 
     var checkout: ?[]const u8 = null;
@@ -289,6 +290,7 @@ fn remove(ctx: *const Context, opts: Options) !void {
     }
 
     const p = matches.items[0];
+    if (p.scope == .project) try checkProjectRoot(ctx);
     const name = try printable(ctx.arena, p.name);
     if (p.linked) {
         try ctx.err.print("{s}: removes the link {s}. The linked directory is kept.\n", .{ name, p.path });
@@ -528,6 +530,18 @@ fn pluginsRoot(ctx: *const Context, scope: Scope) ![]const u8 {
             if (eql(ctx.project_root, ".")) return ".badger/plugins";
             return std.fmt.allocPrint(ctx.arena, "{s}/.badger/plugins", .{ctx.project_root});
         },
+    }
+}
+
+/// A cloned repository can ship `.badger` as a symlink, so that project commands would change files elsewhere.
+fn checkProjectRoot(ctx: *const Context) !void {
+    const cwd = Io.Dir.cwd();
+    const root = try pluginsRoot(ctx, .project);
+    for ([_][]const u8{ std.fs.path.dirname(root).?, root }) |path| {
+        if (pathKind(ctx, path) != .sym_link) continue;
+        const project = try cwd.realPathFileAlloc(ctx.io, ctx.project_root, ctx.arena);
+        const real: []const u8 = cwd.realPathFileAlloc(ctx.io, path, ctx.arena) catch "";
+        if (!isInside(real, project)) return fail(ctx, "{s} is a link to a directory outside this project", .{path});
     }
 }
 
@@ -843,4 +857,19 @@ test "plugin add installs a git repository at a ref" {
     try expectContains(t.out.written(), "\"version\":\"2\"");
     try std.testing.expectEqual(1, try t.exec(&.{ "add", try std.fmt.allocPrint(a, "{s}#nope", .{url}), "--yes", "--force" }));
     try std.testing.expect(t.exists("home/.badger/plugins/repo/plugin.json"));
+}
+
+test "project commands refuse a plugin directory linked outside the project" {
+    var t: TestEnv = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.write("src/plugin.json", "{\"name\":\"demo\"}");
+    try t.write("outside/plugins/victim/plugin.json", "{\"name\":\"victim\"}");
+    try t.tmp.dir.createDirPath(std.testing.io, "project");
+    try t.tmp.dir.symLink(std.testing.io, "../outside", "project/.badger", .{});
+    try std.testing.expectEqual(1, try t.exec(&.{ "remove", "victim", "--yes" }));
+    try expectContains(t.err.written(), "outside this project");
+    try std.testing.expectEqual(1, try t.exec(&.{ "add", try t.path("src"), "--project", "--yes" }));
+    try std.testing.expect(t.exists("outside/plugins/victim/plugin.json"));
+    try std.testing.expect(!t.exists("outside/plugins/demo"));
 }
