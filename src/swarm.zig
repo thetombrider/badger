@@ -457,7 +457,7 @@ pub fn cmdWait(
             if (!wait_all and !std.mem.eql(u8, p.name, target)) continue;
             matched_any = true;
             // A reserved peer has not started yet; it has not exited.
-            if (p.pending_registration) {
+            if (p.pending_registration != null) {
                 all_ready = false;
                 continue;
             }
@@ -517,6 +517,12 @@ pub fn cmdStop(
 
     for (peers.items) |p| {
         if (!stop_all and !std.mem.eql(u8, p.name, target.?)) continue;
+        if (p.pending_registration) |reservation| {
+            // Revoke startup without signaling a PID or removing a worktree
+            // that an initializing worker may still be using.
+            try hub.cancelPeerStartup(p.name, reservation);
+            continue;
+        }
         if (isPidAlive(p.pid)) {
             terminatePid(p.pid);
             stopped += 1;

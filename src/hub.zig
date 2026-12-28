@@ -49,7 +49,7 @@ pub const PeerInfo = struct {
     model: []u8,
     status: PeerStatus,
     unread: usize,
-    pending_registration: bool = false,
+    pending_registration: ?[]u8 = null,
     restartable: bool = false,
     worktree: ?[]u8 = null,
     branch: ?[]u8 = null,
@@ -57,6 +57,7 @@ pub const PeerInfo = struct {
     pub fn deinit(self: *PeerInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         gpa.free(self.model);
+        if (self.pending_registration) |id| gpa.free(id);
         if (self.worktree) |w| gpa.free(w);
         if (self.branch) |b| gpa.free(b);
     }
@@ -528,6 +529,7 @@ pub const AgentHub = struct {
         worktree: ?[]const u8 = null,
         branch: ?[]const u8 = null,
         reservation: ?[]const u8 = null,
+        startup_pid: i64 = 0,
     };
 
     fn writePeerMeta(self: *AgentHub, name: []const u8, model: []const u8, pid: i64, status: PeerStatus, restartable: bool) !void {
@@ -577,6 +579,10 @@ pub const AgentHub = struct {
         if (opts.reservation) |id| {
             try jw.objectField("reservation");
             try jw.write(id);
+            if (opts.startup_pid != 0) {
+                try jw.objectField("startup_pid");
+                try jw.write(opts.startup_pid);
+            }
         }
         try jw.endObject();
         try writeFileAtomic(self.gpa, self.io, path, aw.written());
@@ -624,36 +630,115 @@ pub const AgentHub = struct {
         if (std.mem.eql(u8, reservation, id)) Io.Dir.cwd().deleteFile(self.io, path) catch {};
     }
 
-    // Detached launchers can report success without leaving a child to watch.
-    // Allow startup longer than the credential relay, but less than the default wait timeout.
+    fn startupPid(obj: std.json.ObjectMap) i64 {
+        const value = obj.get("startup_pid") orelse return 0;
+        return if (value == .integer) value.integer else 0;
+    }
+
+    // A detached launcher can return success without ever starting the worker.
     const peer_startup_timeout_ns = 15 * std.time.ns_per_s;
 
-    fn peerReservationExpired(self: *AgentHub, path: []const u8, now: Io.Timestamp) !bool {
-        // A reservation is written once and replaced at registration. Its mtime
-        // gives callers in other processes (and older buses) the same deadline.
+    fn unclaimedReservationExpired(self: *AgentHub, path: []const u8, now: Io.Timestamp) !bool {
         const stat = try Io.Dir.cwd().statFile(self.io, path, .{});
         return now.nanoseconds - stat.mtime.nanoseconds >= peer_startup_timeout_ns;
     }
 
-    fn failExpiredPeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, now: Io.Timestamp) !bool {
-        if (!try self.peerReservationExpired(path, now)) return false;
+    // The worker holds this lock until registration. The OS releases it on exit,
+    // even if the launcher has not reaped the worker or its PID was reused.
+    fn lockPeerStartup(self: *AgentHub, path: []const u8) !Io.File {
+        const lock_path = try std.fmt.allocPrint(self.gpa, "{s}.startup", .{path});
+        defer self.gpa.free(lock_path);
+        return Io.Dir.cwd().createFile(self.io, lock_path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
+    }
+
+    fn readMatchingReservationLocked(self: *AgentHub, path: []const u8, reservation: []const u8) !std.json.Parsed(std.json.Value) {
+        const parsed = self.readPeerMeta(path) catch |err| switch (err) {
+            error.FileNotFound => return error.PeerStartupUnavailable,
+            else => return err,
+        };
+        errdefer parsed.deinit();
+        if (parsed.value != .object) return error.PeerStartupUnavailable;
+        const id = peerReservation(parsed.value.object) orelse return error.PeerStartupUnavailable;
+        if (!std.mem.eql(u8, reservation, id)) return error.PeerStartupUnavailable;
+        return parsed;
+    }
+
+    pub fn claimPeerStartup(self: *AgentHub, name: []const u8, reservation: []const u8) !Io.File {
+        try validatePeerName(name);
+        const path = try self.peerMetaPath(name);
+        defer self.gpa.free(path);
         const lock = try self.lockPeerMetadata();
         defer lock.close(self.io);
-        const parsed = try self.readPeerMeta(path);
+        const parsed = try self.readMatchingReservationLocked(path, reservation);
         defer parsed.deinit();
-        if (parsed.value != .object) return false;
         const obj = parsed.value.object;
-        const id = peerReservation(obj) orelse return false;
-        if (!std.mem.eql(u8, reservation, id) or !try self.peerReservationExpired(path, now)) return false;
+        if (startupPid(obj) != 0 or self.isShutdownSignaled() or
+            try self.unclaimedReservationExpired(path, Io.Clock.real.now(self.io))) return error.PeerStartupUnavailable;
 
-        // Keep a failed record for named waits and worktree cleanup, but remove
-        // the reservation marker so it no longer blocks waits as pending.
-        const name = getJsonStr(obj, "name") orelse return false;
-        try self.writePeerMetaLocked(path, name, getJsonStr(obj, "model") orelse "", 0, .failed, .{
-            .worktree = getJsonStr(obj, "worktree"),
-            .branch = getJsonStr(obj, "branch"),
-        });
+        const startup_lock = try self.lockPeerStartup(path);
+        errdefer startup_lock.close(self.io);
+        var opts = peerWorktreeOptions(obj);
+        opts.reservation = reservation;
+        opts.startup_pid = currentPid();
+        try self.writePeerMetaLocked(path, name, getJsonStr(obj, "model") orelse "", 0, .running, opts);
+        return startup_lock;
+    }
+
+    pub fn registerClaimedPeer(self: *AgentHub, name: []const u8, model: []const u8, reservation: []const u8) !void {
+        const path = try self.peerMetaPath(name);
+        defer self.gpa.free(path);
+        const lock = try self.lockPeerMetadata();
+        defer lock.close(self.io);
+        const parsed = try self.readMatchingReservationLocked(path, reservation);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (startupPid(obj) != currentPid() or self.isShutdownSignaled()) {
+            return error.PeerStartupUnavailable;
+        }
+        try self.writePeerMetaLocked(path, name, model, currentPid(), .running, peerWorktreeOptions(obj));
+    }
+
+    fn peerWorktreeOptions(obj: std.json.ObjectMap) PeerMetaOptions {
+        return .{ .worktree = getJsonStr(obj, "worktree"), .branch = getJsonStr(obj, "branch") };
+    }
+
+    fn startupAbandoned(self: *AgentHub, path: []const u8, pid: i64, now: Io.Timestamp) !bool {
+        if (pid == 0) return self.unclaimedReservationExpired(path, now);
+        const lock = self.lockPeerStartup(path) catch |err| switch (err) {
+            error.WouldBlock => return false,
+            else => return err,
+        };
+        lock.close(self.io);
         return true;
+    }
+
+    pub fn cancelPeerStartup(self: *AgentHub, name: []const u8, reservation: []const u8) !void {
+        const path = try self.peerMetaPath(name);
+        defer self.gpa.free(path);
+        _ = try self.retirePeerReservation(path, reservation, .done, null);
+    }
+
+    fn retirePeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, status: PeerStatus, abandoned_at: ?Io.Timestamp) !bool {
+        const lock = try self.lockPeerMetadata();
+        defer lock.close(self.io);
+        const parsed = self.readMatchingReservationLocked(path, reservation) catch |err| switch (err) {
+            error.PeerStartupUnavailable => return false,
+            else => return err,
+        };
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        // Recheck under the lock: a worker may have claimed this record since listing it.
+        if (abandoned_at) |now| if (!try self.startupAbandoned(path, startupPid(obj), now)) return false;
+
+        // Keep a terminal record for named waits and worktree cleanup.
+        const name = getJsonStr(obj, "name") orelse return false;
+        try self.writePeerMetaLocked(path, name, getJsonStr(obj, "model") orelse "", 0, status, peerWorktreeOptions(obj));
+        return true;
+    }
+
+    fn failAbandonedPeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, pid: i64, now: Io.Timestamp) !bool {
+        if (pid == 0 and !try self.unclaimedReservationExpired(path, now)) return false;
+        return self.retirePeerReservation(path, reservation, .failed, now);
     }
 
     pub fn peerSpawnSpec(self: *const AgentHub, name: []const u8, spawner: []const u8, task: []const u8, model: []const u8) peer_spawn.PeerSpawnSpec {
@@ -696,6 +781,13 @@ pub const AgentHub = struct {
         return if (active.ptr == key.ptr and active.len == key.len) key else null;
     }
 
+    fn validatePeerName(name: []const u8) !void {
+        if (name.len == 0 or name.len > 48) return error.InvalidPeerName;
+        for (name) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidPeerName;
+        }
+    }
+
     pub fn spawnPeerProcess(
         self: *AgentHub,
         spawner_name: []const u8,
@@ -705,12 +797,7 @@ pub const AgentHub = struct {
         system_prompt_override: ?[]const u8,
         use_worktree: bool,
     ) !void {
-        // Validate peer name (safe filename characters)
-        if (peer_name.len == 0 or peer_name.len > 48) return error.InvalidPeerName;
-        for (peer_name) |c| {
-            const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
-            if (!ok) return error.InvalidPeerName;
-        }
+        try validatePeerName(peer_name);
 
         // Check peer count and uniqueness
         var existing = try self.listPeers();
@@ -748,6 +835,7 @@ pub const AgentHub = struct {
         var spec = self.peerSpawnSpec(peer_name, spawner_name, task, model);
         spec.worktree = if (wt_info) |w| w.path else null;
         spec.system_prompt = system_prompt_override;
+        spec.reservation = &reservation;
         const key = self.explicitPeerKey();
 
         var child = if (self.spawn_mode == .headless)
@@ -1070,13 +1158,12 @@ pub const AgentHub = struct {
             const model = getJsonStr(obj, "model") orelse "";
             var status = PeerStatus.fromString(getJsonStr(obj, "status") orelse "idle");
             const pid: i64 = if (obj.get("pid")) |pv| (if (pv == .integer) pv.integer else 0) else 0;
-            var pending_registration = false;
-            if (peerReservation(obj)) |id| {
+            var pending_registration = peerReservation(obj);
+            if (pending_registration) |id| {
                 const now = Io.Clock.real.now(self.io);
-                if (self.failExpiredPeerReservation(fpath, id, now) catch false) {
+                if (self.failAbandonedPeerReservation(fpath, id, startupPid(obj), now) catch false) {
                     status = .failed;
-                } else {
-                    pending_registration = true;
+                    pending_registration = null;
                 }
             }
 
@@ -1089,7 +1176,7 @@ pub const AgentHub = struct {
                 .model = try self.gpa.dupe(u8, model),
                 .status = status,
                 .unread = unread,
-                .pending_registration = pending_registration,
+                .pending_registration = if (pending_registration) |id| try self.gpa.dupe(u8, id) else null,
                 .restartable = if (obj.get("restartable")) |v| v == .bool and v.bool else false,
                 .worktree = if (wt_s) |w| try self.gpa.dupe(u8, w) else null,
                 .branch = if (br_s) |b| try self.gpa.dupe(u8, b) else null,
@@ -1307,12 +1394,19 @@ test "reservation rollback and expiry leave newer launches and registered peers 
     });
     parent.rollbackPeerReservation(path, "older-launch");
     const after_startup: Io.Timestamp = .{ .nanoseconds = Io.Clock.real.now(io).nanoseconds + 2 * AgentHub.peer_startup_timeout_ns };
-    try std.testing.expect(!try parent.failExpiredPeerReservation(path, "older-launch", after_startup));
+    try std.testing.expect(!try parent.failAbandonedPeerReservation(path, "older-launch", 0, after_startup));
+    try std.testing.expectError(error.PeerStartupUnavailable, worker.claimPeerStartup("reviewer", "older-launch"));
     try std.testing.expectEqual(1, try parent.sendMessage("main", "reviewer", "Queued before startup"));
 
-    try worker.registerPeer("reviewer", "test-model", .idle);
+    {
+        const claim = try worker.claimPeerStartup("reviewer", "current-launch");
+        defer claim.close(io);
+        // An observer with an old, unclaimed snapshot must recheck under lock.
+        try std.testing.expect(!try parent.failAbandonedPeerReservation(path, "current-launch", 0, after_startup));
+        try worker.registerClaimedPeer("reviewer", "test-model", "current-launch");
+    }
     parent.rollbackPeerReservation(path, "current-launch");
-    try std.testing.expect(!try parent.failExpiredPeerReservation(path, "current-launch", after_startup));
+    try std.testing.expect(!try parent.failAbandonedPeerReservation(path, "current-launch", 0, after_startup));
 
     var peers = try parent.listPeers();
     defer {
@@ -1322,8 +1416,8 @@ test "reservation rollback and expiry leave newer launches and registered peers 
     try std.testing.expectEqual(1, peers.items.len);
     const peer = peers.items[0];
     try std.testing.expectEqual(currentPid(), peer.pid);
-    try std.testing.expect(!peer.pending_registration);
-    try std.testing.expectEqual(.idle, peer.status);
+    try std.testing.expect(peer.pending_registration == null);
+    try std.testing.expectEqual(.running, peer.status);
     try std.testing.expectEqualStrings("isolated-checkout", peer.worktree.?);
     try std.testing.expectEqualStrings("review-branch", peer.branch.?);
     try std.testing.expectEqual(1, peer.unread);
