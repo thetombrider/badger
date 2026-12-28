@@ -831,8 +831,8 @@ pub fn main(init: std.process.Init) !void {
     hub.cli_key = explicit_key;
     try hub.setSession(session_id, parsed.session_root);
     if (cwd_owned) |c| try hub.setCwd(c);
-    if (parsed.mode == .interactive and hub.owns_bus) {
-        // A saved session may have a shutdown marker from /quit or /new.
+    if (hub.owns_bus) {
+        // Both interactive and ask owners can reopen a stopped session.
         try hub.clearShutdown();
     }
     if (parsed.mode == .interactive and is_tty) {

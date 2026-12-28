@@ -75,11 +75,14 @@ printf '%s\\n' "$@" > worker-argv""")
             self.assertLess(time.monotonic(), deadline, f"Timed out waiting for {path.name}")
             time.sleep(0.01)
 
-    def stop_clean(self):
-        result = subprocess.run(self.command("stop", PEER, "--clean"), cwd=self.repo, env=self.env,
+    def stop_clean(self, *, json_output=True):
+        argv = self.command("stop", PEER, "--clean")
+        if not json_output:
+            argv.pop()
+        result = subprocess.run(argv, cwd=self.repo, env=self.env,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)
+        return json.loads(result.stdout) if json_output else result.stdout
 
     def install_blocking_plugin(self, workspace):
         plugin = workspace / ".badger" / "plugins" / "blocking"
@@ -126,7 +129,10 @@ sys.stdin.read()
                         result = self.stop_clean()
                         self.assertEqual(result["stopped"], 0)
                         self.assertEqual(result["cleaned_worktrees"], 0)
+                        self.assertEqual(result["deferred_worktrees"], 1)
                         self.assertTrue(workspace.is_dir())
+                    self.assertIn("1 worktree cleanup deferred", self.stop_clean(json_output=False))
+                    self.assertTrue(workspace.is_dir())
                     self.assertEqual(self.wait().returncode, 0)
                 release.touch()
                 _, stderr = proc.communicate(timeout=5)
@@ -134,7 +140,9 @@ sys.stdin.read()
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("PeerStartupUnavailable", stderr)
                     self.assertEqual(self.peers()[0]["pid"], 0)
-                    self.assertEqual(self.stop_clean()["cleaned_worktrees"], 1)
+                    result = self.stop_clean()
+                    self.assertEqual(result["cleaned_worktrees"], 1)
+                    self.assertEqual(result["deferred_worktrees"], 0)
                     self.assertFalse(workspace.exists())
                 else:
                     self.assertEqual(proc.returncode, 0, stderr)
@@ -169,6 +177,20 @@ sys.stdin.read()
                                  capture_output=True, text=True, timeout=5)
         self.assertNotEqual(delayed.returncode, 0)
         self.assertIn("PeerStartupUnavailable", delayed.stderr)
+
+    def test_failed_worktree_removal_is_not_counted_as_cleaned(self):
+        self.capture_worker(worktree=True)
+        workspace = Path(self.peers()[0]["worktree"])
+        git = self.repo / "git"
+        git.write_text("#!/bin/sh\nexit 1\n")
+        git.chmod(0o700)
+        result = self.stop_clean()
+        self.assertEqual(result["cleaned_worktrees"], 0)
+        self.assertEqual(result["failed_worktrees"], 1)
+        self.assertTrue(workspace.is_dir())
+        git.unlink()
+        self.assertEqual(self.stop_clean()["cleaned_worktrees"], 1)
+        self.assertFalse(workspace.exists())
 
     def test_expired_reservation_rejects_delayed_worker_before_plugins(self):
         argv = self.capture_worker()

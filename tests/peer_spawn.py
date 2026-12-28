@@ -104,11 +104,12 @@ class PeerSpawnTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"{args!r} failed: {proc.stderr}\n{proc.stdout}")
         return proc.stdout
 
-    def check_peer(self, *args, bus=None):
+    def check_peer(self, *args, bus=None, resume_latest=False):
         target = ["--session", SESSION]
         if bus is not None:
             target += ["--bus", bus]
-        with subprocess.Popen([self.binary, *args, *target, "--json", *self.provider],
+        launch_target = ["--continue"] if resume_latest else target
+        with subprocess.Popen([self.binary, *args, *launch_target, "--json", *self.provider],
                               cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                               start_new_session=True) as proc:
@@ -187,6 +188,17 @@ class PeerSpawnTests(unittest.TestCase):
     def test_ask_spawn_agent(self):
         self.env["AZURE_OPENAI_API_KEY"] = FAKE_KEY
         self.check_peer("ask", ASK_PROMPT)
+
+    def check_ask_reopens_stopped_session(self, *, resume_latest):
+        self.env["AZURE_OPENAI_API_KEY"] = FAKE_KEY
+        self.run_command(self.binary, "stop", "all", "--session", SESSION, "--json")
+        self.check_peer("ask", ASK_PROMPT, resume_latest=resume_latest)
+
+    def test_ask_reopens_named_session(self):
+        self.check_ask_reopens_stopped_session(resume_latest=False)
+
+    def test_ask_continues_stopped_session(self):
+        self.check_ask_reopens_stopped_session(resume_latest=True)
 
 
 def main():

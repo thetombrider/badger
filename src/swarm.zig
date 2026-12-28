@@ -85,11 +85,6 @@ pub fn resolveTarget(
 
 pub const isPidAlive = hub_mod.isPidAlive;
 
-pub fn terminatePid(pid: i64) void {
-    if (pid <= 0 or builtin.os.tag == .windows) return;
-    std.posix.kill(@intCast(pid), std.posix.SIG.TERM) catch {};
-}
-
 pub const SpawnOptions = struct {
     name: []const u8,
     task: ?[]const u8 = null,
@@ -502,9 +497,6 @@ pub fn cmdStop(
     json_output: bool,
 ) !void {
     const stop_all = target == null or std.ascii.eqlIgnoreCase(target.?, "all") or std.mem.eql(u8, target.?, "*");
-    var stopped: usize = 0;
-    var cleaned: usize = 0;
-
     if (stop_all) {
         hub.signalShutdown();
     }
@@ -515,28 +507,8 @@ pub fn cmdStop(
         peers.deinit(gpa);
     }
 
-    for (peers.items) |p| {
-        if (!stop_all and !std.mem.eql(u8, p.name, target.?)) continue;
-        if (p.pending_registration) |reservation| {
-            // Only a matching, unclaimed cancellation can proceed to cleanup.
-            if ((try hub.cancelPeerStartup(p.name, reservation)) != .unclaimed) continue;
-        } else {
-            if (isPidAlive(p.pid)) {
-                terminatePid(p.pid);
-                stopped += 1;
-            }
-            hub.markPeerStopped(p);
-        }
-        if (clean_worktrees) {
-            if (p.worktree) |wt| {
-                // A previously canceled worker can still be unwinding startup.
-                if (p.pid == 0 and try hub.hasActivePeerStartup(p.name)) continue;
-                hub_mod.removePeerWorktree(gpa, io, wt);
-                cleaned += 1;
-            }
-        }
-    }
-
+    const result = try stopListedPeers(hub, peers.items, if (stop_all) null else target, clean_worktrees);
+    const target_name = if (stop_all) "all" else target.?;
     if (json_output) {
         var aw: Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
@@ -545,25 +517,59 @@ pub fn cmdStop(
         try jw.objectField("session_id");
         try jw.write(hub.session_id);
         try jw.objectField("target");
-        try jw.write(if (stop_all) "all" else target.?);
+        try jw.write(target_name);
         try jw.objectField("stopped");
-        try jw.write(stopped);
+        try jw.write(result.stopped);
         if (clean_worktrees) {
             try jw.objectField("cleaned_worktrees");
-            try jw.write(cleaned);
+            try jw.write(result.cleaned);
+            try jw.objectField("deferred_worktrees");
+            try jw.write(result.deferred_cleanup);
+            try jw.objectField("failed_worktrees");
+            try jw.write(result.failed_cleanup);
         }
         try jw.endObject();
         try aw.writer.writeByte('\n');
         Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
     } else {
-        const line = try std.fmt.allocPrint(
-            gpa,
-            "stopped {d} peer process(es) ({s}){s}\n",
-            .{ stopped, if (stop_all) "all" else target.?, if (clean_worktrees) ", worktrees cleaned" else "" },
-        );
-        defer gpa.free(line);
-        Io.File.stdout().writeStreamingAll(io, line) catch {};
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try aw.writer.print("stopped {d} peer process(es) ({s})", .{ result.stopped, target_name });
+        if (clean_worktrees) {
+            try aw.writer.print(", cleaned {d} worktree(s)", .{result.cleaned});
+            if (result.deferred_cleanup > 0) {
+                try aw.writer.print(", {d} worktree cleanup deferred (retry after startup exits)", .{result.deferred_cleanup});
+            }
+            if (result.failed_cleanup > 0) {
+                try aw.writer.print(", {d} worktree cleanup failed", .{result.failed_cleanup});
+            }
+        }
+        try aw.writer.writeByte('\n');
+        Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
     }
+}
+
+const StopSummary = struct {
+    stopped: usize = 0,
+    cleaned: usize = 0,
+    deferred_cleanup: usize = 0,
+    failed_cleanup: usize = 0,
+};
+
+fn stopListedPeers(hub: *hub_mod.AgentHub, peers: []const hub_mod.PeerInfo, target: ?[]const u8, clean_worktrees: bool) !StopSummary {
+    var result: StopSummary = .{};
+    for (peers) |p| {
+        if (target) |name| if (!std.mem.eql(u8, p.name, name)) continue;
+        const outcome = try hub.stopPeer(p.name, clean_worktrees);
+        if (outcome.signaled) result.stopped += 1;
+        switch (outcome.cleanup) {
+            .none => {},
+            .removed => result.cleaned += 1,
+            .deferred_startup => result.deferred_cleanup += 1,
+            .failed => result.failed_cleanup += 1,
+        }
+    }
+    return result;
 }
 
 pub fn readAllStdin(gpa: std.mem.Allocator, io: Io) ![]u8 {
@@ -573,6 +579,48 @@ pub fn readAllStdin(gpa: std.mem.Allocator, io: Io) ![]u8 {
     errdefer aw.deinit();
     _ = try freader.interface.streamRemaining(&aw.writer);
     return try aw.toOwnedSlice();
+}
+
+test "named stop handles registration after listing a pending peer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const badger = @import("root.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bus = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(bus);
+    var hooks = badger.hooks.HookRegistry.init(gpa, io);
+    defer hooks.deinit();
+    var mcp = badger.mcp.McpManager.init(gpa, io);
+    defer mcp.deinit();
+    var plugins = badger.plugins.PluginManager.init(gpa, io);
+    defer plugins.deinit();
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", .{}, &hooks, &mcp, &plugins);
+    defer hub.deinit();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "peers/reviewer.json",
+        .data = "{\"name\":\"reviewer\",\"pid\":0,\"status\":\"running\",\"reservation\":\"launch\"}",
+    });
+    var peers = try hub.listPeers();
+    defer {
+        for (peers.items) |*peer| peer.deinit(gpa);
+        peers.deinit(gpa);
+    }
+    try std.testing.expectEqual(1, peers.items.len);
+    try std.testing.expect(peers.items[0].pending_registration != null);
+
+    var worker = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "5" } });
+    defer worker.kill(io);
+    const registered = try std.fmt.allocPrint(gpa, "{{\"name\":\"reviewer\",\"pid\":{d},\"status\":\"running\"}}", .{worker.id.?});
+    defer gpa.free(registered);
+    try tmp.dir.writeFile(io, .{ .sub_path = "peers/reviewer.json", .data = registered });
+
+    const result = try stopListedPeers(&hub, peers.items, "reviewer", false);
+    try std.testing.expectEqual(1, result.stopped);
+    const term = try worker.wait(io);
+    try std.testing.expect(term == .signal and term.signal == .TERM);
 }
 
 test "isPidAlive returns true for current process and false for invalid pid" {
