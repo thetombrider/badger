@@ -582,7 +582,6 @@ pub fn runPeerProcess(
     task: []const u8,
     system_prompt_override: ?[]const u8,
 ) !void {
-    try hub.registerPeer(peer_name, hub.provider_config.model, .running);
     const spawn_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{hub_mod.currentPid()});
     defer gpa.free(spawn_note);
     hub.publishEvent("spawn", peer_name, spawner_name, spawn_note, null, false);

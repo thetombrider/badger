@@ -33,6 +33,7 @@ const ParsedArgs = struct {
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     peer_key_socket: ?[]const u8 = null,
+    peer_reservation: ?[]const u8 = null,
     model: ?[]const u8 = null,
     api_version: ?[]const u8 = null,
     continue_latest: bool = false,
@@ -234,6 +235,12 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             out.peer_key_socket = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--peer-reservation")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.peer_reservation = args[i];
             continue;
         }
         if (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "-m")) {
@@ -585,6 +592,28 @@ pub fn main(init: std.process.Init) !void {
         .interactive, .ask, .peer, .spawn => {},
     }
 
+    var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
+    defer hook_reg.deinit();
+    var mcp_mgr = badger.mcp.McpManager.init(gpa, io);
+    defer mcp_mgr.deinit();
+    var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
+    defer plugin_mgr.deinit();
+
+    // Claim the launch before credential lookup or RPC plugin initialization.
+    var startup_lock: ?Io.File = null;
+    defer if (startup_lock) |lock| lock.close(io);
+    if (parsed.peer_reservation) |id| {
+        if ((parsed.mode != .interactive and parsed.mode != .peer) or parsed.spawner_name == null) {
+            return error.InvalidPeerReservation;
+        }
+        const bus = parsed.bus_dir orelse return error.InvalidPeerReservation;
+        const name = parsed.peer_name orelse return error.InvalidPeerReservation;
+        var launch_hub = try badger.hub.AgentHub.init(gpa, io, bus, "", .{}, &hook_reg, &mcp_mgr, &plugin_mgr);
+        defer launch_hub.deinit();
+        launch_hub.owns_bus = false;
+        startup_lock = try launch_hub.claimPeerStartup(name, id);
+    }
+
     const home_dir = env.get("HOME");
     var user_cfg = badger.config.loadUserConfig(gpa, io, home_dir);
     defer user_cfg.deinit(gpa);
@@ -667,15 +696,6 @@ pub fn main(init: std.process.Init) !void {
         .model = model,
         .api_version = api_version,
     };
-
-    var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
-    defer hook_reg.deinit();
-
-    var mcp_mgr = badger.mcp.McpManager.init(gpa, io);
-    defer mcp_mgr.deinit();
-
-    var plugin_mgr = badger.plugins.PluginManager.init(gpa, io);
-    defer plugin_mgr.deinit();
 
     const is_tty_init = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
     plugin_mgr.ui_host.backend.has_ui = is_tty_init and parsed.mode == .interactive and !parsed.json_output;
@@ -779,6 +799,7 @@ pub fn main(init: std.process.Init) !void {
         if (parsed.session_id) |sid| try hub.setSession(sid, parsed.session_root);
         if (cwd_owned) |c| try hub.setCwd(c);
 
+        try registerWorker(&hub, peer_name, model, parsed.peer_reservation, &startup_lock);
         try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, combined_system_prompt orelse parsed.system_prompt);
         return;
     }
@@ -818,7 +839,7 @@ pub fn main(init: std.process.Init) !void {
         hub.spawn_mode = detectSpawnMode(gpa, io, env);
     }
 
-    try hub.registerPeer(my_name, model, .running);
+    try registerWorker(&hub, my_name, model, parsed.peer_reservation, &startup_lock);
     defer hub.setPeerStatus(my_name, model, .done);
 
     if (parsed.bus_dir != null) {
@@ -910,6 +931,16 @@ pub fn main(init: std.process.Init) !void {
             try badger.cli.runInteractive(&cli_ctx, parsed.prompt);
         },
         else => unreachable,
+    }
+}
+
+fn registerWorker(hub: *badger.hub.AgentHub, name: []const u8, model: []const u8, reservation: ?[]const u8, startup_lock: *?Io.File) !void {
+    if (reservation) |id| {
+        try hub.registerClaimedPeer(name, model, id);
+        startup_lock.*.?.close(hub.io);
+        startup_lock.* = null;
+    } else {
+        try hub.registerPeer(name, model, .running);
     }
 }
 

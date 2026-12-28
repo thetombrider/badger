@@ -22,6 +22,7 @@ pub const PeerSpawnSpec = struct {
     worktree: ?[]const u8 = null,
     mode: enum { headless, interactive } = .headless,
     key_socket: ?[]const u8 = null,
+    reservation: ?[]const u8 = null,
 };
 
 pub const PeerArgv = struct {
@@ -54,6 +55,7 @@ pub fn buildPeerArgv(gpa: Allocator, io: Io, spec: PeerSpawnSpec) !PeerArgv {
         "--base-url", spec.base_url,
         "--model",    spec.model,
     });
+    if (spec.reservation) |id| try args.appendSlice(gpa, &.{ "--peer-reservation", id });
     if (spec.session_id.len > 0) try args.appendSlice(gpa, &.{ "--session", spec.session_id });
     if (spec.session_root) |root| try args.appendSlice(gpa, &.{ "--session-root", root });
     if (spec.api_version) |version| try args.appendSlice(gpa, &.{ "--api-version", version });
@@ -117,6 +119,7 @@ test "both peer modes preserve session and Azure flags and resolve worktree bus 
             .skills = &.{ "first", "second" },
             .worktree = "worktrees/reviewer",
             .mode = mode,
+            .reservation = "launch-id",
         };
         var argv = try buildPeerArgv(gpa, io, spec);
         defer argv.deinit(gpa);
@@ -127,6 +130,7 @@ test "both peer modes preserve session and Azure flags and resolve worktree bus 
         try std.testing.expectEqualStrings(absolute_bus, bus);
         try std.testing.expectEqualStrings(spec.session_id, flagValue(args, "--session").?);
         try std.testing.expectEqualStrings(spec.session_root.?, flagValue(args, "--session-root").?);
+        try std.testing.expectEqualStrings(spec.reservation.?, flagValue(args, "--peer-reservation").?);
         try std.testing.expectEqualStrings(spec.api_version.?, flagValue(args, "--api-version").?);
         try std.testing.expectEqualStrings(spec.system_prompt.?, flagValue(args, "--system-prompt").?);
         try std.testing.expectEqualStrings("first", flagValue(args, "--skill").?);

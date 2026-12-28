@@ -456,6 +456,11 @@ pub fn cmdWait(
         for (peers.items) |p| {
             if (!wait_all and !std.mem.eql(u8, p.name, target)) continue;
             matched_any = true;
+            // A reserved peer has not started yet; it has not exited.
+            if (p.pending_registration != null) {
+                all_ready = false;
+                continue;
+            }
             const alive = isPidAlive(p.pid);
             const ready = switch (until) {
                 .idle => (!alive) or (p.status != .running and p.unread == 0),
@@ -512,13 +517,20 @@ pub fn cmdStop(
 
     for (peers.items) |p| {
         if (!stop_all and !std.mem.eql(u8, p.name, target.?)) continue;
-        if (isPidAlive(p.pid)) {
-            terminatePid(p.pid);
-            stopped += 1;
+        if (p.pending_registration) |reservation| {
+            // Only a matching, unclaimed cancellation can proceed to cleanup.
+            if ((try hub.cancelPeerStartup(p.name, reservation)) != .unclaimed) continue;
+        } else {
+            if (isPidAlive(p.pid)) {
+                terminatePid(p.pid);
+                stopped += 1;
+            }
+            hub.markPeerStopped(p);
         }
-        hub.markPeerStopped(p);
         if (clean_worktrees) {
             if (p.worktree) |wt| {
+                // A previously canceled worker can still be unwinding startup.
+                if (p.pid == 0 and try hub.hasActivePeerStartup(p.name)) continue;
                 hub_mod.removePeerWorktree(gpa, io, wt);
                 cleaned += 1;
             }
