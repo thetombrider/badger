@@ -52,6 +52,34 @@ pub fn agentFilePath(gpa: std.mem.Allocator, session_id: []const u8, agent_name:
     return std.fmt.allocPrint(gpa, "{s}/{s}/agents/{s}.jsonl", .{ sessionsRootPath(), session_id, agent_name });
 }
 
+fn roomRootPath(gpa: std.mem.Allocator, session_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}/{s}/room-root", .{ sessionsRootPath(), session_id });
+}
+
+pub fn saveRoomRoot(gpa: std.mem.Allocator, io: Io, session_id: []const u8, root: []const u8) !void {
+    const dir = try sessionDirPath(gpa, session_id);
+    defer gpa.free(dir);
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const path = try roomRootPath(gpa, session_id);
+    defer gpa.free(path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = root });
+}
+
+pub fn loadRoomRoot(gpa: std.mem.Allocator, io: Io, session_id: []const u8) !?[]u8 {
+    const path = try roomRootPath(gpa, session_id);
+    defer gpa.free(path);
+
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer gpa.free(raw);
+    const root = std.mem.trim(u8, raw, " \t\r\n");
+    if (root.len == 0) return null;
+    return try gpa.dupe(u8, root);
+}
+
 pub fn appendRoomMessage(
     gpa: std.mem.Allocator,
     io: Io,
@@ -103,6 +131,42 @@ pub fn loadRoom(gpa: std.mem.Allocator, io: Io, session_id: []const u8) !std.Arr
     return loadRoomAt(gpa, io, root);
 }
 
+const max_jsonl_record_size = 8 * 1024 * 1024;
+
+const JsonLine = union(enum) {
+    eof,
+    skipped,
+    line: []u8,
+};
+
+fn nextJsonLine(gpa: std.mem.Allocator, reader: *Io.Reader) !JsonLine {
+    var line_aw: Io.Writer.Allocating = .init(gpa);
+    errdefer line_aw.deinit();
+
+    _ = reader.streamDelimiterLimit(&line_aw.writer, '\n', .limited(max_jsonl_record_size)) catch |err| switch (err) {
+        error.StreamTooLong => {
+            line_aw.deinit();
+            _ = reader.discardDelimiterInclusive('\n') catch {};
+            return .skipped;
+        },
+        else => return err,
+    };
+
+    const next = reader.peek(1) catch |err| switch (err) {
+        error.EndOfStream => {
+            if (line_aw.written().len == 0) {
+                line_aw.deinit();
+                return .eof;
+            }
+            return .{ .line = try line_aw.toOwnedSlice() };
+        },
+        else => return err,
+    };
+    std.debug.assert(next[0] == '\n');
+    reader.toss(1);
+    return .{ .line = try line_aw.toOwnedSlice() };
+}
+
 pub fn loadRoomAt(gpa: std.mem.Allocator, io: Io, session_root: []const u8) !std.ArrayList(RoomEntry) {
     var entries: std.ArrayList(RoomEntry) = .empty;
     errdefer {
@@ -113,29 +177,39 @@ pub fn loadRoomAt(gpa: std.mem.Allocator, io: Io, session_root: []const u8) !std
     const path = try std.fs.path.join(gpa, &.{ session_root, "room.jsonl" });
     defer gpa.free(path);
 
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch return entries;
-    defer gpa.free(raw);
+    var file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return entries,
+        else => return err,
+    };
+    defer file.close(io);
+    var read_buf: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    while (true) {
+        switch (try nextJsonLine(gpa, &reader.interface)) {
+            .eof => break,
+            .skipped => continue,
+            .line => |line| {
+                defer gpa.free(line);
+                const trimmed = std.mem.trim(u8, line, " \t\r");
+                if (trimmed.len == 0) continue;
+                var parsed = std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{}) catch continue;
+                defer parsed.deinit();
+                if (parsed.value != .object) continue;
+                const obj = parsed.value.object;
+                const from_v = obj.get("from") orelse continue;
+                const to_v = obj.get("to") orelse continue;
+                const body_v = obj.get("body") orelse continue;
+                if (from_v != .string or to_v != .string or body_v != .string) continue;
+                const ts: i64 = if (obj.get("ts")) |tv| (if (tv == .integer) tv.integer else 0) else 0;
 
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{}) catch continue;
-        defer parsed.deinit();
-        if (parsed.value != .object) continue;
-        const obj = parsed.value.object;
-        const from_v = obj.get("from") orelse continue;
-        const to_v = obj.get("to") orelse continue;
-        const body_v = obj.get("body") orelse continue;
-        if (from_v != .string or to_v != .string or body_v != .string) continue;
-        const ts: i64 = if (obj.get("ts")) |tv| (if (tv == .integer) tv.integer else 0) else 0;
-
-        try entries.append(gpa, .{
-            .ts = ts,
-            .from = try gpa.dupe(u8, from_v.string),
-            .to = try gpa.dupe(u8, to_v.string),
-            .body = try gpa.dupe(u8, body_v.string),
-        });
+                try entries.append(gpa, .{
+                    .ts = ts,
+                    .from = try gpa.dupe(u8, from_v.string),
+                    .to = try gpa.dupe(u8, to_v.string),
+                    .body = try gpa.dupe(u8, body_v.string),
+                });
+            },
+        }
     }
     return entries;
 }
@@ -238,77 +312,95 @@ pub fn loadSession(
     const path = try agentFilePath(gpa, session_id, agent_name);
     defer gpa.free(path);
 
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
+    var file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return msgs,
         else => return err,
     };
-    defer gpa.free(raw);
+    defer file.close(io);
+    var read_buf: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    while (true) {
+        switch (try nextJsonLine(gpa, &reader.interface)) {
+            .eof => break,
+            .skipped => continue,
+            .line => |line| {
+                defer gpa.free(line);
+                const trimmed = std.mem.trim(u8, line, " \t\r");
+                if (trimmed.len == 0) continue;
 
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
+                var parsed = std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{}) catch continue;
+                defer parsed.deinit();
+                if (parsed.value != .object) continue;
+                const obj = parsed.value.object;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{}) catch continue;
-        defer parsed.deinit();
-        if (parsed.value != .object) continue;
-        const obj = parsed.value.object;
+                const role_v = obj.get("role") orelse continue;
+                if (role_v != .string) continue;
+                const role = types.Role.fromString(role_v.string) orelse continue;
 
-        const role_v = obj.get("role") orelse continue;
-        if (role_v != .string) continue;
-        const role = types.Role.fromString(role_v.string) orelse continue;
+                var msg: types.Message = .{ .role = role };
+                errdefer msg.deinit(gpa);
 
-        var msg: types.Message = .{ .role = role };
-        errdefer msg.deinit(gpa);
-
-        if (obj.get("content")) |cv| {
-            if (cv == .string) msg.content = try gpa.dupe(u8, cv.string);
-        }
-        if (obj.get("tool_call_id")) |tv| {
-            if (tv == .string) msg.tool_call_id = try gpa.dupe(u8, tv.string);
-        }
-        if (obj.get("tool_name")) |nv| {
-            if (nv == .string) msg.tool_name = try gpa.dupe(u8, nv.string);
-        }
-        if (obj.get("responses_output_json")) |output| {
-            if (output == .string) msg.responses_output_json = try gpa.dupe(u8, output.string);
-        }
-        if (obj.get("tool_calls")) |tcv| {
-            if (tcv == .array and tcv.array.items.len > 0) {
-                var list: std.ArrayList(types.ToolCall) = .empty;
-                errdefer {
-                    for (list.items) |*tc| tc.deinit(gpa);
-                    list.deinit(gpa);
+                if (obj.get("content")) |cv| {
+                    if (cv == .string) msg.content = try gpa.dupe(u8, cv.string);
                 }
-                for (tcv.array.items) |item| {
-                    if (item != .object) continue;
-                    const id_v = item.object.get("id") orelse continue;
-                    const name_v = item.object.get("name") orelse continue;
-                    const args_v = item.object.get("arguments") orelse continue;
-                    if (id_v != .string or name_v != .string or args_v != .string) continue;
-                    try list.append(gpa, .{
-                        .id = try gpa.dupe(u8, id_v.string),
-                        .name = try gpa.dupe(u8, name_v.string),
-                        .arguments = try gpa.dupe(u8, args_v.string),
-                    });
+                if (obj.get("tool_call_id")) |tv| {
+                    if (tv == .string) msg.tool_call_id = try gpa.dupe(u8, tv.string);
                 }
-                msg.tool_calls = try list.toOwnedSlice(gpa);
-            }
-        }
+                if (obj.get("tool_name")) |nv| {
+                    if (nv == .string) msg.tool_name = try gpa.dupe(u8, nv.string);
+                }
+                if (obj.get("responses_output_json")) |output| {
+                    if (output == .string) msg.responses_output_json = try gpa.dupe(u8, output.string);
+                }
+                if (obj.get("tool_calls")) |tcv| {
+                    if (tcv == .array and tcv.array.items.len > 0) {
+                        var list: std.ArrayList(types.ToolCall) = .empty;
+                        errdefer {
+                            for (list.items) |*tc| tc.deinit(gpa);
+                            list.deinit(gpa);
+                        }
+                        for (tcv.array.items) |item| {
+                            if (item != .object) continue;
+                            const id_v = item.object.get("id") orelse continue;
+                            const name_v = item.object.get("name") orelse continue;
+                            const args_v = item.object.get("arguments") orelse continue;
+                            if (id_v != .string or name_v != .string or args_v != .string) continue;
+                            try list.append(gpa, .{
+                                .id = try gpa.dupe(u8, id_v.string),
+                                .name = try gpa.dupe(u8, name_v.string),
+                                .arguments = try gpa.dupe(u8, args_v.string),
+                            });
+                        }
+                        msg.tool_calls = try list.toOwnedSlice(gpa);
+                    }
+                }
 
-        try msgs.append(gpa, msg);
+                try msgs.append(gpa, msg);
+            },
+        }
     }
 
     return msgs;
 }
 
-fn countFileLines(gpa: std.mem.Allocator, io: Io, path: []const u8) usize {
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch return 0;
-    defer gpa.free(raw);
+fn countFileLines(gpa: std.mem.Allocator, io: Io, path: []const u8) !usize {
+    var file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer file.close(io);
+    var read_buf: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
     var count: usize = 0;
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |l| {
-        if (std.mem.trim(u8, l, " \t\r").len > 0) count += 1;
+    while (true) {
+        switch (try nextJsonLine(gpa, &reader.interface)) {
+            .eof => break,
+            .skipped => {},
+            .line => |line| {
+                defer gpa.free(line);
+                if (std.mem.trim(u8, line, " \t\r").len > 0) count += 1;
+            },
+        }
     }
     return count;
 }
@@ -335,8 +427,8 @@ pub fn listSessions(gpa: std.mem.Allocator, io: Io) !std.ArrayList(SessionInfo) 
 
         try list.append(gpa, .{
             .id = try gpa.dupe(u8, id),
-            .message_count = countFileLines(gpa, io, main_path),
-            .room_count = countFileLines(gpa, io, r_path),
+            .message_count = try countFileLines(gpa, io, main_path),
+            .room_count = try countFileLines(gpa, io, r_path),
         });
     }
 
@@ -388,6 +480,79 @@ test "room append preserves existing bytes beyond the old 8 MiB limit" {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, appended, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("new\nline", parsed.value.object.get("body").?.string);
+}
+
+test "room reader loads valid append-only logs beyond 8 MiB after another append" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const prefix = "{\"ts\":0,\"from\":\"a\",\"to\":\"b\",\"body\":\"";
+    const suffix = "\"}\n";
+    const body_len = 512 * 1024;
+    const history_lines = 20;
+    var line = try gpa.alloc(u8, prefix.len + body_len + suffix.len);
+    defer gpa.free(line);
+    @memcpy(line[0..prefix.len], prefix);
+    @memset(line[prefix.len ..][0..body_len], 'x');
+    @memcpy(line[prefix.len + body_len ..], suffix);
+    var raw = try gpa.alloc(u8, line.len * history_lines);
+    defer gpa.free(raw);
+    for (0..history_lines) |i| {
+        @memcpy(raw[i * line.len ..][0..line.len], line);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "room.jsonl", .data = raw });
+
+    try appendRoomMessageAt(gpa, io, root, "peer", "main", "after-limit");
+
+    var entries = try loadRoomAt(gpa, io, root);
+    defer {
+        for (entries.items) |*entry| entry.deinit(gpa);
+        entries.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, history_lines + 1), entries.items.len);
+    try std.testing.expectEqualStrings("after-limit", entries.items[entries.items.len - 1].body);
+}
+
+test "session reader loads valid conversation logs beyond 8 MiB after another append" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sid = "s-test-large-session-001";
+    const prefix = "{\"role\":\"user\",\"content\":\"";
+    const suffix = "\"}\n";
+    const body_len = 512 * 1024;
+    const history_lines = 20;
+    const sdir = try sessionDirPath(gpa, sid);
+    defer gpa.free(sdir);
+    defer Io.Dir.cwd().deleteTree(io, sdir) catch {};
+
+    try appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("seed") });
+    const path = try agentFilePath(gpa, sid, "main");
+    defer gpa.free(path);
+
+    var line = try gpa.alloc(u8, prefix.len + body_len + suffix.len);
+    defer gpa.free(line);
+    @memcpy(line[0..prefix.len], prefix);
+    @memset(line[prefix.len ..][0..body_len], 'x');
+    @memcpy(line[prefix.len + body_len ..], suffix);
+    var raw = try gpa.alloc(u8, line.len * history_lines);
+    defer gpa.free(raw);
+    for (0..history_lines) |i| {
+        @memcpy(raw[i * line.len ..][0..line.len], line);
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = raw });
+    try appendMessage(gpa, io, sid, "main", .{ .role = .assistant, .content = @constCast("after-limit") });
+
+    var messages = try loadSession(gpa, io, sid, "main");
+    defer {
+        for (messages.items) |*message| message.deinit(gpa);
+        messages.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, history_lines + 1), messages.items.len);
+    try std.testing.expectEqualStrings("after-limit", messages.items[messages.items.len - 1].content.?);
 }
 
 test "unified session layout persists agent private thread and shared room.jsonl" {

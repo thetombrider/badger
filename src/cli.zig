@@ -4948,6 +4948,77 @@ test "session switching restores saved history and preserves the active session 
     try std.testing.expectError(error.SharedBus, resumeSession(&cli, new_sid));
 }
 
+test "resuming a session restores its persisted custom room root" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var hook_reg = hooks.HookRegistry.init(gpa, io);
+    defer hook_reg.deinit();
+    var mcp_mgr = mcp.McpManager.init(gpa, io);
+    defer mcp_mgr.deinit();
+    var plugin_mgr = @import("plugins.zig").PluginManager.init(gpa, io);
+    defer plugin_mgr.deinit();
+
+    const sid = try session.generateSessionId(gpa, io);
+    defer gpa.free(sid);
+    const dir = try session.sessionDirPath(gpa, sid);
+    defer gpa.free(dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var room_tmp = std.testing.tmpDir(.{});
+    defer room_tmp.cleanup();
+    const custom_root = try room_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(custom_root);
+
+    const bus = try session.sessionBusDirPath(gpa, sid);
+    defer gpa.free(bus);
+    const provider: types.ProviderConfig = .{
+        .preset = .ollama,
+        .base_url = "http://localhost",
+        .api_key = "",
+        .model = "test-model",
+        .session_id = sid,
+    };
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
+    defer hub.deinit();
+    try hub.setSession(sid, custom_root);
+    try hub.registerPeer("main", provider.model, .idle);
+    hub.appendRoomMessage("main", "you", "before resume");
+
+    var agent = try agent_mod.Agent.init(gpa, io, "main", &hub, provider, "test system prompt", sid);
+    defer agent.deinit();
+    var cli = CliContext.init(gpa, io, &agent, &hub, false, false);
+    defer cli.deinit();
+
+    try startNewSession(&cli);
+    const new_dir = try session.sessionDirPath(gpa, hub.session_id);
+    defer gpa.free(new_dir);
+    defer Io.Dir.cwd().deleteTree(io, new_dir) catch {};
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    const new_root = try std.fs.path.join(gpa, &.{ cwd, new_dir });
+    defer gpa.free(new_root);
+    try std.testing.expectEqualStrings(new_root, hub.session_root.?);
+    try std.testing.expect(!std.mem.eql(u8, custom_root, hub.session_root.?));
+
+    try resumeSession(&cli, sid);
+    try std.testing.expectEqualStrings(custom_root, hub.session_root.?);
+    hub.appendRoomMessage("main", "you", "after resume");
+
+    var entries = try session.loadRoomAt(gpa, io, custom_root);
+    defer {
+        for (entries.items) |*entry| entry.deinit(gpa);
+        entries.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 2), entries.items.len);
+    try std.testing.expectEqualStrings("after resume", entries.items[1].body);
+
+    var default_entries = try session.loadRoom(gpa, io, sid);
+    defer {
+        for (default_entries.items) |*entry| entry.deinit(gpa);
+        default_entries.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 0), default_entries.items.len);
+}
+
 test "picker viewport keeps each selected item on screen" {
     try std.testing.expectEqual(@as(usize, 0), pickerFirstVisible(5, 4));
     const count = types.opencode_go_models.len;

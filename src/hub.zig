@@ -265,15 +265,31 @@ pub const AgentHub = struct {
     pub fn setSession(self: *AgentHub, sid: []const u8, explicit_root: ?[]const u8) !void {
         const id = try self.gpa.dupe(u8, sid);
         errdefer self.gpa.free(id);
+
+        var persisted_root: ?[]u8 = null;
+        if (sid.len > 0 and explicit_root == null) {
+            persisted_root = try session.loadRoomRoot(self.gpa, self.io, sid);
+        }
+        defer if (persisted_root) |path| self.gpa.free(path);
+
         const root = if (sid.len > 0) blk: {
-            const default_root = if (explicit_root == null) try session.sessionDirPath(self.gpa, sid) else null;
+            const default_root = if (explicit_root == null and persisted_root == null)
+                try session.sessionDirPath(self.gpa, sid)
+            else
+                null;
             defer if (default_root) |path| self.gpa.free(path);
-            const path = explicit_root orelse default_root.?;
-            if (std.fs.path.isAbsolute(path)) break :blk try self.gpa.dupe(u8, path);
+            const path = explicit_root orelse persisted_root orelse default_root.?;
+            if (std.fs.path.isAbsolute(path)) {
+                if (explicit_root != null and self.owns_bus) try session.saveRoomRoot(self.gpa, self.io, sid, path);
+                break :blk try self.gpa.dupe(u8, path);
+            }
             const cwd = try std.process.currentPathAlloc(self.io, self.gpa);
             defer self.gpa.free(cwd);
             // The root may not exist yet (e.g. a custom bus and a new session).
-            break :blk try std.fs.path.join(self.gpa, &.{ cwd, path });
+            const resolved = try std.fs.path.join(self.gpa, &.{ cwd, path });
+            errdefer self.gpa.free(resolved);
+            if (explicit_root != null and self.owns_bus) try session.saveRoomRoot(self.gpa, self.io, sid, resolved);
+            break :blk resolved;
         } else null;
         if (self.session_id.len > 0) self.gpa.free(self.session_id);
         if (self.session_root) |path| self.gpa.free(path);
