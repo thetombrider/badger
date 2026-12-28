@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check shared-workspace launch failure cleanup with a fake terminal launcher."""
+"""Check peer startup and cleanup with fake terminal launchers."""
 
 import json
 import os
@@ -49,13 +49,22 @@ class PeerLaunchFailureTests(unittest.TestCase):
             cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=5,
         )
 
-    def capture_worker(self):
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True, timeout=5)
+
+    def capture_worker(self, worktree=False):
+        if worktree:
+            self.env["GIT_CONFIG_NOSYSTEM"] = "1"
+            self.git("init", "-q")
+            self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "commit", "-qm", "Fixture", "--allow-empty")
         self.fake_launcher("""\
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 [ "$#" -gt 1 ] || exit 2
 shift
 printf '%s\\n' "$@" > worker-argv""")
-        result = subprocess.run(self.spawn_command("--provider", "ollama"), cwd=self.repo,
+        workspace = ("--worktree",) if worktree else ()
+        result = subprocess.run(self.spawn_command("--provider", "ollama", *workspace), cwd=self.repo,
                                 env=self.env, capture_output=True, text=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
         return (self.repo / "worker-argv").read_text().splitlines()
@@ -66,8 +75,14 @@ printf '%s\\n' "$@" > worker-argv""")
             self.assertLess(time.monotonic(), deadline, f"Timed out waiting for {path.name}")
             time.sleep(0.01)
 
-    def install_blocking_plugin(self):
-        plugin = self.repo / ".badger" / "plugins" / "blocking"
+    def stop_clean(self):
+        result = subprocess.run(self.command("stop", PEER, "--clean"), cwd=self.repo, env=self.env,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def install_blocking_plugin(self, workspace):
+        plugin = workspace / ".badger" / "plugins" / "blocking"
         plugin.mkdir(parents=True)
         started = plugin / "initialize-started"
         release = plugin / "initialize-release"
@@ -89,10 +104,11 @@ sys.stdin.read()
         return started, release
 
     def check_live_startup(self, stop=False):
-        argv = self.capture_worker()
-        started, release = self.install_blocking_plugin()
+        argv = self.capture_worker(worktree=stop)
+        workspace = Path(self.peers()[0]["worktree"]) if stop else self.repo
+        started, release = self.install_blocking_plugin(workspace)
         # Drop the task in the success case: registration does not need a model request.
-        with subprocess.Popen(argv if stop else argv[:-1], cwd=self.repo, env=self.env,
+        with subprocess.Popen(argv if stop else argv[:-1], cwd=workspace, env=self.env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as proc:
             try:
@@ -106,10 +122,11 @@ sys.stdin.read()
                     self.assertEqual(result.returncode, 124, (result.stdout, result.stderr))
                 self.assertEqual([(p["pid"], p["status"]) for p in self.peers()], [(0, "running")])
                 if stop:
-                    result = subprocess.run(self.command("stop", PEER), cwd=self.repo, env=self.env,
-                                            capture_output=True, text=True, timeout=5)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(json.loads(result.stdout)["stopped"], 0)
+                    for _ in range(2):
+                        result = self.stop_clean()
+                        self.assertEqual(result["stopped"], 0)
+                        self.assertEqual(result["cleaned_worktrees"], 0)
+                        self.assertTrue(workspace.is_dir())
                     self.assertEqual(self.wait().returncode, 0)
                 release.touch()
                 _, stderr = proc.communicate(timeout=5)
@@ -117,24 +134,45 @@ sys.stdin.read()
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("PeerStartupUnavailable", stderr)
                     self.assertEqual(self.peers()[0]["pid"], 0)
+                    self.assertEqual(self.stop_clean()["cleaned_worktrees"], 1)
+                    self.assertFalse(workspace.exists())
                 else:
                     self.assertEqual(proc.returncode, 0, stderr)
                     self.assertEqual(self.peers()[0]["pid"], proc.pid)
                     self.assertEqual(self.wait().returncode, 0)
             finally:
-                release.touch()
                 if proc.poll() is None:
+                    if release.parent.exists():
+                        release.touch()
                     proc.kill()
 
     def test_live_worker_can_register_after_unclaimed_deadline(self):
         self.check_live_startup()
 
-    def test_stop_revokes_starting_worker_without_signaling_it(self):
+    def test_stop_clean_protects_claimed_worktree_until_startup_exits(self):
         self.check_live_startup(stop=True)
+
+    def test_stop_clean_removes_unclaimed_worktree_and_rejects_delayed_worker(self):
+        argv = self.capture_worker(worktree=True)
+        workspace = Path(self.peers()[0]["worktree"])
+        self.assertTrue(workspace.is_dir())
+        self.assertIn(f"worktree {workspace}", self.git("worktree", "list", "--porcelain").splitlines())
+        self.assertNotIn("startup_pid", json.loads(self.meta.read_text()))
+
+        result = self.stop_clean()
+        self.assertEqual(result["stopped"], 0)
+        self.assertEqual(result["cleaned_worktrees"], 1)
+        self.assertFalse(workspace.exists())
+        self.assertNotIn(f"worktree {workspace}", self.git("worktree", "list", "--porcelain").splitlines())
+        self.assertEqual(self.wait().returncode, 0)
+        delayed = subprocess.run(argv, cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(delayed.returncode, 0)
+        self.assertIn("PeerStartupUnavailable", delayed.stderr)
 
     def test_expired_reservation_rejects_delayed_worker_before_plugins(self):
         argv = self.capture_worker()
-        started, release = self.install_blocking_plugin()
+        started, release = self.install_blocking_plugin(self.repo)
         release.touch()
         os.utime(self.meta, (1, 1))
         result = self.wait()

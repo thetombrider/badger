@@ -645,8 +645,12 @@ pub const AgentHub = struct {
 
     // The worker holds this lock until registration. The OS releases it on exit,
     // even if the launcher has not reaped the worker or its PID was reused.
+    fn startupLockPath(self: *AgentHub, path: []const u8) ![]u8 {
+        return std.fmt.allocPrint(self.gpa, "{s}.startup", .{path});
+    }
+
     fn lockPeerStartup(self: *AgentHub, path: []const u8) !Io.File {
-        const lock_path = try std.fmt.allocPrint(self.gpa, "{s}.startup", .{path});
+        const lock_path = try self.startupLockPath(path);
         defer self.gpa.free(lock_path);
         return Io.Dir.cwd().createFile(self.io, lock_path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
     }
@@ -702,43 +706,59 @@ pub const AgentHub = struct {
         return .{ .worktree = getJsonStr(obj, "worktree"), .branch = getJsonStr(obj, "branch") };
     }
 
-    fn startupAbandoned(self: *AgentHub, path: []const u8, pid: i64, now: Io.Timestamp) !bool {
-        if (pid == 0) return self.unclaimedReservationExpired(path, now);
-        const lock = self.lockPeerStartup(path) catch |err| switch (err) {
-            error.WouldBlock => return false,
+    fn startupLockHeld(self: *AgentHub, path: []const u8) !bool {
+        const lock_path = try self.startupLockPath(path);
+        defer self.gpa.free(lock_path);
+        const lock = Io.Dir.cwd().openFile(self.io, lock_path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            error.WouldBlock => return true,
             else => return err,
         };
         lock.close(self.io);
-        return true;
+        return false;
     }
 
-    pub fn cancelPeerStartup(self: *AgentHub, name: []const u8, reservation: []const u8) !void {
+    pub fn hasActivePeerStartup(self: *AgentHub, name: []const u8) !bool {
         const path = try self.peerMetaPath(name);
         defer self.gpa.free(path);
-        _ = try self.retirePeerReservation(path, reservation, .done, null);
+        const lock = try self.lockPeerMetadata();
+        defer lock.close(self.io);
+        return self.startupLockHeld(path);
     }
 
-    fn retirePeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, status: PeerStatus, abandoned_at: ?Io.Timestamp) !bool {
+    const StartupClaim = enum { unclaimed, claimed };
+
+    pub fn cancelPeerStartup(self: *AgentHub, name: []const u8, reservation: []const u8) !?StartupClaim {
+        const path = try self.peerMetaPath(name);
+        defer self.gpa.free(path);
+        return self.retirePeerReservation(path, reservation, .done, null);
+    }
+
+    fn retirePeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, status: PeerStatus, abandoned_at: ?Io.Timestamp) !?StartupClaim {
         const lock = try self.lockPeerMetadata();
         defer lock.close(self.io);
         const parsed = self.readMatchingReservationLocked(path, reservation) catch |err| switch (err) {
-            error.PeerStartupUnavailable => return false,
+            error.PeerStartupUnavailable => return null,
             else => return err,
         };
         defer parsed.deinit();
         const obj = parsed.value.object;
-        // Recheck under the lock: a worker may have claimed this record since listing it.
-        if (abandoned_at) |now| if (!try self.startupAbandoned(path, startupPid(obj), now)) return false;
+        // A worker may have claimed this record since listing it.
+        const claim: StartupClaim = if (startupPid(obj) == 0) .unclaimed else .claimed;
+        if (abandoned_at) |now| switch (claim) {
+            .unclaimed => if (!try self.unclaimedReservationExpired(path, now)) return null,
+            .claimed => if (try self.startupLockHeld(path)) return null,
+        };
 
         // Keep a terminal record for named waits and worktree cleanup.
-        const name = getJsonStr(obj, "name") orelse return false;
+        const name = getJsonStr(obj, "name") orelse return null;
         try self.writePeerMetaLocked(path, name, getJsonStr(obj, "model") orelse "", 0, status, peerWorktreeOptions(obj));
-        return true;
+        return claim;
     }
 
     fn failAbandonedPeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, pid: i64, now: Io.Timestamp) !bool {
         if (pid == 0 and !try self.unclaimedReservationExpired(path, now)) return false;
-        return self.retirePeerReservation(path, reservation, .failed, now);
+        return (try self.retirePeerReservation(path, reservation, .failed, now)) != null;
     }
 
     pub fn peerSpawnSpec(self: *const AgentHub, name: []const u8, spawner: []const u8, task: []const u8, model: []const u8) peer_spawn.PeerSpawnSpec {
@@ -1395,6 +1415,7 @@ test "reservation rollback and expiry leave newer launches and registered peers 
     parent.rollbackPeerReservation(path, "older-launch");
     const after_startup: Io.Timestamp = .{ .nanoseconds = Io.Clock.real.now(io).nanoseconds + 2 * AgentHub.peer_startup_timeout_ns };
     try std.testing.expect(!try parent.failAbandonedPeerReservation(path, "older-launch", 0, after_startup));
+    try std.testing.expect((try parent.cancelPeerStartup("reviewer", "older-launch")) == null);
     try std.testing.expectError(error.PeerStartupUnavailable, worker.claimPeerStartup("reviewer", "older-launch"));
     try std.testing.expectEqual(1, try parent.sendMessage("main", "reviewer", "Queued before startup"));
 
