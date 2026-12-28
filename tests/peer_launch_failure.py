@@ -52,12 +52,19 @@ class PeerLaunchFailureTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True, timeout=5)
 
+    def init_repo(self):
+        self.env["GIT_CONFIG_NOSYSTEM"] = "1"
+        self.git("init", "-q")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "-qm", "Fixture", "--allow-empty")
+
+    @property
+    def workspace(self):
+        return self.meta.parents[2] / "worktrees" / PEER
+
     def capture_worker(self, worktree=False):
         if worktree:
-            self.env["GIT_CONFIG_NOSYSTEM"] = "1"
-            self.git("init", "-q")
-            self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                     "commit", "-qm", "Fixture", "--allow-empty")
+            self.init_repo()
         self.fake_launcher("""\
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 [ "$#" -gt 1 ] || exit 2
@@ -178,6 +185,16 @@ sys.stdin.read()
         self.assertNotEqual(delayed.returncode, 0)
         self.assertIn("PeerStartupUnavailable", delayed.stderr)
 
+    def test_repeated_stop_clean_is_a_noop_after_removal(self):
+        self.capture_worker(worktree=True)
+        self.assertEqual(self.stop_clean()["cleaned_worktrees"], 1)
+        self.assertFalse(self.workspace.exists())
+        retry = self.stop_clean()
+        self.assertEqual(retry["cleaned_worktrees"], 0)
+        self.assertEqual(retry["deferred_worktrees"], 0)
+        self.assertEqual(retry["failed_worktrees"], 0)
+        self.assertEqual(self.wait().returncode, 0)
+
     def test_failed_worktree_removal_is_not_counted_as_cleaned(self):
         self.capture_worker(worktree=True)
         workspace = Path(self.peers()[0]["worktree"])
@@ -283,13 +300,33 @@ exit 0""")
                                      [(0, "failed")])
         self.assertNotIn("reservation", json.loads(self.meta.read_text()))
 
-    def test_launcher_failure_clears_reservation(self):
+    def check_launcher_failure(self, *args):
         self.fake_launcher("exit 17")
-        result = subprocess.run(self.spawn_command("--provider", "ollama"), cwd=self.repo, env=self.env,
+        result = subprocess.run(self.spawn_command("--provider", "ollama", *args), cwd=self.repo, env=self.env,
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("PeerLauncherFailed", result.stderr)
+
+    def test_launcher_failure_clears_reservation(self):
+        self.check_launcher_failure()
         self.assertEqual(self.peers(), [])
+
+    def test_launcher_failure_removes_new_worktree(self):
+        self.init_repo()
+        self.check_launcher_failure("--worktree")
+        self.assertEqual(self.peers(), [])
+        self.assertFalse(self.workspace.exists())
+        self.assertNotIn(f"worktree {self.workspace.resolve()}", self.git("worktree", "list", "--porcelain").splitlines())
+
+    def test_launcher_failure_preserves_reused_worktree(self):
+        self.init_repo()
+        self.workspace.parent.mkdir(parents=True)
+        self.git("worktree", "add", "-b", f"badger/{SESSION}/{PEER}", str(self.workspace))
+        marker = self.workspace / "uncommitted-work"
+        marker.write_text("keep me")
+        self.check_launcher_failure("--worktree")
+        self.assertEqual(self.peers(), [])
+        self.assertEqual(marker.read_text(), "keep me")
 
 
 if __name__ == "__main__":

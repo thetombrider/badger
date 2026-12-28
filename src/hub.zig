@@ -66,6 +66,7 @@ pub const PeerInfo = struct {
 pub const WorktreeInfo = struct {
     path: []u8,
     branch: []u8,
+    created: bool,
 
     pub fn deinit(self: *WorktreeInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.path);
@@ -96,7 +97,7 @@ pub fn createPeerWorktree(
     // If worktree path already exists, reuse it
     if (Io.Dir.cwd().openDir(io, wt_path, .{})) |d| {
         d.close(io);
-        return .{ .path = wt_path, .branch = branch };
+        return .{ .path = wt_path, .branch = branch, .created = false };
     } else |_| {}
 
     const res = std.process.run(gpa, io, .{
@@ -137,7 +138,7 @@ pub fn createPeerWorktree(
             return null;
         }
     }
-    return .{ .path = wt_path, .branch = branch };
+    return .{ .path = wt_path, .branch = branch, .created = true };
 }
 
 fn removePeerWorktree(gpa: std.mem.Allocator, io: Io, wt_path: []const u8) bool {
@@ -640,6 +641,8 @@ pub const AgentHub = struct {
             error.FileNotFound => {},
             else => return err,
         }
+        // A competing launch may have reused the path before rollback removed it.
+        if (opts.worktree) |wt| try Io.Dir.cwd().access(self.io, wt, .{});
         try self.ensurePeerInbox(name);
         try self.writePeerMetaLocked(path, name, model, 0, .running, opts);
     }
@@ -650,17 +653,25 @@ pub const AgentHub = struct {
         return getJsonStr(obj, "reservation");
     }
 
-    fn rollbackPeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8) void {
+    fn rollbackPeerReservation(self: *AgentHub, path: []const u8, reservation: []const u8, created_worktree: bool) void {
         const previous = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(previous);
         const lock = self.lockPeerMetadata() catch return;
         defer lock.close(self.io);
-        const parsed = self.readPeerMeta(path) catch return;
+        const parsed = self.readMatchingReservationLocked(path, reservation) catch return;
         defer parsed.deinit();
-        if (parsed.value != .object) return;
-        const id = peerReservation(parsed.value.object) orelse return;
-        // Keep the check and deletion under the same lock as registration.
-        if (std.mem.eql(u8, reservation, id)) Io.Dir.cwd().deleteFile(self.io, path) catch {};
+        const obj = parsed.value.object;
+        const opts = peerWorktreeOptions(obj);
+        if (opts.worktree) |wt| {
+            const active = self.startupLockHeld(path) catch true;
+            if (active or (created_worktree and !removePeerWorktree(self.gpa, self.io, wt))) {
+                // Revoke startup but keep the worktree reachable by stop --clean.
+                const name = getJsonStr(obj, "name") orelse return;
+                self.writePeerMetaLocked(path, name, getJsonStr(obj, "model") orelse "", 0, .failed, opts) catch {};
+                return;
+            }
+        }
+        Io.Dir.cwd().deleteFile(self.io, path) catch {};
     }
 
     fn startupPid(obj: std.json.ObjectMap) i64 {
@@ -760,43 +771,46 @@ pub const AgentHub = struct {
         const path = try self.peerMetaPath(name);
         defer self.gpa.free(path);
         var result: StopResult = .{};
-        const worktree = blk: {
-            // Read and stop the current record under the registration lock.
-            // A worker may have registered since the caller listed its name.
-            const lock = try self.lockPeerMetadata();
-            defer lock.close(self.io);
-            const parsed = self.readPeerMeta(path) catch |err| switch (err) {
-                error.FileNotFound => return result,
-                else => return err,
-            };
-            defer parsed.deinit();
-            if (parsed.value != .object) return result;
-            const obj = parsed.value.object;
-            const pid = if (obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
-            const opts = peerWorktreeOptions(obj);
-            if (pid > 0 or peerReservation(obj) != null) {
-                if (@import("builtin").os.tag != .windows) {
-                    if (std.math.cast(std.posix.pid_t, pid)) |live_pid| {
-                        if (live_pid > 0) {
-                            if (std.posix.kill(live_pid, std.posix.SIG.TERM)) |_| {
-                                result.signaled = true;
-                            } else |_| {}
-                        }
-                    }
-                }
-                try self.writePeerMetaLocked(path, name, getJsonStr(obj, "model") orelse "", pid, .done, opts);
-            }
-            if (!clean_worktree) return result;
-            const wt = opts.worktree orelse return result;
-            // A revoked worker can still be unwinding startup on repeated stops.
-            if (try self.startupLockHeld(path)) {
-                result.cleanup = .deferred_startup;
-                return result;
-            }
-            break :blk try self.gpa.dupe(u8, wt);
+        // Read and stop the current record under the registration lock.
+        // A worker may have registered since the caller listed its name.
+        const lock = try self.lockPeerMetadata();
+        defer lock.close(self.io);
+        const parsed = self.readPeerMeta(path) catch |err| switch (err) {
+            error.FileNotFound => return result,
+            else => return err,
         };
-        defer self.gpa.free(worktree);
-        result.cleanup = if (removePeerWorktree(self.gpa, self.io, worktree)) .removed else .failed;
+        defer parsed.deinit();
+        if (parsed.value != .object) return result;
+        const obj = parsed.value.object;
+        const pid = if (obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
+        const model = getJsonStr(obj, "model") orelse "";
+        const opts = peerWorktreeOptions(obj);
+        var status = PeerStatus.fromString(getJsonStr(obj, "status") orelse "idle");
+        if (pid > 0 or peerReservation(obj) != null) {
+            if (@import("builtin").os.tag != .windows and pid > 0) {
+                if (std.math.cast(std.posix.pid_t, pid)) |live_pid| {
+                    if (std.posix.kill(live_pid, std.posix.SIG.TERM)) |_| {
+                        result.signaled = true;
+                    } else |_| {}
+                }
+            }
+            status = .done;
+            try self.writePeerMetaLocked(path, name, model, pid, status, opts);
+        }
+        if (!clean_worktree) return result;
+        const wt = opts.worktree orelse return result;
+        // A revoked worker can still be unwinding startup on repeated stops.
+        if (try self.startupLockHeld(path)) {
+            result.cleanup = .deferred_startup;
+            return result;
+        }
+        // Serialize removal and the metadata update with other stops and reservations.
+        if (removePeerWorktree(self.gpa, self.io, wt)) {
+            try self.writePeerMetaLocked(path, name, model, pid, status, .{});
+            result.cleanup = .removed;
+        } else {
+            result.cleanup = .failed;
+        }
         return result;
     }
 
@@ -911,7 +925,7 @@ pub const AgentHub = struct {
             .branch = if (wt_info) |w| w.branch else null,
             .reservation = &reservation,
         });
-        errdefer self.rollbackPeerReservation(path, &reservation);
+        errdefer self.rollbackPeerReservation(path, &reservation, if (wt_info) |w| w.created else false);
 
         var spec = self.peerSpawnSpec(peer_name, spawner_name, task, model);
         spec.worktree = if (wt_info) |w| w.path else null;
@@ -1469,13 +1483,13 @@ test "reservation rollback and expiry leave newer launches and registered peers 
     const path = try parent.peerMetaPath("reviewer");
     defer gpa.free(path);
     try parent.reservePeer(path, "reviewer", "test-model", .{ .reservation = "older-launch" });
-    parent.rollbackPeerReservation(path, "older-launch");
+    parent.rollbackPeerReservation(path, "older-launch", false);
     try parent.reservePeer(path, "reviewer", "test-model", .{
         .reservation = "current-launch",
-        .worktree = "isolated-checkout",
+        .worktree = bus,
         .branch = "review-branch",
     });
-    parent.rollbackPeerReservation(path, "older-launch");
+    parent.rollbackPeerReservation(path, "older-launch", false);
     const after_startup: Io.Timestamp = .{ .nanoseconds = Io.Clock.real.now(io).nanoseconds + 2 * AgentHub.peer_startup_timeout_ns };
     try std.testing.expect(!try parent.failAbandonedPeerReservation(path, "older-launch", 0, after_startup));
     try std.testing.expectError(error.PeerStartupUnavailable, worker.claimPeerStartup("reviewer", "older-launch"));
@@ -1488,7 +1502,7 @@ test "reservation rollback and expiry leave newer launches and registered peers 
         try std.testing.expect(!try parent.failAbandonedPeerReservation(path, "current-launch", 0, after_startup));
         try worker.registerClaimedPeer("reviewer", "test-model", "current-launch");
     }
-    parent.rollbackPeerReservation(path, "current-launch");
+    parent.rollbackPeerReservation(path, "current-launch", false);
     try std.testing.expect(!try parent.failAbandonedPeerReservation(path, "current-launch", 0, after_startup));
 
     var peers = try parent.listPeers();
@@ -1501,7 +1515,7 @@ test "reservation rollback and expiry leave newer launches and registered peers 
     try std.testing.expectEqual(currentPid(), peer.pid);
     try std.testing.expect(peer.pending_registration == null);
     try std.testing.expectEqual(.running, peer.status);
-    try std.testing.expectEqualStrings("isolated-checkout", peer.worktree.?);
+    try std.testing.expectEqualStrings(bus, peer.worktree.?);
     try std.testing.expectEqualStrings("review-branch", peer.branch.?);
     try std.testing.expectEqual(1, peer.unread);
 }
