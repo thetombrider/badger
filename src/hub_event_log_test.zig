@@ -42,6 +42,41 @@ const Fixture = struct {
     }
 };
 
+test "event log restores historical local traces without duplicating live local traces" {
+    const Observer = struct {
+        count: usize = 0,
+
+        fn receive(ctx: ?*anyopaque, _: hub_mod.BusEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+        }
+    };
+    var observer: Observer = .{};
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const hub = &fixture.hub;
+
+    hub.publishEvent("tool", "lead", "read", "historical local", "historical local output", false);
+    hub.publishEvent("tool", "main", "write", "historical remote", "historical remote output", true);
+
+    // Resume replays all historical tool traces, including the local agent's.
+    // It must also move the cursor past history before live watching starts.
+    hub.restoreEvents("lead");
+    try std.testing.expectEqual(@as(usize, 2), hub.traces.items.len);
+    try std.testing.expectEqualStrings("lead", hub.traces.items[0].agent_name);
+    try std.testing.expectEqualStrings("historical local output", hub.traces.items[0].full_output);
+    try std.testing.expectEqualStrings("main", hub.traces.items[1].agent_name);
+
+    hub.recordTrace("lead", "read", "live local", "live local output", false);
+    hub.publishEvent("tool", "lead", "read", "live local", "live local output", false);
+    try fixture.drain(&observer, Observer.receive);
+
+    try std.testing.expectEqual(@as(usize, 1), observer.count);
+    try std.testing.expectEqual(@as(usize, 3), hub.traces.items.len);
+    try std.testing.expectEqualStrings("live local output", hub.traces.items[2].full_output);
+}
+
 test "event log does not duplicate a non-main session's own tool trace" {
     const Observer = struct {
         count: usize = 0,
@@ -135,6 +170,27 @@ test "event log tails 1200 events in batches without retaining per-event history
     try std.testing.expectEqual(0, fixture.hub.traces.items.len);
     try std.testing.expect(live <= initial_live + 4096);
     try std.testing.expect(accounting.allocated_bytes - before_idle_poll <= 4096);
+}
+
+test "event log does not swallow a valid record after a torn append" {
+    const io = std.testing.io;
+    var observer: NumberedEvents = .{};
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    fixture.hub.publishEvent("msg", "peer", "lead", "0", null, false);
+    const file = try fixture.tmp.dir.openFile(io, "events.jsonl", .{ .mode = .write_only });
+    defer file.close(io);
+    const end = try file.length(io);
+    const torn = "{\"kind\":\"msg\",\"agent\":\"peer\",\"target\":\"lead\",\"text\":";
+    try file.writePositionalAll(io, torn, end);
+
+    // A later append starts immediately after the torn bytes. The valid event
+    // still ends at a newline and must not be lost with the torn prefix.
+    fixture.hub.publishEvent("msg", "peer", "lead", "1", null, false);
+    try fixture.drain(&observer, NumberedEvents.receive);
+    try observer.expectCount(2);
 }
 
 test "event log waits for the newline of an incomplete trailing record" {

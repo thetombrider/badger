@@ -832,6 +832,11 @@ pub fn main(init: std.process.Init) !void {
     main_agent.publish_tool_events = true;
 
     if (parsed.continue_latest or parsed.resume_id != null) {
+        // Replay historical tool traces before the live watcher starts. The
+        // restore cursor prevents those same records from being delivered
+        // again, while restoreEvents retains the local agent's traces too.
+        hub.restoreEvents(my_name);
+
         var saved = try badger.session.loadSession(gpa, io, session_id, my_name);
         defer {
             for (saved.items) |*message| message.deinit(gpa);

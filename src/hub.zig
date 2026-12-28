@@ -373,16 +373,16 @@ pub const AgentHub = struct {
         // Foreground refreshes and the watcher share one cursor.
         self.event_poll_mutex.lockUncancelable(self.io);
         defer self.event_poll_mutex.unlock(self.io);
-        self.tailEvents(self.local_agent_name);
+        self.tailEvents(self.local_agent_name, false);
     }
 
-    /// Restore remote tool traces without displaying historical bus events.
+    /// Restore all historical tool traces without displaying historical bus events.
     /// Call on a new hub, before starting its watcher.
     pub fn restoreEvents(self: *AgentHub, local_agent_name: []const u8) void {
-        self.tailEvents(local_agent_name);
+        self.tailEvents(local_agent_name, true);
     }
 
-    fn tailEvents(self: *AgentHub, local_agent_name: ?[]const u8) void {
+    fn tailEvents(self: *AgentHub, local_agent_name: ?[]const u8, restoring: bool) void {
         const path = std.fs.path.join(self.gpa, &.{ self.bus_dir, "events.jsonl" }) catch return;
         defer self.gpa.free(path);
         const file = Io.Dir.cwd().openFile(self.io, path, .{}) catch return;
@@ -400,46 +400,74 @@ pub const AgentHub = struct {
             _ = reader.interface.streamDelimiter(&line.writer, '\n') catch return;
             reader.interface.toss(1);
             self.events_offset = reader.logicalPos();
-            self.consumeEvent(line.written(), local_agent_name);
+            self.consumeEvent(line.written(), local_agent_name, restoring);
         }
     }
 
-    fn consumeEvent(self: *AgentHub, raw: []const u8, local_agent_name: ?[]const u8) void {
-        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return;
+    fn consumeEvent(
+        self: *AgentHub,
+        raw: []const u8,
+        local_agent_name: ?[]const u8,
+        restoring: bool,
+    ) void {
+        // A torn append can be followed immediately by a complete append. In
+        // that case the newline-delimited buffer contains both records and the
+        // full parse fails. Try each later object boundary so the valid suffix
+        // is not swallowed with the torn prefix.
+        if (self.consumeEventRecord(raw, local_agent_name, restoring)) return;
+        var start: usize = 1;
+        while (std.mem.indexOfScalarPos(u8, raw, start, '{')) |pos| {
+            if (self.consumeEventRecord(raw[pos..], local_agent_name, restoring)) return;
+            start = pos + 1;
+        }
+    }
+
+    fn consumeEventRecord(
+        self: *AgentHub,
+        raw: []const u8,
+        local_agent_name: ?[]const u8,
+        restoring: bool,
+    ) bool {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return false;
         defer parsed.deinit();
-        if (parsed.value != .object) return;
+        if (parsed.value != .object) return true;
         const obj = parsed.value.object;
 
-        const kind = getJsonStr(obj, "kind") orelse return;
-        const agent = getJsonStr(obj, "agent") orelse return;
+        const kind = getJsonStr(obj, "kind") orelse return true;
+        const agent = getJsonStr(obj, "agent") orelse return true;
         const target = getJsonStr(obj, "target") orelse "";
         const text = getJsonStr(obj, "text") orelse "";
         const is_err = if (obj.get("is_error")) |v| (v == .bool and v.bool) else false;
 
-        // Local tool calls are already recorded by Agent.runTurn.
+        // Local tool calls are already recorded by Agent.runTurn during live
+        // operation. Historical replay has no in-memory trace yet, so it must
+        // retain the local agent's entries too.
         const local = if (local_agent_name) |name| std.mem.eql(u8, agent, name) else false;
-        if (std.mem.eql(u8, kind, "tool") and !local) {
+        if (std.mem.eql(u8, kind, "tool") and (restoring or !local)) {
             const full = getJsonStr(obj, "full_output") orelse text;
             self.recordTrace(agent, target, text, full, is_err);
         }
 
-        if (self.event_cb) |cb| {
-            const kind_dup = self.gpa.dupe(u8, kind) catch return;
-            defer self.gpa.free(kind_dup);
-            const agent_dup = self.gpa.dupe(u8, agent) catch return;
-            defer self.gpa.free(agent_dup);
-            const target_dup = self.gpa.dupe(u8, target) catch return;
-            defer self.gpa.free(target_dup);
-            const text_dup = self.gpa.dupe(u8, text) catch return;
-            defer self.gpa.free(text_dup);
-            cb(self.event_ctx, .{
-                .kind = kind_dup,
-                .agent = agent_dup,
-                .target = target_dup,
-                .text = text_dup,
-                .is_error = is_err,
-            });
+        if (!restoring) {
+            if (self.event_cb) |cb| {
+                const kind_dup = self.gpa.dupe(u8, kind) catch return true;
+                defer self.gpa.free(kind_dup);
+                const agent_dup = self.gpa.dupe(u8, agent) catch return true;
+                defer self.gpa.free(agent_dup);
+                const target_dup = self.gpa.dupe(u8, target) catch return true;
+                defer self.gpa.free(target_dup);
+                const text_dup = self.gpa.dupe(u8, text) catch return true;
+                defer self.gpa.free(text_dup);
+                cb(self.event_ctx, .{
+                    .kind = kind_dup,
+                    .agent = agent_dup,
+                    .target = target_dup,
+                    .text = text_dup,
+                    .is_error = is_err,
+                });
+            }
         }
+        return true;
     }
 
     pub fn publishEvent(
