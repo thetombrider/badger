@@ -63,7 +63,12 @@ pub fn saveRoomRoot(gpa: std.mem.Allocator, io: Io, session_id: []const u8, root
 
     const path = try roomRootPath(gpa, session_id);
     defer gpa.free(path);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = root });
+    const stamp = Io.Clock.real.now(io).nanoseconds;
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}", .{ path, stamp });
+    defer gpa.free(tmp);
+    errdefer Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = root });
+    try Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), path, io);
 }
 
 pub fn loadRoomRoot(gpa: std.mem.Allocator, io: Io, session_id: []const u8) !?[]u8 {
@@ -152,17 +157,15 @@ fn nextJsonLine(gpa: std.mem.Allocator, reader: *Io.Reader) !JsonLine {
         else => return err,
     };
 
-    const next = reader.peek(1) catch |err| switch (err) {
-        error.EndOfStream => {
-            if (line_aw.written().len == 0) {
-                line_aw.deinit();
-                return .eof;
-            }
-            return .{ .line = try line_aw.toOwnedSlice() };
-        },
-        else => return err,
-    };
-    std.debug.assert(next[0] == '\n');
+    const buffered = reader.buffered();
+    if (buffered.len == 0) {
+        if (line_aw.written().len == 0) {
+            line_aw.deinit();
+            return .eof;
+        }
+        return .{ .line = try line_aw.toOwnedSlice() };
+    }
+    std.debug.assert(buffered[0] == '\n');
     reader.toss(1);
     return .{ .line = try line_aw.toOwnedSlice() };
 }
@@ -427,8 +430,8 @@ pub fn listSessions(gpa: std.mem.Allocator, io: Io) !std.ArrayList(SessionInfo) 
 
         try list.append(gpa, .{
             .id = try gpa.dupe(u8, id),
-            .message_count = try countFileLines(gpa, io, main_path),
-            .room_count = try countFileLines(gpa, io, r_path),
+            .message_count = countFileLines(gpa, io, main_path) catch 0,
+            .room_count = countFileLines(gpa, io, r_path) catch 0,
         });
     }
 
@@ -450,6 +453,137 @@ pub fn findLatestSessionId(gpa: std.mem.Allocator, io: Io) !?[]u8 {
     }
     if (list.items.len == 0) return null;
     return try gpa.dupe(u8, list.items[0].id);
+}
+
+test "nextJsonLine does not read past buffered EOF" {
+    const gpa = std.testing.allocator;
+    const RaceReader = struct {
+        reader: Io.Reader,
+        storage: [64]u8 = undefined,
+        reads: usize = 0,
+
+        fn init(self: *@This()) void {
+            self.reader = .{
+                .vtable = &.{ .stream = stream },
+                .buffer = &self.storage,
+                .seek = 0,
+                .end = 0,
+            };
+        }
+
+        fn stream(reader: *Io.Reader, writer: *Io.Writer, _: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", reader);
+            self.reads += 1;
+            return switch (self.reads) {
+                1 => blk: {
+                    const data = "{\"body\":\"old\"}";
+                    try writer.writeAll(data);
+                    break :blk data.len;
+                },
+                2 => error.EndOfStream,
+                3 => blk: {
+                    const data = "{";
+                    try writer.writeAll(data);
+                    break :blk data.len;
+                },
+                else => error.EndOfStream,
+            };
+        }
+    };
+
+    var source: RaceReader = .{ .reader = undefined };
+    source.init();
+    const first = try nextJsonLine(gpa, &source.reader);
+    try std.testing.expect(first == .line);
+    defer gpa.free(first.line);
+    try std.testing.expectEqualStrings("{\"body\":\"old\"}", first.line);
+    try std.testing.expectEqual(@as(usize, 2), source.reads);
+
+    const second = try nextJsonLine(gpa, &source.reader);
+    try std.testing.expect(second == .line);
+    defer gpa.free(second.line);
+    try std.testing.expectEqualStrings("{", second.line);
+}
+
+test "room root metadata never exposes an empty marker during concurrent reads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sid = "s-test-room-root-atomic-001";
+    const sdir = try sessionDirPath(gpa, sid);
+    defer gpa.free(sdir);
+    defer Io.Dir.cwd().deleteTree(io, sdir) catch {};
+    const first_root = "/tmp/badger-room-root-a";
+    try saveRoomRoot(gpa, io, sid, first_root);
+
+    var failed = std.atomic.Value(bool).init(false);
+    const writer = struct {
+        fn run(flag: *std.atomic.Value(bool), session_id: []const u8) void {
+            for (0..2000) |i| {
+                const root = if (i % 2 == 0) "/tmp/badger-room-root-a" else "/tmp/badger-room-root-b";
+                saveRoomRoot(std.testing.allocator, std.testing.io, session_id, root) catch {
+                    flag.store(true, .seq_cst);
+                    return;
+                };
+            }
+        }
+    };
+    const reader = struct {
+        fn run(flag: *std.atomic.Value(bool), session_id: []const u8) void {
+            for (0..10000) |_| {
+                const root = loadRoomRoot(std.testing.allocator, std.testing.io, session_id) catch {
+                    flag.store(true, .seq_cst);
+                    return;
+                } orelse {
+                    flag.store(true, .seq_cst);
+                    return;
+                };
+                defer std.testing.allocator.free(root);
+                if (!std.mem.eql(u8, root, "/tmp/badger-room-root-a") and
+                    !std.mem.eql(u8, root, "/tmp/badger-room-root-b"))
+                {
+                    flag.store(true, .seq_cst);
+                    return;
+                }
+            }
+        }
+    };
+    var write_thread = try std.Thread.spawn(.{}, writer.run, .{ &failed, sid });
+    var read_thread = try std.Thread.spawn(.{}, reader.run, .{ &failed, sid });
+    write_thread.join();
+    read_thread.join();
+    try std.testing.expect(!failed.load(.seq_cst));
+}
+
+test "session listing ignores unreadable transcript counts" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const good_sid = "s-test-list-good-001";
+    const bad_sid = "s-test-list-bad-001";
+    const good_dir = try sessionDirPath(gpa, good_sid);
+    defer gpa.free(good_dir);
+    const bad_dir = try sessionDirPath(gpa, bad_sid);
+    defer gpa.free(bad_dir);
+    defer Io.Dir.cwd().deleteTree(io, good_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, bad_dir) catch {};
+
+    try appendMessage(gpa, io, good_sid, "main", .{ .role = .user, .content = @constCast("readable") });
+    const unreadable = try std.fmt.allocPrint(gpa, "{s}/agents/main.jsonl", .{bad_dir});
+    defer gpa.free(unreadable);
+    try Io.Dir.cwd().createDirPath(io, unreadable);
+
+    var sessions = try listSessions(gpa, io);
+    defer {
+        for (sessions.items) |*info| info.deinit(gpa);
+        sessions.deinit(gpa);
+    }
+    var found_good = false;
+    var found_bad = false;
+    for (sessions.items) |info| {
+        if (std.mem.eql(u8, info.id, good_sid)) found_good = true;
+        if (std.mem.eql(u8, info.id, bad_sid)) found_bad = true;
+    }
+    try std.testing.expect(found_good);
+    try std.testing.expect(found_bad);
 }
 
 test "room append preserves existing bytes beyond the old 8 MiB limit" {
