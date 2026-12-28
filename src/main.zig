@@ -232,6 +232,13 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
     };
 }
 
+fn isDashLeadingText(arg: []const u8) bool {
+    // A Markdown bullet or rule is not an option name. Leave ambiguous text
+    // such as `--example` to the explicit `--` separator.
+    const rest = std.mem.trimStart(u8, arg, "-");
+    return if (rest.len == 0) arg.len >= 3 else std.ascii.isWhitespace(rest[0]);
+}
+
 fn parseCommand(comptime cmd: Command, args: []const []const u8, command_index: usize) !ParsedArgs {
     var out: @FieldType(ParsedArgs, @tagName(cmd)) = .{};
     var positional: usize = 0;
@@ -264,7 +271,14 @@ fn parseCommand(comptime cmd: Command, args: []const []const u8, command_index: 
                 }
                 continue;
             }
-            if (arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
+            if (arg.len > 1 and arg[0] == '-') {
+                const free_text_slot = switch (cmd) {
+                    .interactive, .ask => positional == 0,
+                    .send => positional == 1,
+                    else => false,
+                };
+                if (!free_text_slot or !isDashLeadingText(arg)) return error.UnknownFlag;
+            }
         }
         const slot: *?[]const u8 = switch (cmd) {
             .interactive, .ask => if (positional == 0) &out.conversation.prompt else return error.UnexpectedArgument,
@@ -356,6 +370,8 @@ fn printHelp(io: Io) void {
         \\  --stream-json         NDJSON streaming events for `ask` (delta, tool, done)
         \\  -v, --version         Print version
         \\  -h, --help            Show this help
+        \\  --                   End options. Put it before a prompt or message that looks like a flag.
+        \\                       Example: badger send reviewer -- "--literal message"
         \\
     ;
     Io.File.stdout().writeStreamingAll(io, text) catch {};
@@ -1030,6 +1046,37 @@ test "parseArgs rejects unknown flags, misplaced flags, and invalid values" {
         errdefer std.debug.print("argv: {any}\n", .{case.args});
         try std.testing.expectError(case.err, parseArgs(case.args));
     }
+}
+
+test "parseArgs preserves dash-leading prompts and messages without swallowing flags" {
+    const cases = [_]struct { args: []const []const u8, want: []const u8 }{
+        .{ .args = &.{ "badger", "send", "reviewer", "- fix the parser test", "--json" }, .want = "- fix the parser test" },
+        .{ .args = &.{ "badger", "ask", "- first\n- second", "--json" }, .want = "- first\n- second" },
+        .{ .args = &.{ "badger", "-\tinteractive bullet" }, .want = "-\tinteractive bullet" },
+        .{ .args = &.{ "badger", "ask", "---" }, .want = "---" },
+        .{ .args = &.{ "badger", "---\nheading" }, .want = "---\nheading" },
+        .{ .args = &.{ "badger", "ask", "--", "--typo" }, .want = "--typo" },
+        .{ .args = &.{ "badger", "send", "reviewer", "--", "--clean" }, .want = "--clean" },
+    };
+    for (cases) |case| {
+        const parsed = try parseArgs(case.args);
+        const text = switch (parsed) {
+            .interactive => |opts| opts.conversation.prompt,
+            .ask => |opts| opts.conversation.prompt,
+            .send => |opts| opts.body,
+            else => unreachable,
+        };
+        try std.testing.expectEqualStrings(case.want, text.?);
+    }
+    const invalid = [_]struct { args: []const []const u8, err: anyerror = error.UnknownFlag }{
+        .{ .args = &.{ "badger", "ask", "--typo value" } },
+        .{ .args = &.{ "badger", "-x" } },
+        .{ .args = &.{ "badger", "send", "reviewer", "--typo" } },
+        .{ .args = &.{ "badger", "send", "- not a recipient", "body" } },
+        .{ .args = &.{ "badger", "wait", "---" } },
+        .{ .args = &.{ "badger", "send", "reviewer", "--clean" }, .err = error.UnsupportedFlag },
+    };
+    for (invalid) |case| try std.testing.expectError(case.err, parseArgs(case.args));
 }
 
 test "parseArgs retains typed flag values, aliases, and plugin tails" {
