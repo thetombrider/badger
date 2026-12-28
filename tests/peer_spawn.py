@@ -116,6 +116,11 @@ class PeerSpawnTests(unittest.TestCase):
                     request = None
                 listing = json.loads(self.run_command(self.binary, "ls", "--session", SESSION, "--json"))
                 peer = next((p for p in listing["peers"] if p["name"] == PEER), {})
+                # Inspect only the fixture peer, while it is still running.
+                peer_pid = peer.get("pid", 0)
+                peer_command = None
+                if peer_pid > 0:
+                    peer_command = self.run_command("ps", "-ww", "-p", str(peer_pid), "-o", "command=")
                 room = self.run_command(self.binary, "read", "--session", SESSION, "--json", "--wait-ms", "2000")
                 self.server.finish_ask.set()
                 stdout, stderr = proc.communicate(timeout=TIMEOUT)
@@ -144,6 +149,11 @@ class PeerSpawnTests(unittest.TestCase):
             # Spawn creates a placeholder PID=0; only the child can register its PID.
             self.assertGreater(peer.get("pid", 0), 0, listing)
             self.assertTrue(peer["alive"], listing)
+        with self.subTest(check="peer command line contains no credentials"):
+            self.assertIsNotNone(peer_command, "Peer did not register a PID")
+            self.assertTrue(peer_command.strip(), "Could not read the fixture peer's command line")
+            self.assertFalse("--api-key" in peer_command or FAKE_KEY in peer_command,
+                             "Fixture peer command line exposed the API key")
         with self.subTest(check="peer Azure request"):
             self.assertIsNotNone(request, "Peer never reached the loopback model")
             path, uses_fake_key = request
