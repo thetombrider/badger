@@ -11,6 +11,13 @@ const McpManager = @import("mcp.zig").McpManager;
 const ToolCallContext = @import("plugins.zig").ToolCallContext;
 const session = @import("session.zig");
 
+pub const default_system_prompt =
+    \\You are badger, a concise, capable coding agent running in a terminal.
+    \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
+    \\You can collaborate with sibling peer agents using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Use `restart_agent` to give a completed peer a new task in the same process.
+    \\Be direct and accurate. Prefer minimal edits and verify your work.
+;
+
 pub const AgentCallbacks = struct {
     ctx: ?*anyopaque = null,
     on_text_delta: ?*const fn (ctx: ?*anyopaque, chunk: []const u8) void = null,
@@ -69,16 +76,7 @@ pub const Agent = struct {
         };
         errdefer self.deinit();
 
-        const sys = if (custom_system_prompt) |sp|
-            try std.fmt.allocPrint(gpa, "{s}\n\nYour peer name on the multi-process agent bus is '{s}'. You can spawn sibling peer processes with spawn_agent and chat directly with any peer via send_message / read_messages / list_agents.", .{ sp, name })
-        else
-            try std.fmt.allocPrint(gpa,
-                \\You are badger, a concise, capable coding agent running in a terminal.
-                \\Your peer name on the multi-process agent bus is '{s}'.
-                \\Use the provided tools to inspect files, make targeted edits, and verify changes with commands.
-                \\You can collaborate with sibling peer agents using `spawn_agent`, `send_message`, `read_messages`, and `list_agents`. Use `restart_agent` to give a completed peer a new task in the same process.
-                \\Be direct and accurate. Prefer minimal edits and verify your work.
-            , .{name});
+        const sys = try std.fmt.allocPrint(gpa, "{s}\n\nYour peer name on the multi-process agent bus is '{s}'. You can spawn sibling peer processes with spawn_agent and chat directly with any peer via send_message / read_messages / list_agents.", .{ custom_system_prompt orelse default_system_prompt, name });
 
         try self.messages.append(gpa, .{
             .role = .system,

@@ -41,6 +41,21 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const manifest = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
+        .gpa = b.allocator,
+        .arena = b.allocator,
+        .source = @embedFile("build.zig.zon"),
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch |err| {
+        if (err == error.ParseZon) diagnostics.log("build.zig.zon");
+        @panic("unable to read version from build.zig.zon");
+    };
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", manifest.version);
+    mod.addOptions("build_options", options);
+
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business
@@ -139,6 +154,20 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+
+    // The Python TLS fixture supplies the endpoint, CA file, and test clocks.
+    const tls_probe = b.addExecutable(.{
+        .name = "provider-tls-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/provider_tls_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "badger", .module = mod }},
+        }),
+    });
+    const run_tls_probe = b.addRunArtifact(tls_probe);
+    run_tls_probe.addPassthruArgs();
+    b.step("tls-probe", "Run the provider TLS integration probe").dependOn(&run_tls_probe.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

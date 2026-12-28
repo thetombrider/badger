@@ -1,7 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
 const types = @import("types.zig");
-const config = @import("config.zig");
+const skill_uri = @import("skill_uri.zig");
+const workspace = @import("workspace.zig");
 
 pub const ToolOutcome = struct {
     summary: []u8,
@@ -106,7 +107,7 @@ pub fn executeBuiltin(
     name: []const u8,
     arguments_json: []const u8,
 ) !?ToolOutcome {
-    if (std.mem.eql(u8, name, "read_file")) return try execReadFile(gpa, io, arguments_json);
+    if (std.mem.eql(u8, name, "read_file")) return try execReadFile(gpa, io, arguments_json, null);
     if (std.mem.eql(u8, name, "write_file")) return try execWriteFile(gpa, io, arguments_json);
     if (std.mem.eql(u8, name, "edit_file")) return try execEditFile(gpa, io, arguments_json);
     if (std.mem.eql(u8, name, "list_files")) return try execListFiles(gpa, io, arguments_json);
@@ -139,7 +140,7 @@ fn errOutcome(gpa: std.mem.Allocator, summary_fmt: []const u8, msg: []const u8) 
     };
 }
 
-fn execReadFile(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8) !ToolOutcome {
+pub fn execReadFile(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8, plugins: ?skill_uri.PluginLookup) !ToolOutcome {
     var parsed = parseArgsObj(gpa, arguments_json) catch return errOutcome(gpa, "read_file (invalid json)", "Invalid JSON arguments");
     defer parsed.deinit();
 
@@ -153,16 +154,26 @@ fn execReadFile(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8) !Too
         break :blk if (l < 1) 250 else @intCast(l);
     };
 
-    const owned_data: ?[]u8 = if (config.readBuiltinSkill(path) != null)
-        null
-    else
-        Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(2 * 1024 * 1024)) catch |err| {
-            const msg = try std.fmt.allocPrint(gpa, "Failed to read '{s}': {s}", .{ path, @errorName(err) });
-            const sum = try std.fmt.allocPrint(gpa, "read_file {s} (error: {s})", .{ path, @errorName(err) });
-            return .{ .summary = sum, .output = msg, .is_error = true };
-        };
-    defer if (owned_data) |d| gpa.free(d);
-    const data: []const u8 = config.readBuiltinSkill(path) orelse owned_data.?;
+    var owned_data: ?[]u8 = null;
+    defer if (owned_data) |data| gpa.free(data);
+    const data = switch (skill_uri.resolve(path, plugins)) {
+        .file => blk: {
+            owned_data = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(2 * 1024 * 1024)) catch |err|
+                return readFileError(gpa, path, err);
+            break :blk owned_data.?;
+        },
+        .builtin => |body| body orelse return readFileError(gpa, path, error.FileNotFound),
+        // Plugin skills historically return their raw body as registered.
+        .plugin => |body| {
+            const summary = try std.fmt.allocPrint(gpa, "read_file {s}{s}", .{ path, if (body == null) " (not found)" else "" });
+            errdefer gpa.free(summary);
+            return .{
+                .summary = summary,
+                .output = if (body) |content| try gpa.dupe(u8, content) else try std.fmt.allocPrint(gpa, "Plugin skill not found or plugin disabled: {s}", .{path}),
+                .is_error = body == null,
+            };
+        },
+    };
 
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -189,6 +200,16 @@ fn execReadFile(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8) !Too
         .summary = summary,
         .output = try aw.toOwnedSlice(),
         .is_error = false,
+    };
+}
+
+fn readFileError(gpa: std.mem.Allocator, path: []const u8, err: anyerror) !ToolOutcome {
+    const summary = try std.fmt.allocPrint(gpa, "read_file {s} (error: {s})", .{ path, @errorName(err) });
+    errdefer gpa.free(summary);
+    return .{
+        .summary = summary,
+        .output = try std.fmt.allocPrint(gpa, "Failed to read '{s}': {s}", .{ path, @errorName(err) }),
+        .is_error = true,
     };
 }
 
@@ -264,14 +285,6 @@ fn execEditFile(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8) !Too
     return .{ .summary = summary, .output = out, .is_error = false };
 }
 
-fn shouldSkipDir(name: []const u8) bool {
-    return std.mem.eql(u8, name, ".git") or
-        std.mem.eql(u8, name, "node_modules") or
-        std.mem.eql(u8, name, ".zig-cache") or
-        std.mem.eql(u8, name, "zig-out") or
-        std.mem.eql(u8, name, "target");
-}
-
 fn execListFiles(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8) !ToolOutcome {
     var parsed = parseArgsObj(gpa, arguments_json) catch return errOutcome(gpa, "list_files (invalid json)", "Invalid JSON arguments");
     defer parsed.deinit();
@@ -303,7 +316,7 @@ fn execListFiles(gpa: std.mem.Allocator, io: Io, arguments_json: []const u8) !To
         var skip = false;
         var segs = std.mem.splitScalar(u8, entry.path, '/');
         while (segs.next()) |seg| {
-            if (shouldSkipDir(seg)) {
+            if (workspace.isIgnoredWorkspaceDir(seg)) {
                 skip = true;
                 break;
             }

@@ -69,12 +69,13 @@ class PeerLaunchFailureTests(unittest.TestCase):
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 [ "$#" -gt 1 ] || exit 2
 shift
-printf '%s\\n' "$@" > worker-argv""")
+printf '%s\\000' "$@" > worker-argv""")
         workspace = ("--worktree",) if worktree else ()
         result = subprocess.run(self.spawn_command("--provider", "ollama", *workspace), cwd=self.repo,
                                 env=self.env, capture_output=True, text=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return (self.repo / "worker-argv").read_text().splitlines()
+        # The pane startup prompt is one argument, even when it contains newlines.
+        return (self.repo / "worker-argv").read_bytes().decode().removesuffix("\0").split("\0")
 
     def wait_for_file(self, path):
         deadline = time.monotonic() + 4

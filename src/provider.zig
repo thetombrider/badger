@@ -1,4 +1,5 @@
 const std = @import("std");
+const user_agent = "badger/" ++ @import("build_options").version;
 const Io = std.Io;
 const types = @import("types.zig");
 
@@ -933,7 +934,7 @@ fn streamAttempt(
         else
             try std.fmt.allocPrint(gpa, "ses_{s}", .{sid});
         try extra_headers.append(gpa, .{ .name = "x-opencode-session", .value = opencode_ses.? });
-        try extra_headers.append(gpa, .{ .name = "user-agent", .value = "badger/0.1.0" });
+        try extra_headers.append(gpa, .{ .name = "user-agent", .value = user_agent });
     }
 
     for (config.extra_headers) |h| {
@@ -1162,7 +1163,7 @@ test "ProviderClient reuses a TCP connection for token retry and sequential HTTP
             try std.testing.expectEqualStrings("/v1/chat/completions", req.head.target);
             try TestHttp.expectHeader(&req, "authorization", "Bearer fake-chat-key");
             try TestHttp.expectHeader(&req, "x-opencode-session", "ses_fixture");
-            try TestHttp.expectHeader(&req, "user-agent", "badger/0.1.0");
+            try TestHttp.expectHeader(&req, "user-agent", user_agent);
             var payload_buf: [4096]u8 = undefined;
             var payload = try TestHttp.requestBody(&req, &payload_buf);
             try std.testing.expect(std.mem.indexOf(u8, payload, "\"max_tokens\"") != null);

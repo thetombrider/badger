@@ -3,6 +3,8 @@ const Io = std.Io;
 const types = @import("types.zig");
 const fs_atomic = @import("fs_atomic.zig");
 const hooks = @import("hooks.zig");
+const skill_uri = @import("skill_uri.zig");
+const workspace = @import("workspace.zig");
 
 const config_file_limit = 512 * 1024;
 
@@ -1094,15 +1096,6 @@ pub fn loadWorkspaceInstructions(gpa: std.mem.Allocator, io: Io, home_dir: ?[]co
     return try aw.toOwnedSlice();
 }
 
-const BUILTIN_BADGER_PLUGINS_SKILL = @embedFile("builtin_skills/badger-plugins/SKILL.md");
-
-pub fn readBuiltinSkill(path: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, path, "builtin://skills/badger-plugins/SKILL.md")) {
-        return BUILTIN_BADGER_PLUGINS_SKILL;
-    }
-    return null;
-}
-
 /// Discovers SKILL.md skills from `.badger/skills/`, `.agents/skills/`, `~/.badger/skills/`,
 /// plus built-in default skills shipped with badger (overridable by local/global skills).
 pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !std.ArrayList(SkillEntry) {
@@ -1121,7 +1114,8 @@ pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !st
     }
 
     // Built-in default skills (only added if not overridden by workspace/global skill)
-    appendBuiltinSkill(gpa, "badger-plugins", "builtin://skills/badger-plugins/SKILL.md", BUILTIN_BADGER_PLUGINS_SKILL, &skills) catch {};
+    const bundled = skill_uri.badger_plugins;
+    appendBuiltinSkill(gpa, bundled.name, bundled.uri, bundled.content, &skills) catch {};
 
     return skills;
 }
@@ -1255,18 +1249,6 @@ pub fn scanWorkspaceFiles(gpa: std.mem.Allocator, io: Io, max_files: usize) !std
     return files;
 }
 
-fn shouldSkipDir(name: []const u8) bool {
-    return std.mem.eql(u8, name, ".git") or
-        std.mem.eql(u8, name, ".zig-cache") or
-        std.mem.eql(u8, name, "zig-out") or
-        std.mem.eql(u8, name, "node_modules") or
-        std.mem.eql(u8, name, ".badger") or
-        std.mem.eql(u8, name, ".zagent") or
-        std.mem.eql(u8, name, "target") or
-        std.mem.eql(u8, name, "dist") or
-        std.mem.eql(u8, name, ".next");
-}
-
 fn walkWorkspaceDir(
     gpa: std.mem.Allocator,
     io: Io,
@@ -1284,7 +1266,7 @@ fn walkWorkspaceDir(
     while (try it.next(io)) |entry| {
         if (out.items.len >= max_files) break;
         if (entry.kind == .directory) {
-            if (shouldSkipDir(entry.name)) continue;
+            if (workspace.isIgnoredWorkspaceDir(entry.name)) continue;
             const sub = if (rel_dir.len == 0)
                 try gpa.dupe(u8, entry.name)
             else

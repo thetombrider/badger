@@ -698,10 +698,11 @@ fn printHeader(cli: *CliContext) void {
     const model = cli.agent.provider_config.model;
     const provider = cli.agent.provider_config.preset.asString();
     const model_fmt = "{s} ({s})";
+    const version_label = "v" ++ @import("build_options").version;
 
     var plain_aw: Io.Writer.Allocating = .init(cli.gpa);
     defer plain_aw.deinit();
-    plain_aw.writer.print("badger v0.1.0  ·  {s}  ·  " ++ model_fmt, .{
+    plain_aw.writer.print("badger " ++ version_label ++ "  ·  {s}  ·  " ++ model_fmt, .{
         cli.agent.name,
         model,
         provider,
@@ -713,7 +714,7 @@ fn printHeader(cli: *CliContext) void {
 
     if (utf8DisplayCols(plain_aw.written()) <= avail) {
         out.writer.print(
-            "  {s}{s}badger{s} {s}v0.1.0{s}  {s}·{s}  {s}{s}{s}  {s}·{s}  {s}" ++ model_fmt ++ "{s}\n",
+            "  {s}{s}badger{s} {s}" ++ version_label ++ "{s}  {s}·{s}  {s}{s}{s}  {s}·{s}  {s}" ++ model_fmt ++ "{s}\n",
             .{
                 md.BOLD,         md.FG_HEADING, md.RESET,
                 md.FG_DIM,       md.RESET,      md.FG_DIM,

@@ -27,7 +27,8 @@ pub const LoadedCredential = struct {
 };
 
 /// Saves an API key for `provider_name` in the OS keychain (macOS Keychain / Linux Secret Service)
-/// and falls back to `~/.badger/auth.json` with `0600` permissions if the OS keychain is unavailable.
+/// and falls back to `~/.badger/auth.json` with `0600` permissions if the OS keychain cannot save it.
+/// On macOS, fallback returns an error if Keychain could still take precedence over the file.
 pub fn saveApiKey(
     gpa: std.mem.Allocator,
     io: Io,
@@ -36,9 +37,7 @@ pub fn saveApiKey(
     api_key: []const u8,
 ) !StoreBackend {
     if (builtin.os.tag == .macos) {
-        if (saveMacOsKeychain(gpa, io, provider_name, api_key)) {
-            return .keychain;
-        }
+        return saveMacOsApiKey(gpa, io, home_dir, provider_name, api_key, null);
     } else if (builtin.os.tag == .linux) {
         if (saveLinuxSecretService(io, provider_name, api_key)) {
             return .secret_service;
@@ -57,7 +56,7 @@ pub fn loadApiKey(
     provider_name: []const u8,
 ) ?LoadedCredential {
     if (builtin.os.tag == .macos) {
-        if (loadMacOsKeychain(gpa, io, provider_name)) |k| {
+        if (loadMacOsKeychain(gpa, io, provider_name, null)) |k| {
             return .{ .key = k, .backend = .keychain };
         }
     } else if (builtin.os.tag == .linux) {
@@ -97,23 +96,138 @@ pub fn deleteApiKey(
     deleteAuthFileKey(gpa, io, home_dir, provider_name) catch {};
 }
 
-fn saveMacOsKeychain(gpa: std.mem.Allocator, io: Io, provider_name: []const u8, api_key: []const u8) bool {
-    const res = std.process.run(gpa, io, .{
-        .argv = &.{ "security", "add-generic-password", "-U", "-a", provider_name, "-s", "badger", "-w", api_key },
-    }) catch return false;
-    defer {
-        gpa.free(res.stdout);
-        gpa.free(res.stderr);
+const security = "/usr/bin/security";
+const keychain_save_argv = &.{ security, "-i", "-q" }; // Exactly one command, then EOF.
+
+fn saveMacOsApiKey(
+    gpa: std.mem.Allocator,
+    io: Io,
+    home_dir: ?[]const u8,
+    provider_name: []const u8,
+    api_key: []const u8,
+    keychain: ?[]const u8,
+) !StoreBackend {
+    if (saveMacOsKeychain(io, provider_name, api_key, keychain)) return .keychain;
+
+    // A failed upsert is not evidence that the old item is absent. Check
+    // metadata (no password read) and distinguish not-found from other errors.
+    const shadows_file = try keychainEntryCommand(gpa, io, .find, provider_name, keychain);
+    if (api_key.len == 0) return error.EmptyCredential;
+    try saveAuthFileKey(gpa, io, home_dir, provider_name, api_key);
+
+    // Never retire the old item until the replacement file is in place. Do
+    // not report success if removal failed or another matching item shadows it.
+    if (shadows_file) _ = try keychainEntryCommand(gpa, io, .delete, provider_name, keychain);
+    if (try keychainEntryCommand(gpa, io, .find, provider_name, keychain)) return error.AuthFileCredentialShadowed;
+    return .auth_file;
+}
+
+fn keychainEntryCommand(
+    gpa: std.mem.Allocator,
+    io: Io,
+    op: enum { find, delete },
+    provider: []const u8,
+    keychain: ?[]const u8,
+) !bool {
+    const command = switch (op) {
+        .find => "find-generic-password",
+        .delete => "delete-generic-password",
+    };
+    const argv = [_][]const u8{ security, command, "-a", provider, "-s", "badger", keychain orelse "" };
+    const res = try std.process.run(gpa, io, .{ .argv = if (keychain == null) argv[0 .. argv.len - 1] else &argv });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    if (res.term == .exited) switch (res.term.exited) {
+        0 => return true,
+        // security returns errSecItemNotFound (-25300) modulo 256.
+        44 => return false,
+        else => {},
+    };
+    return switch (op) {
+        .find => error.KeychainLookupFailed,
+        .delete => error.KeychainDeleteFailed,
+    };
+}
+
+// security's interactive reader has a 4 KiB buffer. Leave room for its NUL;
+// a truncated line could store a truncated key and still report success.
+const keychain_line_limit = 4095;
+
+fn keychainSaveCommand(buf: []u8, provider_name: []const u8, api_key: []const u8, keychain: ?[]const u8) ![]const u8 {
+    var writer: Io.Writer = .fixed(buf[0..@min(buf.len, keychain_line_limit)]);
+    try writer.writeAll("add-generic-password -U -a ");
+    try writeKeychainArgument(&writer, provider_name);
+    // -X takes hex password data. No byte of the key can change the command
+    // grammar, and security never receives the password in process argv.
+    try writer.writeAll(" -s badger -X \"");
+    for (api_key) |byte| try writer.writeAll(&std.fmt.hex(byte));
+    try writer.writeByte('"');
+    if (keychain) |path| {
+        try writer.writeByte(' ');
+        try writeKeychainArgument(&writer, path);
     }
-    return switch (res.term) {
+    try writer.writeByte('\n');
+    return writer.buffered();
+}
+
+fn writeKeychainArgument(writer: *Io.Writer, arg: []const u8) !void {
+    try writer.writeByte('"');
+    for (arg) |byte| {
+        if (std.ascii.isControl(byte)) return error.InvalidKeychainArgument;
+        if (byte == '"' or byte == '\\') try writer.writeByte('\\');
+        try writer.writeByte(byte);
+    }
+    try writer.writeByte('"');
+}
+
+fn saveMacOsKeychain(io: Io, provider_name: []const u8, api_key: []const u8, keychain: ?[]const u8) bool {
+    var buf: [keychain_line_limit]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const command = keychainSaveCommand(&buf, provider_name, api_key, keychain) catch return false;
+    return runKeychainSave(io, command);
+}
+
+fn runKeychainSave(io: Io, command: []const u8) bool {
+    var child = std.process.spawn(io, .{
+        .argv = keychain_save_argv,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false;
+    defer child.kill(io);
+
+    const stdin_file = child.stdin.?;
+    stdin_file.writeStreamingAll(io, command) catch return false;
+    stdin_file.close(io);
+    child.stdin = null;
+    return switch (child.wait(io) catch return false) {
         .exited => |c| c == 0,
         else => false,
     };
 }
 
-fn loadMacOsKeychain(gpa: std.mem.Allocator, io: Io, provider_name: []const u8) ?[]u8 {
+test "Keychain save sends a single encoded command on stdin and no secret in argv" {
+    try std.testing.expectEqualSlices([]const u8, &.{ "/usr/bin/security", "-i", "-q" }, keychain_save_argv);
+    const cases = [_]struct { account: []const u8, key: []const u8, line: []const u8 }{
+        .{ .account = "openrouter", .key = "sk-test", .line = "add-generic-password -U -a \"openrouter\" -s badger -X \"736b2d74657374\"\n" },
+        .{ .account = "some \"quoted\" \\ account", .key = "-\"'\\\n\r\x00\xff", .line = "add-generic-password -U -a \"some \\\"quoted\\\" \\\\ account\" -s badger -X \"2d22275c0a0d00ff\"\n" },
+        .{ .account = "custom", .key = "", .line = "add-generic-password -U -a \"custom\" -s badger -X \"\"\n" },
+    };
+    var buf: [keychain_line_limit + 16]u8 = undefined;
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.line, try keychainSaveCommand(&buf, case.account, case.key, null));
+    }
+    for ([_][]const u8{ "bad\naccount", "bad\raccount", "bad\x00account" }) |account| {
+        try std.testing.expectError(error.InvalidKeychainArgument, keychainSaveCommand(&buf, account, "key", null));
+    }
+    const oversized: [2048]u8 = @splat('a');
+    try std.testing.expectError(error.WriteFailed, keychainSaveCommand(&buf, "custom", &oversized, null));
+}
+
+fn loadMacOsKeychain(gpa: std.mem.Allocator, io: Io, provider_name: []const u8, keychain: ?[]const u8) ?[]u8 {
+    const argv = [_][]const u8{ security, "find-generic-password", "-a", provider_name, "-s", "badger", "-w", keychain orelse "" };
     const res = std.process.run(gpa, io, .{
-        .argv = &.{ "security", "find-generic-password", "-a", provider_name, "-s", "badger", "-w" },
+        .argv = if (keychain == null) argv[0 .. argv.len - 1] else &argv,
     }) catch return null;
     defer {
         gpa.free(res.stdout);
@@ -577,6 +691,66 @@ pub fn runOpenRouterPkceLogin(gpa: std.mem.Allocator, io: Io, headless: bool) ![
     swriter.interface.flush() catch {};
 
     return try exchangeOpenRouterCode(gpa, io, code, &pair.verifier);
+}
+
+test "macOS Keychain fallback rotates long credentials only after the file is saved" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    const path = try std.fs.path.join(gpa, &.{ home, "disposable keychain.keychain-db" });
+    defer gpa.free(path);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+    const create = try std.process.run(gpa, io, .{ .argv = &.{ security, "create-keychain", "-p", "test-only", path }, .timeout = timeout });
+    defer gpa.free(create.stdout);
+    defer gpa.free(create.stderr);
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, create.term);
+    defer {
+        if (std.process.run(gpa, io, .{ .argv = &.{ security, "delete-keychain", path }, .timeout = timeout })) |remove| {
+            gpa.free(remove.stdout);
+            gpa.free(remove.stderr);
+        } else |_| {}
+    }
+
+    // Force the atomic replacement to fail without changing permissions or
+    // depending on whether the test process has elevated privileges.
+    try tmp.dir.createDirPath(io, "blocked/.badger/auth.json");
+    const blocked_home = try std.fs.path.join(gpa, &.{ home, "blocked" });
+    defer gpa.free(blocked_home);
+
+    const long_key: [3072]u8 = @splat('k');
+    const cases = [_]struct { provider: []const u8, old_key: ?[]const u8 }{
+        .{ .provider = "fallback-new", .old_key = null },
+        .{ .provider = "fallback-rotation", .old_key = "old-disposable-key" },
+    };
+    for (cases) |case| {
+        try t.expect(!try keychainEntryCommand(gpa, io, .find, case.provider, path));
+        if (case.old_key) |old| {
+            try t.expectEqual(StoreBackend.keychain, try saveMacOsApiKey(gpa, io, home, case.provider, old, path));
+            const duplicate = try std.fmt.allocPrint(gpa, "add-generic-password -a {s} -s badger -X 66616b65 \"{s}\"\n", .{ case.provider, path });
+            defer gpa.free(duplicate);
+            try t.expect(!runKeychainSave(io, duplicate)); // A failed security -i command must return nonzero at EOF.
+
+            for ([_]?[]const u8{ null, blocked_home }) |unwritable_home| {
+                if (saveMacOsApiKey(gpa, io, unwritable_home, case.provider, &long_key, path)) |_| {
+                    return error.TestUnexpectedResult;
+                } else |_| {}
+                const retained = loadMacOsKeychain(gpa, io, case.provider, path) orelse return error.TestUnexpectedResult;
+                defer gpa.free(retained);
+                try t.expectEqualStrings(old, retained);
+            }
+        }
+
+        try t.expectEqual(StoreBackend.auth_file, try saveMacOsApiKey(gpa, io, home, case.provider, &long_key, path));
+        try t.expect(loadMacOsKeychain(gpa, io, case.provider, path) == null);
+        const persisted = loadAuthFileKey(gpa, io, home, case.provider) orelse return error.TestUnexpectedResult;
+        defer gpa.free(persisted);
+        try t.expectEqualStrings(&long_key, persisted);
+    }
 }
 
 test "auth.json saves, loads, isolates providers, and deletes" {

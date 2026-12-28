@@ -123,7 +123,7 @@ def main():
             fixture.start()
             port = listener.getsockname()[1]
             subprocess.run([
-                "zig", "run", "--dep", "badger", "-Mroot=tests/provider_tls_probe.zig", "-Mbadger=src/root.zig", "--",
+                "zig", "build", "tls-probe", "--",
                 f"https://127.0.0.1:{port}/v1", str(trusted / "ca.pem"),
                 str(int(first_clock.timestamp())), str(int(renewed_clock.timestamp())),
             ], cwd=REPO, check=True, timeout=60)
