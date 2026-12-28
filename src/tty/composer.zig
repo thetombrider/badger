@@ -37,6 +37,9 @@ pub const TerminalUi = struct {
     prompt_cursor_row: usize = 0,
     // Display width of each prompt row above the cursor, then the cursor's column in its own row.
     prompt_row_widths: std.ArrayList(usize) = .empty,
+    // Keep the menu's footprint until the prompt is cleared or resized.
+    prompt_menu_extent: usize = 0,
+    prompt_top_padding: usize = 0,
     working_rule_up: usize = 0,
     prompt_size: TerminalSize = .{},
     prompt_text: []const u8 = "",
@@ -67,8 +70,11 @@ pub const TerminalUi = struct {
     }
 
     fn promptRowsAboveCursor(terminal: *const TerminalUi) usize {
-        if (terminal.prompt_row_widths.items.len == 0) return terminal.prompt_cursor_row;
-        return reflowedRowsAboveCursor(terminal.prompt_row_widths.items, stdoutCols());
+        const rows = if (terminal.prompt_row_widths.items.len == 0)
+            terminal.prompt_cursor_row
+        else
+            reflowedRowsAboveCursor(terminal.prompt_row_widths.items, stdoutCols());
+        return terminal.prompt_top_padding + rows;
     }
 
     pub fn clearInlinePromptLocked(terminal: *TerminalUi) void {
@@ -77,6 +83,8 @@ pub const TerminalUi = struct {
         writeStdoutUnlocked(inlinePromptErase(&erase_buf, terminal.promptRowsAboveCursor()), terminal.io);
         terminal.prompt_active = false;
         terminal.prompt_cursor_row = 0;
+        terminal.prompt_menu_extent = 0;
+        terminal.prompt_top_padding = 0;
     }
 
     pub fn workingTicks(terminal: *const TerminalUi) u64 {
@@ -322,18 +330,43 @@ pub const Prompt = struct {
         aw.writer.print("\x1b[{d}A\r\x1b[{d}G", .{ up_rows, cur_col }) catch return;
 
         if (redraw) aw.writer.writeAll(sync_update_end) catch return;
+
+        const cursor_row = card_rows + comp_layout.cur_row;
+        const frame_rows = cursor_row + up_rows + 1;
+        const top_padding = if (redraw and std.meta.eql(terminal.prompt_size, size))
+            terminal.prompt_menu_extent -| frame_rows
+        else
+            0;
+
+        // When the menu shrinks, move the shorter frame down so its footer stays
+        // in place. Keep the blank rows above it available if the menu grows again.
+        var frame = aw.toArrayList();
+        defer frame.deinit(terminal.gpa);
+        var body_start = frame_start;
+        if (top_padding > 0) {
+            var move_buf: [32]u8 = undefined;
+            const move = std.fmt.bufPrint(&move_buf, "\x1b[{d}B", .{top_padding}) catch return;
+            frame.insertSlice(terminal.gpa, body_start, move) catch return;
+            body_start += move.len;
+        }
+
         // Keep an owned snapshot for bus events that repaint from another thread.
         const snapshot = if (text.len > 0) terminal.gpa.dupe(u8, text) catch return else &.{};
         if (terminal.prompt_text.len > 0) terminal.gpa.free(terminal.prompt_text);
         terminal.prompt_text = snapshot;
         terminal.prompt_cursor = cursor;
         terminal.prompt_active = true;
-        terminal.prompt_cursor_row = card_rows + comp_layout.cur_row;
-        recordRowWidths(terminal.gpa, &terminal.prompt_row_widths, aw.written()[frame_start..], terminal.prompt_cursor_row, cur_col -| 1) catch
+        terminal.prompt_cursor_row = cursor_row;
+        terminal.prompt_top_padding = top_padding;
+        terminal.prompt_menu_extent = if (menu_rows > 0 or top_padding > 0)
+            @min(frame_rows + top_padding, size.rows)
+        else
+            0;
+        recordRowWidths(terminal.gpa, &terminal.prompt_row_widths, frame.items[body_start..], cursor_row, cur_col -| 1) catch
             terminal.prompt_row_widths.clearRetainingCapacity();
-        terminal.working_rule_up = terminal.prompt_cursor_row - top_rule_row;
+        terminal.working_rule_up = cursor_row - top_rule_row;
         terminal.prompt_size = size;
-        writeStdoutUnlocked(aw.written(), terminal.io);
+        writeStdoutUnlocked(frame.items, terminal.io);
     }
 
     pub fn clearInlinePromptAndPrintSubmitted(self: Prompt, text: []const u8) void {
