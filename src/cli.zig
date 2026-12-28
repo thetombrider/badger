@@ -54,6 +54,8 @@ pub const CliContext = struct {
     prompt_active: bool = false,
     picker_active: bool = false,
     prompt_cursor_row: usize = 0,
+    // Display width of each prompt row from the top through the cursor, whose width ends at the cursor.
+    prompt_row_widths: std.ArrayList(usize) = .empty,
     working_rule_up: usize = 0,
     prompt_size: TerminalSize = .{},
     prompt_text: []const u8 = "",
@@ -86,6 +88,7 @@ pub const CliContext = struct {
     pub fn deinit(self: *CliContext) void {
         if (self.git_branch) |branch| self.gpa.free(branch);
         if (self.prompt_text.len > 0) self.gpa.free(self.prompt_text);
+        self.prompt_row_widths.deinit(self.gpa);
         if (self.approval_overlay) |frame| self.gpa.free(frame);
         self.working_draft.deinit(self.gpa);
         for (self.queued_input.items) |line| self.gpa.free(line);
@@ -2798,7 +2801,8 @@ fn renderInlinePromptAtSizeLocked(cli: *CliContext, text: []const u8, cursor: us
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
     const redraw = cli.prompt_active;
-    if (redraw) beginInlineRedraw(&aw.writer, cli.prompt_cursor_row) catch return;
+    if (redraw) beginInlineRedraw(&aw.writer, promptRowsAboveCursor(cli)) catch return;
+    const frame_start = aw.written().len;
     var card_rows: usize = 0;
 
     // Persistent plugin widgets (Tier 1) rendered above the composer when no autocomplete menu is open
@@ -2904,6 +2908,8 @@ fn renderInlinePromptAtSizeLocked(cli: *CliContext, text: []const u8, cursor: us
     cli.prompt_cursor = cursor;
     cli.prompt_active = true;
     cli.prompt_cursor_row = card_rows + comp_layout.cur_row;
+    recordRowWidths(cli.gpa, &cli.prompt_row_widths, aw.written()[frame_start..], cli.prompt_cursor_row, cur_col -| 1) catch
+        cli.prompt_row_widths.clearRetainingCapacity();
     cli.working_rule_up = cli.prompt_cursor_row - top_rule_row;
     cli.prompt_size = size;
     CliContext.writeStdoutUnlocked(aw.written(), cli.io);
@@ -2985,15 +2991,52 @@ fn beginInlineRedraw(w: *Io.Writer, cursor_row: usize) !void {
 }
 
 fn inlinePromptErase(buf: []u8, cursor_row: usize) []const u8 {
-    const erase = "\r\x1b[J";
+    // Clearing from column 2 stops tmux from saving the old prompt to scrollback when it starts at the top row.
+    const erase = "\r\x1b[C\x1b[1K\x1b[J\r";
     if (cursor_row == 0) return erase;
     return std.fmt.bufPrint(buf, "\x1b[{d}A" ++ erase, .{cursor_row}) catch erase;
+}
+
+fn recordRowWidths(gpa: std.mem.Allocator, widths: *std.ArrayList(usize), frame: []const u8, cursor_row: usize, cursor_col: usize) !void {
+    widths.clearRetainingCapacity();
+    var rows = std.mem.splitScalar(u8, frame, '\n');
+    while (widths.items.len < cursor_row) {
+        const plain = try sanitizeTerminalText(gpa, rows.next() orelse break);
+        defer gpa.free(plain);
+        try widths.append(gpa, utf8DisplayCols(plain));
+    }
+    try widths.append(gpa, cursor_col);
+}
+
+/// Terminals rewrap rows on resize, so a row wider than `cols` now takes several.
+fn reflowedRowsAboveCursor(widths: []const usize, cols: usize) usize {
+    if (widths.len == 0) return 0;
+    var rows = widths[widths.len - 1] / cols;
+    for (widths[0 .. widths.len - 1]) |width| rows += @max(1, std.math.divCeil(usize, width, cols) catch 1);
+    return rows;
+}
+
+fn promptRowsAboveCursor(cli: *const CliContext) usize {
+    if (cli.prompt_row_widths.items.len == 0) return cli.prompt_cursor_row;
+    return reflowedRowsAboveCursor(cli.prompt_row_widths.items, stdoutCols());
+}
+
+test "prompt erase follows rows rewrapped by a resize" {
+    const gpa = std.testing.allocator;
+    var widths: std.ArrayList(usize) = .empty;
+    defer widths.deinit(gpa);
+    try recordRowWidths(gpa, &widths, "\x1b[2m" ++ @as([98]u8, @splat('-')) ++ "\x1b[0m\n  ┃ draft\n", 1, 9);
+    try std.testing.expectEqualSlices(usize, &.{ 98, 9 }, widths.items);
+    try std.testing.expectEqual(@as(usize, 1), reflowedRowsAboveCursor(widths.items, 100));
+    try std.testing.expectEqual(@as(usize, 2), reflowedRowsAboveCursor(widths.items, 50));
+    try std.testing.expectEqual(@as(usize, 3), reflowedRowsAboveCursor(widths.items, 40));
+    try std.testing.expectEqual(@as(usize, 1), reflowedRowsAboveCursor(widths.items, 200));
 }
 
 fn clearInlinePromptLocked(cli: *CliContext) void {
     if (!cli.prompt_active) return;
     var erase_buf: [32]u8 = undefined;
-    CliContext.writeStdoutUnlocked(inlinePromptErase(&erase_buf, cli.prompt_cursor_row), cli.io);
+    CliContext.writeStdoutUnlocked(inlinePromptErase(&erase_buf, promptRowsAboveCursor(cli)), cli.io);
     cli.prompt_active = false;
     cli.prompt_cursor_row = 0;
 }
