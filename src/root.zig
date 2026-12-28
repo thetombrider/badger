@@ -34,6 +34,7 @@ test {
     _ = plugins;
     _ = plugin_install;
     _ = session;
+    _ = @import("room_append_test.zig");
     _ = hub;
     _ = agent;
     _ = markdown;
