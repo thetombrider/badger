@@ -111,7 +111,7 @@ pub const Prompt = struct {
     agent_name: []const u8,
     hub: *ipc.IpcBus,
     ui_host: *ui.UiHost,
-    approval_active: *const std.atomic.Value(bool),
+    modal_active: *const bool, // Read under terminal.out_mutex.
     picker_active: *const bool,
     cancel_flag: *std.atomic.Value(bool),
     ctx: *anyopaque,
@@ -131,7 +131,7 @@ pub const Prompt = struct {
 
     pub fn refreshInlinePromptOnResizeLocked(self: Prompt) bool {
         const terminal = self.terminal;
-        if (!terminal.prompt_active or self.picker_active.* or self.approval_active.load(.acquire)) return false;
+        if (!terminal.prompt_active or self.picker_active.* or self.modal_active.*) return false;
         const size = termSize();
         if (std.meta.eql(terminal.prompt_size, size)) return false;
         self.renderInlinePromptAtSizeLocked(terminal.prompt_text, terminal.prompt_cursor, size);
@@ -362,7 +362,7 @@ pub const Prompt = struct {
     // Refresh only the status line. The active cursor and draft stay where they are.
     pub fn repaintWorkingRuleLocked(self: Prompt, ticks: u64) void {
         const terminal = self.terminal;
-        if (!terminal.working_input or !terminal.prompt_active or self.approval_active.load(.acquire)) return;
+        if (!terminal.working_input or !terminal.prompt_active or self.modal_active.*) return;
         if (self.refreshInlinePromptOnResizeLocked()) return;
         const width = terminal.prompt_size.cols - 4;
         var aw: Io.Writer.Allocating = .init(terminal.gpa);
@@ -375,7 +375,7 @@ pub const Prompt = struct {
 
     pub fn drawWorkingComposerLocked(self: Prompt) void {
         const terminal = self.terminal;
-        if (!terminal.working_input or self.approval_active.load(.acquire)) return;
+        if (!terminal.working_input or self.modal_active.*) return;
         const draft = terminal.working_draft.items[0..completeDraftLength(terminal.working_draft.items)];
         self.renderInlinePromptLocked(draft, draft.len);
     }

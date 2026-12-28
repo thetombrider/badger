@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const composer = @import("composer.zig");
+const modals = @import("modals.zig");
 const TerminalUi = composer.TerminalUi;
 const utf8DisplayCols = @import("../output.zig").utf8DisplayCols;
 
@@ -693,23 +694,18 @@ fn readWorkingEscape(fd: std.posix.fd_t) WorkingEscape {
     return .other;
 }
 
-pub fn watchWorkingInput(context: Context, stop_flag: *std.atomic.Value(bool)) void {
+pub fn watchWorkingInput(context: Context, handoff: *modals.Handoff, stopped: *const bool) void {
     const prompt = context.prompt;
     const terminal = prompt.terminal;
     const fd = Io.File.stdin().handle;
-    const raw_mode = setup: while (!stop_flag.load(.acquire)) {
-        if (prompt.approval_active.load(.acquire)) {
-            Io.sleep(terminal.io, Io.Duration.fromMilliseconds(30), .awake) catch {};
-            continue;
-        }
-        terminal.out_mutex.lockUncancelable(terminal.io);
+    const raw_mode = setup: {
+        if (!handoff.lockWorkingInput(terminal, stopped)) return;
         defer terminal.out_mutex.unlock(terminal.io);
-        if (prompt.approval_active.load(.acquire)) continue;
         const mode = RawMode.enter(fd, .NOW, 0) catch return;
         terminal.working_input = true;
         prompt.drawWorkingComposerLocked();
         break :setup mode;
-    } else return;
+    };
     defer {
         terminal.out_mutex.lockUncancelable(terminal.io);
         defer terminal.out_mutex.unlock(terminal.io);
@@ -719,26 +715,22 @@ pub fn watchWorkingInput(context: Context, stop_flag: *std.atomic.Value(bool)) v
     }
 
     var last_tick: u64 = 0;
-    while (!stop_flag.load(.acquire)) {
-        if (prompt.approval_active.load(.acquire)) {
-            Io.sleep(terminal.io, Io.Duration.fromMilliseconds(30), .awake) catch {};
-            continue;
-        }
+    while (true) {
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((std.posix.poll(&fds, 30) catch 0) <= 0) {
-            terminal.out_mutex.lockUncancelable(terminal.io);
-            defer terminal.out_mutex.unlock(terminal.io);
-            const ticks = terminal.workingTicks();
-            if (ticks != last_tick and !stop_flag.load(.acquire)) {
-                prompt.repaintWorkingRuleLocked(ticks);
-                last_tick = ticks;
-            }
-            continue;
-        }
+        const ready = (std.posix.poll(&fds, 30) catch 0) > 0;
         const submitted = input: {
-            terminal.out_mutex.lockUncancelable(terminal.io);
+            if (!handoff.lockWorkingInput(terminal, stopped)) return;
             defer terminal.out_mutex.unlock(terminal.io);
-            if (stop_flag.load(.acquire) or prompt.approval_active.load(.acquire)) continue;
+            // A modal may have consumed the ready byte while we were outside
+            // the lock. Check again now that the working reader owns stdin.
+            if (!ready or (std.posix.poll(&fds, 0) catch 0) <= 0) {
+                const ticks = terminal.workingTicks();
+                if (ticks != last_tick) {
+                    prompt.repaintWorkingRuleLocked(ticks);
+                    last_tick = ticks;
+                }
+                continue;
+            }
             var byte: [1]u8 = undefined;
             if ((std.posix.read(fd, &byte) catch 0) != 1) continue;
             const draft = &terminal.working_draft;

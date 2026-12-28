@@ -12,14 +12,15 @@ const hooks = @import("hooks.zig");
 const approvals = @import("approvals.zig");
 const config = @import("config.zig");
 const auth = @import("auth.zig");
-const ui = @import("ui.zig");
 const mcp = @import("mcp.zig");
 const composer = @import("tty/composer.zig");
 const tty_input = @import("tty/input.zig");
+const modals = @import("tty/modals.zig");
 
 test {
     _ = composer;
     _ = tty_input;
+    _ = modals;
 }
 
 pub const CliContext = struct {
@@ -38,7 +39,6 @@ pub const CliContext = struct {
     requested_skills: []const []const u8 = &.{},
     base_system_prompt: ?[]const u8 = null,
     cancel_flag: std.atomic.Value(bool) = .init(false),
-    approval_active: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
     is_sibling_pane: bool = false,
     peer_completed: bool = false,
@@ -51,9 +51,7 @@ pub const CliContext = struct {
     renderer: md.StreamRenderer,
     // Streaming and modal state (guarded by terminal.out_mutex).
     turn_active: bool = false,
-    tool_approval: ?bool = null,
-    approval_overlay: ?[]u8 = null,
-    approval_frame_rows: usize = 4,
+    modal_state: modals.State = .{},
     pending_events: std.ArrayList([]u8) = .empty,
     picker_active: bool = false,
 
@@ -88,7 +86,7 @@ pub const CliContext = struct {
 
     pub fn deinit(self: *CliContext) void {
         self.terminal.deinit();
-        if (self.approval_overlay) |frame| self.gpa.free(frame);
+        self.modal_state.deinit(self.gpa);
         for (self.pending_events.items) |ev| self.gpa.free(ev);
         self.pending_events.deinit(self.gpa);
         for (self.owned_cfg_strings.items) |s| self.gpa.free(s);
@@ -111,7 +109,10 @@ pub const CliContext = struct {
     pub fn flushPendingEvents(self: *CliContext) void {
         self.terminal.out_mutex.lockUncancelable(self.io);
         defer self.terminal.out_mutex.unlock(self.io);
-        if (self.pending_events.items.len == 0) return;
+        self.flushPendingEventsLocked();
+    }
+
+    fn flushPendingEventsLocked(self: *CliContext) void {
         for (self.pending_events.items) |line| {
             Io.File.stderr().writeStreamingAll(self.io, line) catch {};
             self.gpa.free(line);
@@ -209,8 +210,8 @@ fn onToolResult(
 
     cli.terminal.out_mutex.lockUncancelable(cli.io);
     defer cli.terminal.out_mutex.unlock(cli.io);
-    const approval = cli.tool_approval;
-    cli.tool_approval = null;
+    const approval = cli.modal_state.tool_approval;
+    cli.modal_state.tool_approval = null;
     if (cli.is_tty and !is_error and approval == null and render_lines.len == 0 and
         (std.mem.eql(u8, summary, "read_messages (0 unread)") or std.mem.eql(u8, summary, "list_agents"))) return;
 
@@ -340,17 +341,9 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: ipc.BusEvent) void {
     cli.terminal.out_mutex.lockUncancelable(cli.io);
     defer cli.terminal.out_mutex.unlock(cli.io);
 
-    if (cli.approval_overlay) |frame| {
-        CliContext.writeStdoutUnlocked(sync_update_begin, cli.io);
-        defer CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
-        CliContext.writeStdoutUnlocked(approval_erase, cli.io);
-        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-        CliContext.writeStdoutUnlocked(frame, cli.io);
-        drawComposerBelowModalLocked(cli, cli.approval_frame_rows);
-        return;
-    }
+    if (modalContext(cli).redrawApprovalForEventLocked(line)) return;
 
-    if (cli.picker_active or (cli.turn_active and (!cli.terminal.working_input or cli.approval_active.load(.acquire)))) {
+    if (cli.picker_active or (cli.turn_active and (!cli.terminal.working_input or cli.modal_state.handoff.active))) {
         // Do not overwrite a modal or interrupt a non-interactive turn.
         if (cli.gpa.dupe(u8, line)) |dup| {
             cli.pending_events.append(cli.gpa, dup) catch cli.gpa.free(dup);
@@ -442,23 +435,8 @@ fn refreshCliSkills(cli: *CliContext, home_dir: ?[]const u8) void {
 }
 
 pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
-    if (cli.is_tty and !cli.json_mode) {
-        cli.plugin_mgr.ui_host.setBackend(.{
-            .ctx = cli,
-            .has_ui = true,
-            .confirm_fn = uiConfirmTty,
-            .select_fn = uiSelectTty,
-            .input_fn = uiInputTty,
-            .notify_fn = uiNotify,
-            .custom_fn = uiCustomCardTty,
-        });
-    } else if (!cli.json_mode) {
-        cli.plugin_mgr.ui_host.setBackend(.{
-            .ctx = cli,
-            .has_ui = false,
-            .notify_fn = uiNotify,
-        });
-    }
+    var modal_context = modalContext(cli);
+    if (!cli.json_mode) cli.plugin_mgr.ui_host.setBackend(modal_context.backend());
     defer cli.plugin_mgr.ui_host.setBackend(.{});
 
     if (cli.is_tty) {
@@ -628,19 +606,21 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
     cli.terminal.working_started_ns = Io.Clock.awake.now(cli.io).nanoseconds;
     cli.terminal.cancelling_started_ns = null;
     cli.terminal.working_total_tokens = cli.agent.usage.total_tokens;
-    cli.tool_approval = null;
+    cli.modal_state.tool_approval = null;
     cli.terminal.out_mutex.unlock(cli.io);
 
     const outcome = running: {
-        var watcher_stop = std.atomic.Value(bool).init(false);
+        var watcher_stop = false;
+        const handoff = &cli.modal_state.handoff;
         const watcher = if (cli.is_tty and !cli.json_mode)
-            std.Thread.spawn(.{}, tty_input.watchWorkingInput, .{ inputContext(cli), &watcher_stop }) catch null
+            std.Thread.spawn(.{}, tty_input.watchWorkingInput, .{ inputContext(cli), handoff, &watcher_stop }) catch null
         else
             null;
-        defer {
-            watcher_stop.store(true, .release);
-            if (watcher) |t| t.join();
-        }
+        defer if (watcher) |t| {
+            // Synchronous turn callbacks have released modal input before we restore termios.
+            handoff.stopWorkingInput(&cli.terminal, &watcher_stop);
+            t.join();
+        };
         break :running cli.agent.runTurnWithImages(expanded, turn_images.items, .{
             .ctx = cli,
             .on_text_delta = onTextDelta,
@@ -1364,7 +1344,7 @@ fn composerPrompt(cli: *CliContext) composer.Prompt {
         .agent_name = cli.agent.name,
         .hub = cli.hub,
         .ui_host = &cli.plugin_mgr.ui_host,
-        .approval_active = &cli.approval_active,
+        .modal_active = &cli.modal_state.handoff.active,
         .picker_active = &cli.picker_active,
         .cancel_flag = &cli.cancel_flag,
         .ctx = cli,
@@ -1398,8 +1378,24 @@ fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) v
     composerPrompt(cli).renderInlinePromptLocked(text, cursor);
 }
 
-fn drawWorkingComposerLocked(cli: *CliContext) void {
-    composerPrompt(cli).drawWorkingComposerLocked();
+fn modalContext(cli: *CliContext) modals.Context {
+    return .{
+        .prompt = composerPrompt(cli),
+        .state = &cli.modal_state,
+        .is_tty = cli.is_tty,
+        .flushMarkdownLocked = struct {
+            fn call(ctx: *anyopaque) void {
+                const caller: *CliContext = @ptrCast(@alignCast(ctx));
+                caller.flushMarkdownLocked();
+            }
+        }.call,
+        .flushPendingEventsLocked = struct {
+            fn call(ctx: *anyopaque) void {
+                const caller: *CliContext = @ptrCast(@alignCast(ctx));
+                caller.flushPendingEventsLocked();
+            }
+        }.call,
+    };
 }
 
 fn suspendWorkingComposerLocked(cli: *CliContext) bool {
@@ -1410,55 +1406,10 @@ fn restoreWorkingComposerLocked(cli: *CliContext, repaint: bool) void {
     composerPrompt(cli).restoreWorkingComposerLocked(repaint);
 }
 
-const truncateUtf8Safe = output.truncateUtf8Safe;
-
 fn toolRequiresDefaultApproval(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, "bash") or
         std.mem.eql(u8, tool_name, "write_file") or
         std.mem.eql(u8, tool_name, "edit_file");
-}
-
-fn approvalDetail(gpa: std.mem.Allocator, tool_name: []const u8, args: ?[]const u8, reason: ?[]const u8) ![]u8 {
-    var out: Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    if (args) |raw| {
-        if (std.json.parseFromSlice(std.json.Value, gpa, raw, .{})) |parsed| {
-            defer parsed.deinit();
-            const key = if (std.mem.eql(u8, tool_name, "bash")) "command" else "path";
-            const field = if (parsed.value == .object) parsed.value.object.get(key) else null;
-            try writeApprovalDetail(&out.writer, if (field != null and field.? == .string) field.?.string else raw);
-        } else |_| try writeApprovalDetail(&out.writer, raw);
-    }
-    if (reason) |why| {
-        if (out.written().len > 0) try out.writer.writeAll("  |  ");
-        try writeApprovalDetail(&out.writer, why);
-    }
-    if (out.written().len == 0) try out.writer.writeAll("Confirm tool execution");
-    return out.toOwnedSlice();
-}
-
-fn writeApprovalDetail(w: *Io.Writer, text: []const u8) !void {
-    for (text) |c| switch (c) {
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0...8, 11, 12, 14...31, 127 => try w.print("\\x{X:0>2}", .{c}),
-        else => try w.writeByte(c),
-    };
-}
-
-fn approvalPageEnd(text: []const u8, start: usize, width: usize) usize {
-    var end = @min(start + width, text.len);
-    while (end < text.len and end > start and text[end] & 0xc0 == 0x80) end -= 1;
-    return end;
-}
-
-test "approval details keep the full command, escape controls, and page at UTF-8 boundaries" {
-    const gpa = std.testing.allocator;
-    const detail = try approvalDetail(gpa, "bash", "{\"command\":\"echo é\\nnext\\u001b\"}", null);
-    defer gpa.free(detail);
-    try std.testing.expectEqualStrings("echo é\\nnext\\x1B", detail);
-    try std.testing.expectEqual(@as(usize, 5), approvalPageEnd(detail, 0, 6));
 }
 
 fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
@@ -1478,7 +1429,7 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
 
     if (!eval.needs_prompt) return .{ .allow = true };
 
-    const choice = promptApprovalCardTty(cli, tool_name, payload.tool_args, payload.ask_reason, &eval);
+    const choice = modals.promptApprovalCardTty(modalContext(cli), tool_name, payload.tool_args, payload.ask_reason, &eval);
     switch (choice) {
         .approve_once => return .{ .allow = true },
         .approve_session => {
@@ -1500,266 +1451,6 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
             .reason = gpa.dupe(u8, "denied by user") catch null,
         },
     }
-}
-
-const ApprovalChoice = enum {
-    approve_once,
-    approve_session,
-    deny,
-};
-
-const approval_erase = "\r\x1b[J";
-const approval_max_lines_per_page: usize = 8;
-
-fn formatAllowScopeLabel(buf: []u8, scope: approvals.AllowScope, max_w: usize) []const u8 {
-    return switch (scope) {
-        .none => "",
-        .workspace_edits => if (max_w >= 58) "[a] Always allow workspace edits" else "[a] Always allow edits",
-        .command_prefix => |prefix| blk: {
-            const clipped = truncateUtf8Safe(prefix, 24);
-            if (max_w >= 58) {
-                break :blk std.fmt.bufPrint(buf, "[a] Always allow \"{s}\"", .{clipped}) catch "[a] Always allow";
-            }
-            break :blk "[a] Always allow";
-        },
-    };
-}
-
-fn renderApprovalCard(
-    cli: *CliContext,
-    tool_name: []const u8,
-    detail_lines: []const []const u8,
-    card_w: usize,
-    page: usize,
-    page_count: usize,
-    selected: u8,
-    eval: *const approvals.Evaluation,
-    redraw: bool,
-) bool {
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    const show_composer = cli.terminal.working_input;
-    const has_session_opt = (eval.allow_scope != .none);
-    const accent = if (eval.risk == .dangerous) md.FG_RED else md.FG_WARN;
-
-    const shell = std.mem.eql(u8, tool_name, "bash");
-    const base_title = if (!shell) "Allow tool: " else if (card_w >= 24) "Run shell command?" else "Run command?";
-    const tool_label = if (shell) "" else truncateUtf8Safe(tool_name, (card_w -| base_title.len) / 2);
-
-    var header_aw: Io.Writer.Allocating = .init(cli.gpa);
-    defer header_aw.deinit();
-    header_aw.writer.writeAll(base_title) catch return false;
-    header_aw.writer.writeAll(tool_label) catch return false;
-    if (eval.warning) |w| {
-        header_aw.writer.print("  [{s}]", .{w}) catch return false;
-    }
-    if (page_count > 1) {
-        header_aw.writer.print("  {d}/{d}", .{ page + 1, page_count }) catch return false;
-    }
-
-    var allow_buf: [64]u8 = undefined;
-    const allow_label = formatAllowScopeLabel(&allow_buf, eval.allow_scope, card_w);
-    const approve = if (card_w >= 36) "[y] Approve once" else if (card_w >= 24) "[y] Allow" else "[y]";
-    const deny = if (card_w >= 24) "[n] Deny" else "[n]";
-    const page_keys = if (page_count <= 1) "" else if (card_w >= 44) "  [ / ] Page" else "  [/]";
-
-    // Total rows = 1 (top border) + detail_lines.len + 1 (actions row) + 1 (bottom border)
-    const frame_rows: usize = 3 + @max(detail_lines.len, 1);
-
-    var aw: Io.Writer.Allocating = .init(cli.gpa);
-    defer aw.deinit();
-    aw.writer.print("\r  {s}{s}", .{ accent, md.BOLD }) catch return false;
-    writeCardTopRule(&aw.writer, header_aw.written(), card_w) catch return false;
-    aw.writer.print("{s}\n", .{md.RESET}) catch return false;
-
-    if (detail_lines.len == 0) {
-        aw.writer.print("  {s}│{s}\n", .{ accent, md.RESET }) catch return false;
-    } else {
-        for (detail_lines) |dl| {
-            aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ accent, md.RESET, md.FG_TEXT, dl, md.RESET }) catch return false;
-        }
-    }
-
-    const sel_approve = (selected == 0);
-    const sel_session = (has_session_opt and selected == 1);
-    const sel_deny = if (has_session_opt) (selected == 2) else (selected == 1);
-
-    aw.writer.print("  {s}│{s} {s}{s}{s}", .{
-        accent,
-        md.RESET,
-        if (sel_approve) md.BOLD ++ md.FG_ACCENT else md.FG_SECONDARY,
-        approve,
-        md.RESET,
-    }) catch return false;
-    if (has_session_opt) {
-        aw.writer.print("  {s}{s}{s}", .{
-            if (sel_session) md.BOLD ++ md.FG_GREEN else md.FG_SECONDARY,
-            allow_label,
-            md.RESET,
-        }) catch return false;
-    }
-    aw.writer.print("  {s}{s}{s}{s}\n", .{
-        if (sel_deny) md.BOLD ++ md.FG_RED else md.FG_SECONDARY,
-        deny,
-        md.RESET,
-        page_keys,
-    }) catch return false;
-
-    aw.writer.print("  {s}", .{accent}) catch return false;
-    writeCardBottomRule(&aw.writer, card_w) catch return false;
-    aw.writer.writeAll(md.RESET) catch return false;
-    if (show_composer) {
-        aw.writer.writeByte('\n') catch return false;
-    } else {
-        aw.writer.print("\x1b[{d}F", .{frame_rows - 1}) catch return false;
-    }
-
-    const out = aw.toOwnedSlice() catch return false;
-    defer if (!show_composer) cli.gpa.free(out);
-    if (show_composer) {
-        if (cli.approval_overlay) |old| cli.gpa.free(old);
-        cli.approval_overlay = out;
-    }
-    cli.approval_frame_rows = frame_rows;
-
-    const sync = redraw or show_composer;
-    if (sync) CliContext.writeStdoutUnlocked(sync_update_begin, cli.io);
-    defer if (sync) CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
-    if (redraw) {
-        CliContext.writeStdoutUnlocked(approval_erase, cli.io);
-    } else {
-        if (show_composer) cli.terminal.clearInlinePromptLocked();
-        cli.flushMarkdownLocked();
-    }
-    CliContext.writeStdoutUnlocked(out, cli.io);
-    if (show_composer) drawComposerBelowModalLocked(cli, frame_rows);
-    return true;
-}
-
-fn promptApprovalCardTty(
-    cli: *CliContext,
-    tool_name: []const u8,
-    tool_args: ?[]const u8,
-    reason: ?[]const u8,
-    eval: *const approvals.Evaluation,
-) ApprovalChoice {
-    const nested = beginModalInput(cli);
-    defer endModalInput(cli, nested);
-    const fd = Io.File.stdin().handle;
-    const orig_termios = std.posix.tcgetattr(fd) catch return .approve_once;
-    var raw = orig_termios;
-    raw.lflag.ICANON = false;
-    raw.lflag.ECHO = false;
-    raw.lflag.ISIG = false;
-    raw.iflag.ICRNL = false;
-    raw.iflag.IXON = false;
-    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
-
-    std.posix.tcsetattr(fd, .FLUSH, raw) catch return .approve_once;
-    defer std.posix.tcsetattr(fd, .FLUSH, orig_termios) catch {};
-
-    const detail = approvalDetail(cli.gpa, tool_name, tool_args, reason) catch return .deny;
-    defer cli.gpa.free(detail);
-
-    const cols = termCols();
-    const card_w = if (cols > 4) cols - 4 else 16;
-    const content_w = if (cols > 6) cols - 6 else 14;
-    var wrapped = wrapTextUtf8(cli.gpa, detail, content_w) catch return .deny;
-    defer wrapped.deinit(cli.gpa);
-
-    const total_lines = @max(wrapped.items.len, 1);
-    const page_count = (total_lines + approval_max_lines_per_page - 1) / approval_max_lines_per_page;
-    const has_session_opt = (eval.allow_scope != .none);
-    const opt_count: u8 = if (has_session_opt) 3 else 2;
-
-    var page: usize = 0;
-    var selected: u8 = 0;
-    const first_slice = wrapped.items[0..@min(wrapped.items.len, approval_max_lines_per_page)];
-    if (!renderApprovalCard(cli, tool_name, first_slice, card_w, page, page_count, selected, eval, false)) return .deny;
-
-    var byte_buf: [1]u8 = undefined;
-    var r = Io.File.stdin().reader(cli.io, &byte_buf);
-
-    var choice: ApprovalChoice = .deny;
-    while (true) {
-        const b = r.interface.takeByte() catch {
-            choice = .deny;
-            break;
-        };
-        const page_start = page * approval_max_lines_per_page;
-        const page_end = @min(page_start + approval_max_lines_per_page, wrapped.items.len);
-        switch (b) {
-            '\r', '\n', ' ' => {
-                if (selected == 0) {
-                    choice = .approve_once;
-                } else if (has_session_opt and selected == 1) {
-                    choice = .approve_session;
-                } else {
-                    choice = .deny;
-                }
-                break;
-            },
-            'y', 'Y' => {
-                choice = .approve_once;
-                break;
-            },
-            'a', 'A' => {
-                if (has_session_opt) {
-                    choice = .approve_session;
-                    break;
-                }
-            },
-            'n', 'N', 3, 4 => {
-                choice = .deny;
-                break;
-            },
-            '\t', 'l', 'L' => {
-                selected = (selected + 1) % opt_count;
-                _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
-            },
-            'h', 'H' => {
-                selected = if (selected == 0) opt_count - 1 else selected - 1;
-                _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
-            },
-            '[', ']' => {
-                page = if (b == '[') page -| 1 else @min(page + 1, page_count - 1);
-                const ps = page * approval_max_lines_per_page;
-                const pe = @min(ps + approval_max_lines_per_page, wrapped.items.len);
-                _ = renderApprovalCard(cli, tool_name, wrapped.items[ps..pe], card_w, page, page_count, selected, eval, true);
-            },
-            27 => {
-                // Escape sequence (Left/Right arrow) or bare Esc to deny
-                var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                const has_more = (std.posix.poll(&fds, 30) catch 0) > 0;
-                if (!has_more) {
-                    choice = .deny;
-                    break;
-                }
-                const b1 = r.interface.takeByte() catch continue;
-                if (b1 == '[') {
-                    const b2 = r.interface.takeByte() catch continue;
-                    if (b2 == 'C') {
-                        selected = (selected + 1) % opt_count;
-                        _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
-                    } else if (b2 == 'D') {
-                        selected = if (selected == 0) opt_count - 1 else selected - 1;
-                        _ = renderApprovalCard(cli, tool_name, wrapped.items[page_start..page_end], card_w, page, page_count, selected, eval, true);
-                    }
-                }
-            },
-            else => {},
-        }
-    }
-
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    CliContext.writeStdoutUnlocked(approval_erase, cli.io);
-    if (cli.approval_overlay) |frame| cli.gpa.free(frame);
-    cli.approval_overlay = null;
-    cli.tool_approval = (choice != .deny);
-
-    return choice;
 }
 
 const SlashCmd = struct {
@@ -3663,40 +3354,6 @@ fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
     return try aw.toOwnedSlice();
 }
 
-fn beginModalInput(cli: *CliContext) bool {
-    const nested = cli.approval_active.swap(true, .acq_rel);
-    // Wait for the input reader to relinquish the terminal before the modal takes it.
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    cli.terminal.out_mutex.unlock(cli.io);
-    return nested;
-}
-
-fn endModalInput(cli: *CliContext, nested: bool) void {
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    cli.approval_active.store(nested, .release);
-    if (!nested and cli.terminal.working_input and !cli.terminal.prompt_active) {
-        for (cli.pending_events.items) |line| {
-            Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-            cli.gpa.free(line);
-        }
-        cli.pending_events.clearRetainingCapacity();
-    }
-    drawWorkingComposerLocked(cli);
-}
-
-// Draw the draft below a focused modal, then return to the modal's anchor.
-fn drawComposerBelowModalLocked(cli: *CliContext, anchor_rows: usize) void {
-    const draft = cli.terminal.working_draft.items[0..composer.completeDraftLength(cli.terminal.working_draft.items)];
-    renderInlinePromptLocked(cli, draft, draft.len);
-    var buf: [32]u8 = undefined;
-    const rows = anchor_rows + if (cli.terminal.prompt_active) cli.terminal.prompt_cursor_row else 0;
-    const move = if (rows == 0) "\r" else std.fmt.bufPrint(&buf, "\x1b[{d}F", .{rows}) catch "\r";
-    CliContext.writeStdoutUnlocked(move, cli.io);
-    cli.terminal.prompt_active = false;
-    cli.terminal.prompt_cursor_row = 0;
-}
-
 fn routeWorkingLine(ctx: *anyopaque, line: []const u8) bool {
     const cli: *CliContext = @ptrCast(@alignCast(ctx));
     if (line[0] == '@') {
@@ -3710,7 +3367,7 @@ fn routeWorkingLine(ctx: *anyopaque, line: []const u8) bool {
                 if (count > 0) {
                     cli.terminal.out_mutex.lockUncancelable(cli.io);
                     defer cli.terminal.out_mutex.unlock(cli.io);
-                    if (!cli.approval_active.load(.acquire)) {
+                    if (!cli.modal_state.handoff.active) {
                         const repaint = suspendWorkingComposerLocked(cli);
                         defer restoreWorkingComposerLocked(cli, repaint);
                         var msg: [256]u8 = undefined;
@@ -3725,474 +3382,6 @@ fn routeWorkingLine(ctx: *anyopaque, line: []const u8) bool {
     }
 
     return false;
-}
-
-// =============================================================================
-// Plugin UI Backend (3-tier inline native-scrollback UI)
-// =============================================================================
-
-fn uiNotify(ctx_ptr: ?*anyopaque, level: ui.NotifyLevel, message: []const u8) void {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
-    if (cli.json_mode) return;
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    const had_prompt = cli.terminal.prompt_active;
-    const saved_text = cli.terminal.prompt_text;
-    const saved_cursor = cli.terminal.prompt_cursor;
-    if (had_prompt) cli.terminal.clearInlinePromptLocked();
-    const repaint = suspendWorkingComposerLocked(cli);
-    defer restoreWorkingComposerLocked(cli, repaint);
-    cli.flushMarkdownLocked();
-
-    const icon_col = switch (level) {
-        .info => md.FG_LINK,
-        .warn => md.FG_ACCENT,
-        .err => md.FG_RED,
-    };
-    const icon = switch (level) {
-        .info => "ℹ",
-        .warn => "▲",
-        .err => "✗",
-    };
-    const line = if (cli.is_tty)
-        std.fmt.allocPrint(cli.gpa, "  {s}{s}{s} {s}{s}{s}\n", .{ icon_col, icon, md.RESET, md.FG_SECONDARY, message, md.RESET }) catch return
-    else
-        std.fmt.allocPrint(cli.gpa, "  [{s}] {s}\n", .{ level.asString(), message }) catch return;
-    defer cli.gpa.free(line);
-    Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
-}
-
-fn readUiKeyTty(fd: std.posix.fd_t, out_buf: *[8]u8) ?[]const u8 {
-    var b: [1]u8 = undefined;
-    const n = std.posix.read(fd, &b) catch return null;
-    if (n == 0) return null;
-    return switch (b[0]) {
-        3 => "ctrl+c",
-        9 => "tab",
-        10, 13 => "enter",
-        32 => "space",
-        127, 8 => "backspace",
-        27 => blk: {
-            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            if ((std.posix.poll(&pfd, 25) catch 0) <= 0) break :blk "esc";
-            var s1: [1]u8 = undefined;
-            if ((std.posix.read(fd, &s1) catch 0) != 1) break :blk "esc";
-            if (s1[0] != '[') break :blk "esc";
-            var s2: [1]u8 = undefined;
-            if ((std.posix.read(fd, &s2) catch 0) != 1) break :blk "esc";
-            break :blk switch (s2[0]) {
-                'A' => "up",
-                'B' => "down",
-                'C' => "right",
-                'D' => "left",
-                'Z' => "shift+tab",
-                else => "esc",
-            };
-        },
-        else => blk: {
-            if (b[0] >= 32 and b[0] < 127) {
-                out_buf[0] = b[0];
-                break :blk out_buf[0..1];
-            }
-            break :blk null;
-        },
-    };
-}
-
-fn uiConfirmTty(ctx_ptr: ?*anyopaque, title: []const u8, message: []const u8) ?bool {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
-    const nested = beginModalInput(cli);
-    defer endModalInput(cli, nested);
-    const fd = Io.File.stdin().handle;
-    const orig_termios = std.posix.tcgetattr(fd) catch return null;
-    var raw = orig_termios;
-    raw.lflag.ICANON = false;
-    raw.lflag.ECHO = false;
-    raw.lflag.ISIG = false;
-    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
-
-    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
-
-    std.posix.tcsetattr(fd, .NOW, raw) catch return null;
-    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
-
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    const had_prompt = cli.terminal.prompt_active and !cli.terminal.working_input;
-    const saved_text = cli.terminal.prompt_text;
-    const saved_cursor = cli.terminal.prompt_cursor;
-    if (cli.terminal.prompt_active) cli.terminal.clearInlinePromptLocked();
-    cli.flushMarkdownLocked();
-
-    var selected: usize = 0; // 0 = Yes, 1 = No
-    var drawn_rows: usize = 0;
-    const cols = termCols();
-    const card_w = if (cols > 4) cols - 4 else 16;
-    const max_w = if (cols > 6) cols - 6 else 14;
-
-    while (true) {
-        var aw: Io.Writer.Allocating = .init(cli.gpa);
-        defer aw.deinit();
-        const redraw = drawn_rows > 0;
-        if (redraw) beginInlineRedraw(&aw.writer, drawn_rows) catch break;
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardTopRule(&aw.writer, title, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        var rows: usize = 1;
-        if (message.len > 0) {
-            var mlines = wrapTextUtf8(cli.gpa, message, max_w) catch break;
-            defer mlines.deinit(cli.gpa);
-            for (mlines.items) |ml| {
-                aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, ml, md.RESET }) catch {};
-                rows += 1;
-            }
-        }
-        const yes_pill = if (selected == 0) "\x1b[7m  Yes  \x1b[27m" else "  Yes  ";
-        const no_pill = if (selected == 1) "\x1b[7m  No  \x1b[27m" else "  No  ";
-        aw.writer.print("  {s}│{s} {s}{s}{s}  {s}{s}{s}   {s}(←/→, Enter, y/n, Esc){s}\n", .{
-            md.FG_ACCENT, md.RESET, md.FG_GREEN, yes_pill, md.RESET, md.FG_RED, no_pill, md.RESET, md.FG_DIM, md.RESET,
-        }) catch {};
-        rows += 1;
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardBottomRule(&aw.writer, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        rows += 1;
-        if (redraw and !cli.terminal.working_input) aw.writer.writeAll(sync_update_end) catch break;
-        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
-        if (cli.terminal.working_input) drawComposerBelowModalLocked(cli, 0);
-        if (redraw and cli.terminal.working_input) CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
-        drawn_rows = rows;
-
-        var kbuf: [8]u8 = undefined;
-        const key = readUiKeyTty(fd, &kbuf) orelse continue;
-        if (std.mem.eql(u8, key, "left") or std.mem.eql(u8, key, "right") or std.mem.eql(u8, key, "tab")) {
-            selected = 1 - selected;
-        } else if (std.mem.eql(u8, key, "y") or std.mem.eql(u8, key, "Y")) {
-            selected = 0;
-            break;
-        } else if (std.mem.eql(u8, key, "n") or std.mem.eql(u8, key, "N") or std.mem.eql(u8, key, "esc") or std.mem.eql(u8, key, "ctrl+c")) {
-            selected = 1;
-            break;
-        } else if (std.mem.eql(u8, key, "enter")) {
-            break;
-        }
-    }
-
-    if (drawn_rows > 0) {
-        var cbuf: [32]u8 = undefined;
-        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
-        CliContext.writeStdoutUnlocked(clr, cli.io);
-    }
-    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
-    return selected == 0;
-}
-
-fn uiSelectTty(ctx_ptr: ?*anyopaque, title: []const u8, options: []const []const u8) ?usize {
-    if (options.len == 0) return null;
-    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
-    const nested = beginModalInput(cli);
-    defer endModalInput(cli, nested);
-    const fd = Io.File.stdin().handle;
-    const orig_termios = std.posix.tcgetattr(fd) catch return null;
-    var raw = orig_termios;
-    raw.lflag.ICANON = false;
-    raw.lflag.ECHO = false;
-    raw.lflag.ISIG = false;
-    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
-
-    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
-
-    std.posix.tcsetattr(fd, .NOW, raw) catch return null;
-    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
-
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    const had_prompt = cli.terminal.prompt_active and !cli.terminal.working_input;
-    const saved_text = cli.terminal.prompt_text;
-    const saved_cursor = cli.terminal.prompt_cursor;
-    if (cli.terminal.prompt_active) cli.terminal.clearInlinePromptLocked();
-    cli.flushMarkdownLocked();
-
-    var selected: usize = 0;
-    var cancelled = false;
-    var drawn_rows: usize = 0;
-    const cols = termCols();
-    const card_w = if (cols > 4) cols - 4 else 16;
-    const max_w = if (cols > 8) cols - 8 else 12;
-
-    while (true) {
-        var aw: Io.Writer.Allocating = .init(cli.gpa);
-        defer aw.deinit();
-        const redraw = drawn_rows > 0;
-        if (redraw) beginInlineRedraw(&aw.writer, drawn_rows) catch break;
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardTopRule(&aw.writer, title, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        var rows: usize = 1;
-        for (options, 0..) |opt, idx| {
-            var olines = wrapTextUtf8(cli.gpa, opt, max_w) catch break;
-            defer olines.deinit(cli.gpa);
-            for (olines.items, 0..) |ol, oi| {
-                if (idx == selected) {
-                    const marker = if (oi == 0) "▸ " else "  ";
-                    aw.writer.print("  {s}│{s} {s}{s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, marker, ol, md.RESET }) catch {};
-                } else {
-                    aw.writer.print("  {s}│{s}   {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_SECONDARY, ol, md.RESET }) catch {};
-                }
-                rows += 1;
-            }
-        }
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardBottomRule(&aw.writer, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        rows += 1;
-        if (redraw and !cli.terminal.working_input) aw.writer.writeAll(sync_update_end) catch break;
-        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
-        if (cli.terminal.working_input) drawComposerBelowModalLocked(cli, 0);
-        if (redraw and cli.terminal.working_input) CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
-        drawn_rows = rows;
-
-        var kbuf: [8]u8 = undefined;
-        const key = readUiKeyTty(fd, &kbuf) orelse continue;
-        if (std.mem.eql(u8, key, "up") or std.mem.eql(u8, key, "k")) {
-            selected = if (selected == 0) options.len - 1 else selected - 1;
-        } else if (std.mem.eql(u8, key, "down") or std.mem.eql(u8, key, "j") or std.mem.eql(u8, key, "tab")) {
-            selected = (selected + 1) % options.len;
-        } else if (std.mem.eql(u8, key, "enter")) {
-            break;
-        } else if (std.mem.eql(u8, key, "esc") or std.mem.eql(u8, key, "ctrl+c")) {
-            cancelled = true;
-            break;
-        }
-    }
-
-    if (drawn_rows > 0) {
-        var cbuf: [32]u8 = undefined;
-        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
-        CliContext.writeStdoutUnlocked(clr, cli.io);
-    }
-    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
-    if (cancelled) return null;
-    return selected;
-}
-
-fn uiInputTty(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, title: []const u8, placeholder: []const u8) ?[]u8 {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
-    const nested = beginModalInput(cli);
-    defer endModalInput(cli, nested);
-    const fd = Io.File.stdin().handle;
-    const orig_termios = std.posix.tcgetattr(fd) catch return null;
-    var raw = orig_termios;
-    raw.lflag.ICANON = false;
-    raw.lflag.ECHO = false;
-    raw.lflag.ISIG = false;
-    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
-
-    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
-
-    std.posix.tcsetattr(fd, .NOW, raw) catch return null;
-    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
-
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    const had_prompt = cli.terminal.prompt_active and !cli.terminal.working_input;
-    const saved_text = cli.terminal.prompt_text;
-    const saved_cursor = cli.terminal.prompt_cursor;
-    if (cli.terminal.prompt_active) cli.terminal.clearInlinePromptLocked();
-    cli.flushMarkdownLocked();
-
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(gpa);
-    var cancelled = false;
-    var drawn_rows: usize = 0;
-    const cols = termCols();
-    const card_w = if (cols > 4) cols - 4 else 16;
-    const max_w = if (cols > 8) cols - 8 else 12;
-
-    while (true) {
-        var aw: Io.Writer.Allocating = .init(cli.gpa);
-        defer aw.deinit();
-        const redraw = drawn_rows > 0;
-        if (redraw) beginInlineRedraw(&aw.writer, drawn_rows) catch break;
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardTopRule(&aw.writer, title, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        var rows: usize = 1;
-        if (text.items.len == 0) {
-            var plines = wrapTextUtf8(cli.gpa, placeholder, max_w) catch break;
-            defer plines.deinit(cli.gpa);
-            for (plines.items) |pl| {
-                aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_DIM, pl, md.RESET }) catch {};
-                rows += 1;
-            }
-        } else {
-            var tlines = wrapTextUtf8(cli.gpa, text.items, max_w) catch break;
-            defer tlines.deinit(cli.gpa);
-            for (tlines.items, 0..) |tl, ti| {
-                if (ti + 1 == tlines.items.len) {
-                    aw.writer.print("  {s}│{s} {s}{s}{s}█\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, tl, md.RESET }) catch {};
-                } else {
-                    aw.writer.print("  {s}│{s} {s}{s}{s}\n", .{ md.FG_ACCENT, md.RESET, md.FG_HEADING, tl, md.RESET }) catch {};
-                }
-                rows += 1;
-            }
-        }
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardBottomRule(&aw.writer, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        rows += 1;
-        if (redraw and !cli.terminal.working_input) aw.writer.writeAll(sync_update_end) catch break;
-        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
-        if (cli.terminal.working_input) drawComposerBelowModalLocked(cli, 0);
-        if (redraw and cli.terminal.working_input) CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
-        drawn_rows = rows;
-
-        var kbuf: [8]u8 = undefined;
-        const key = readUiKeyTty(fd, &kbuf) orelse continue;
-        if (std.mem.eql(u8, key, "enter")) {
-            break;
-        } else if (std.mem.eql(u8, key, "esc") or std.mem.eql(u8, key, "ctrl+c")) {
-            cancelled = true;
-            break;
-        } else if (std.mem.eql(u8, key, "backspace")) {
-            if (text.items.len > 0) _ = text.pop();
-        } else if (std.mem.eql(u8, key, "space")) {
-            text.append(gpa, ' ') catch {};
-        } else if (key.len == 1) {
-            text.append(gpa, key[0]) catch {};
-        }
-    }
-
-    if (drawn_rows > 0) {
-        var cbuf: [32]u8 = undefined;
-        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
-        CliContext.writeStdoutUnlocked(clr, cli.io);
-    }
-    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
-    if (cancelled) return null;
-    return text.toOwnedSlice(gpa) catch null;
-}
-
-fn uiCustomCardTty(
-    ctx_ptr: ?*anyopaque,
-    gpa: std.mem.Allocator,
-    title: []const u8,
-    initial_lines: []const []const u8,
-    cb_ctx: ?*anyopaque,
-    on_key: ui.CustomKeyCallback,
-) anyerror!?[]u8 {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
-    const nested = beginModalInput(cli);
-    defer endModalInput(cli, nested);
-    const fd = Io.File.stdin().handle;
-    const orig_termios = std.posix.tcgetattr(fd) catch return null;
-    var raw = orig_termios;
-    raw.lflag.ICANON = false;
-    raw.lflag.ECHO = false;
-    raw.lflag.ISIG = false;
-    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
-
-    std.Io.sleep(cli.io, std.Io.Duration.fromMilliseconds(45), .awake) catch {};
-
-    try std.posix.tcsetattr(fd, .NOW, raw);
-    defer std.posix.tcsetattr(fd, .NOW, orig_termios) catch {};
-
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-    const had_prompt = cli.terminal.prompt_active and !cli.terminal.working_input;
-    const saved_text = cli.terminal.prompt_text;
-    const saved_cursor = cli.terminal.prompt_cursor;
-    if (cli.terminal.prompt_active) cli.terminal.clearInlinePromptLocked();
-    cli.flushMarkdownLocked();
-
-    var cur_lines: std.ArrayList([]u8) = .empty;
-    defer {
-        for (cur_lines.items) |l| gpa.free(l);
-        cur_lines.deinit(gpa);
-    }
-    for (initial_lines) |l| {
-        try cur_lines.append(gpa, try gpa.dupe(u8, l));
-    }
-
-    var drawn_rows: usize = 0;
-    var final_result: ?[]u8 = null;
-    const cols = termCols();
-    const card_w = if (cols > 4) cols - 4 else 16;
-    const card_width = if (cols > 6) cols - 6 else 14;
-
-    while (true) {
-        if (drawn_rows > 0) {
-            var cbuf: [32]u8 = undefined;
-            const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
-            CliContext.writeStdoutUnlocked(clr, cli.io);
-        }
-        var aw: Io.Writer.Allocating = .init(cli.gpa);
-        defer aw.deinit();
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardTopRule(&aw.writer, title, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        var rows: usize = 1;
-        for (cur_lines.items) |l| {
-            var wlines = wrapTextUtf8(cli.gpa, l, card_width) catch break;
-            defer wlines.deinit(cli.gpa);
-            for (wlines.items) |wl| {
-                aw.writer.print("  {s}│{s} {s}{s}\n", .{ md.FG_ACCENT, md.RESET, wl, md.RESET }) catch {};
-                rows += 1;
-            }
-        }
-        aw.writer.print("  {s}", .{md.FG_ACCENT}) catch {};
-        writeCardBottomRule(&aw.writer, card_w) catch {};
-        aw.writer.print("{s}\n", .{md.RESET}) catch {};
-        rows += 1;
-        CliContext.writeStdoutUnlocked(aw.written(), cli.io);
-        if (cli.terminal.working_input) drawComposerBelowModalLocked(cli, 0);
-        drawn_rows = rows;
-
-        var kbuf: [8]u8 = undefined;
-        const key = readUiKeyTty(fd, &kbuf) orelse continue;
-        if (std.mem.eql(u8, key, "ctrl+c")) {
-            break;
-        }
-        // Clear card and release out_mutex before calling plugin key handler so nested ui/notify calls cannot deadlock or corrupt cursor tracking
-        if (drawn_rows > 0) {
-            var cbuf: [32]u8 = undefined;
-            const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
-            CliContext.writeStdoutUnlocked(clr, cli.io);
-            drawn_rows = 0;
-        }
-        cli.terminal.out_mutex.unlock(cli.io);
-        const step_res = on_key(cb_ctx, gpa, key, card_width);
-        cli.terminal.out_mutex.lockUncancelable(cli.io);
-
-        var step = step_res catch break;
-        if (step.done) {
-            final_result = step.result_json;
-            step.result_json = null;
-            step.deinit(gpa);
-            break;
-        }
-        // Replace rendered lines
-        for (cur_lines.items) |l| gpa.free(l);
-        cur_lines.clearRetainingCapacity();
-        for (step.lines) |nl| {
-            try cur_lines.append(gpa, nl);
-        }
-        if (step.lines.len > 0) gpa.free(step.lines);
-        if (step.result_json) |rj| gpa.free(rj);
-    }
-
-    if (drawn_rows > 0) {
-        var cbuf: [32]u8 = undefined;
-        const clr = std.fmt.bufPrint(&cbuf, "\x1b[{d}A\r\x1b[J", .{drawn_rows}) catch "\r\x1b[J";
-        CliContext.writeStdoutUnlocked(clr, cli.io);
-    }
-    if (had_prompt) renderInlinePromptLocked(cli, saved_text, saved_cursor);
-    return final_result;
 }
 
 test "containsIgnoreCase matches case-insensitive substrings" {
