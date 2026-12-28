@@ -17,7 +17,7 @@ pub const usage =
     \\Sources:
     \\  ./path/to/plugin                        Local directory
     \\  owner/repo[/subdir][#ref]               GitHub repository (branch, tag, or full commit SHA)
-    \\  https://host/repo.git[#ref]             Any git URL (https, ssh, file, git@host:path)
+    \\  https://host/repo.git[#ref]             Any git URL (https, ssh, file, user@host:path)
     \\
     \\Options:
     \\  --global        Use ~/.badger/plugins (default for add)
@@ -375,12 +375,14 @@ fn parseGitSource(a: Allocator, raw: []const u8) !?Source.Git {
     if (std.mem.startsWith(u8, base, github)) {
         github_path = base[github.len..];
     } else {
-        for ([_][]const u8{ "https://", "ssh://", "file://", "git@" }) |prefix| {
+        for ([_][]const u8{ "https://", "ssh://", "file://" }) |prefix| {
             if (std.mem.startsWith(u8, base, prefix) and base.len > prefix.len) {
                 return if (isSafeRef(ref)) .{ .url = base, .ref = ref } else null;
             }
         }
     }
+
+    if (github_path == null and isScpUrl(base)) return if (isSafeRef(ref)) .{ .url = base, .ref = ref } else null;
 
     const path = github_path orelse base;
     var parts = std.mem.splitScalar(u8, path, '/');
@@ -408,6 +410,13 @@ fn parseGitSource(a: Allocator, raw: []const u8) !?Source.Git {
         .subdir = subdir,
         .ref = ref,
     };
+}
+
+/// `user@host:path`
+fn isScpUrl(url: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, url, ':') orelse return false;
+    const at = std.mem.indexOfScalar(u8, url[0..colon], '@') orelse return false;
+    return isSafeName(url[0..at]) and isSafeName(url[at + 1 .. colon]) and colon + 1 < url.len;
 }
 
 fn isSafeRef(ref: []const u8) bool {
@@ -953,4 +962,15 @@ test "plugin commands do not guess between plugins with the same name" {
     try std.testing.expectEqual(0, try t.exec(&.{ "remove", "old", "--yes" }));
     try std.testing.expect(t.exists("home/.badger/plugins/demo"));
     try std.testing.expectEqual(0, try t.exec(&.{ "remove", "demo", "--yes" }));
+}
+
+test "parseGitSource accepts SSH remotes with any user name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const g = (try parseGitSource(arena.allocator(), "deploy@git.example.com:team/r.git#v1")).?;
+    try std.testing.expectEqualStrings("deploy@git.example.com:team/r.git", g.url);
+    try std.testing.expectEqualStrings("v1", g.ref);
+    for ([_][]const u8{ "-o@host:r", "u@-host:r", "u@host:", "u@h/x:r" }) |bad| {
+        try std.testing.expect(try parseGitSource(arena.allocator(), bad) == null);
+    }
 }
