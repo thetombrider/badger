@@ -786,7 +786,8 @@ pub fn streamCompletion(
     return client.streamCompletion(config, messages, tools, callbacks);
 }
 
-/// Owns the connection pool. Use one client for sequential calls and deinit it when finished.
+/// Owns the connection pool. Reuse it for sequential calls within a turn.
+/// Call finishTurn between turns and deinit when finished.
 pub const ProviderClient = struct {
     const StreamFn = *const fn (?*anyopaque, std.mem.Allocator, types.ProviderConfig, []const types.Message, []const types.ToolDef, StreamCallbacks) anyerror!CompletionResult;
 
@@ -802,6 +803,15 @@ pub const ProviderClient = struct {
 
     pub fn deinit(self: *ProviderClient) void {
         self.http.deinit();
+    }
+
+    /// Drop idle sockets rather than risking replaying a POST on a stale connection.
+    /// A new HTTP client also loads the system trust bundle on the next HTTPS request.
+    pub fn finishTurn(self: *ProviderClient) void {
+        const allocator = self.http.allocator;
+        const io = self.http.io;
+        self.http.deinit();
+        self.http = .{ .allocator = allocator, .io = io };
     }
 
     pub fn streamCompletion(
@@ -930,6 +940,10 @@ fn streamAttempt(
         try extra_headers.append(gpa, .{ .name = h.name, .value = h.value });
     }
 
+    // Zig uses the cached timestamp for every TLS handshake. Requests on this
+    // client are serialized, so refresh it before a request can reconnect.
+    // Leave null alone: Zig loads the system trust bundle on the first HTTPS request.
+    if (client.now != null) client.now = Io.Clock.real.now(client.io);
     var req = try client.request(.POST, uri, .{
         .headers = .{
             .content_type = .{ .override = "application/json" },
@@ -1210,6 +1224,63 @@ test "ProviderClient reuses a TCP connection for token retry and sequential HTTP
     defer responses.deinit(gpa);
     try std.testing.expectEqualStrings("responses reply", responses.content);
     try fixture.await(io);
+}
+
+test "ProviderClient does not replay a delivered POST after response failure" {
+    const Fixture = struct {
+        fn serve(listener: *Io.net.Server, io: Io, partial: bool) !void {
+            const socket = try listener.accept(io);
+            defer socket.close(io);
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var input = socket.reader(io, &read_buf);
+            var output = socket.writer(io, &write_buf);
+            var http = std.http.Server.init(&input.interface, &output.interface);
+            var request = try http.receiveHead();
+            var payload_buf: [4096]u8 = undefined;
+            try std.testing.expect((try TestHttp.requestBody(&request, &payload_buf)).len > 0);
+            if (partial) {
+                try request.respond(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                    .{ .extra_headers = TestHttp.sse_headers },
+                );
+            }
+        }
+
+        fn delta(ctx: ?*anyopaque, text: []const u8) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += text.len;
+        }
+    };
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |partial| {
+        const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var listener = try bind.listen(io, .{});
+        defer listener.deinit(io);
+        var fixture = try io.concurrent(Fixture.serve, .{ &listener, io, partial });
+        defer fixture.cancel(io) catch {};
+        var flag: std.atomic.Value(bool) = .init(false);
+        var watchdog = try io.concurrent(TestHttp.deadline, .{ io, &flag });
+        defer watchdog.cancel(io) catch {};
+        const base_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
+        defer gpa.free(base_url);
+        var client = ProviderClient.init(gpa, io);
+        defer client.deinit();
+        var received_text_bytes: usize = 0;
+        // The fixture accepts only the original POST: a retry would hit the watchdog,
+        // not return the original failure from the provider connection.
+        try std.testing.expectError(
+            if (partial) error.ProviderResponseError else error.HttpConnectionClosing,
+            client.streamCompletion(.{ .preset = .custom, .api = .responses, .base_url = base_url }, &.{}, &.{}, .{
+                .ctx = &received_text_bytes,
+                .on_text_delta = Fixture.delta,
+                .cancel_flag = &flag,
+            }),
+        );
+        try std.testing.expectEqual(if (partial) @as(usize, "partial".len) else 0, received_text_bytes);
+        try fixture.await(io);
+    }
 }
 
 test "ProviderClient returns a complete SSE result even if HTTP framing stalls" {

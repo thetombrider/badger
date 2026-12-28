@@ -146,6 +146,7 @@ pub const Agent = struct {
         if (!pre_dec.allow) {
             return self.gpa.dupe(u8, pre_dec.reason orelse "Turn blocked by pre_turn hook");
         }
+        defer self.provider_client.finishTurn();
 
         var cloned_images: []types.ImageAttachment = &.{};
         if (images.len > 0) {
@@ -801,6 +802,62 @@ test "runTurn replays tool results through the provider seam and rolls back a ca
     try std.testing.expectEqual(7, agent.usage.total_tokens);
     try std.testing.expectEqual(3, mock.calls);
     try std.testing.expectEqualSlices(hooks.Event, &.{ .pre_turn, .pre_tool, .post_tool, .post_turn, .pre_turn }, mock.events.items);
+}
+
+test "a later turn opens a fresh connection after the provider closes its idle socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Fixture = struct {
+        fn replyThenClose(listener: *Io.net.Server, fixture_io: Io) !void {
+            const socket = try listener.accept(fixture_io);
+            defer socket.close(fixture_io);
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var input = socket.reader(fixture_io, &read_buf);
+            var output = socket.writer(fixture_io, &write_buf);
+            var http = std.http.Server.init(&input.interface, &output.interface);
+            var req = try http.receiveHead();
+            const body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            // Advertise keep-alive, but close after the reply, as on idle timeout.
+            try req.respond(body, .{ .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }} });
+        }
+
+        fn deadline(fixture_io: Io, cancel: *std.atomic.Value(bool)) !void {
+            try Io.sleep(fixture_io, .fromSeconds(3), .awake);
+            cancel.store(true, .release);
+        }
+    };
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try bind.listen(io, .{});
+    defer listener.deinit(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
+    defer gpa.free(url);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bus = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path});
+    defer gpa.free(bus);
+    var hooks = @import("hooks.zig").HookRegistry.init(gpa, io);
+    defer hooks.deinit();
+    var mcp = @import("mcp.zig").McpManager.init(gpa, io);
+    defer mcp.deinit();
+    var plugins = @import("plugins.zig").PluginManager.init(gpa, io);
+    defer plugins.deinit();
+    const config: types.ProviderConfig = .{ .preset = .custom, .base_url = url, .api_key = "fake-turn-key" };
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", config, &hooks, &mcp, &plugins);
+    defer hub.deinit();
+    var agent = try Agent.init(gpa, io, "main", &hub, config, null, null);
+    defer agent.deinit();
+    var flag: std.atomic.Value(bool) = .init(false);
+    var watchdog = try io.concurrent(Fixture.deadline, .{ io, &flag });
+    defer watchdog.cancel(io) catch {};
+    for ([_][]const u8{ "first task", "follow-up" }) |prompt| {
+        var fixture = try io.concurrent(Fixture.replyThenClose, .{ &listener, io });
+        defer fixture.cancel(io) catch {};
+        const text = try agent.runTurn(prompt, .{ .cancel_flag = &flag });
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("ok", text);
+        try fixture.await(io); // The previous server socket is closed before the next turn.
+    }
 }
 
 test "runTurnWithImages does not double-free or leave dangling image on failed turn" {
