@@ -190,7 +190,7 @@ fn add(ctx: *const Context, opts: Options) !void {
         error.FileNotFound, error.NotDir => return fail(
             ctx,
             "no plugin.json in {s}. If the plugin is in a subdirectory, add it to the source (owner/repo/subdir)",
-            .{opts.target},
+            .{try redactUrl(a, opts.target)},
         ),
         else => return err,
     };
@@ -356,7 +356,7 @@ fn resolveSource(ctx: *const Context, raw: []const u8) !Source {
         return fail(ctx, "{s} does not exist", .{raw});
     }
     const git = try parseGitSource(ctx.arena, raw) orelse
-        return fail(ctx, "'{s}' is not a directory, owner/repo or git URL", .{raw});
+        return fail(ctx, "'{s}' is not a directory, owner/repo or git URL", .{try redactUrl(ctx.arena, raw)});
     return .{ .git = git };
 }
 
@@ -419,13 +419,21 @@ fn isSafeName(name: []const u8) bool {
 }
 
 fn fetchGit(ctx: *const Context, git: Source.Git, dir: []const u8) ![]const u8 {
-    try ctx.err.print("Fetching {s}...\n", .{git.url});
+    try ctx.err.print("Fetching {s}...\n", .{try redactUrl(ctx.arena, git.url)});
     try ctx.err.flush();
     // fetch instead of clone, because clone --branch does not accept a commit SHA
     _ = try runGit(ctx, dir, &.{ "init", "-q" });
     _ = try runGit(ctx, dir, &.{ "fetch", "-q", "--depth", "1", "--", git.url, if (git.ref.len > 0) git.ref else "HEAD" });
     _ = try runGit(ctx, dir, &.{ "checkout", "-q", "--detach", "FETCH_HEAD" });
     return std.mem.trim(u8, try runGit(ctx, dir, &.{ "rev-parse", "HEAD" }), " \r\n");
+}
+
+/// Replaces the `user:token@` part of a URL.
+fn redactUrl(a: Allocator, url: []const u8) ![]const u8 {
+    const start = (std.mem.indexOf(u8, url, "://") orelse return url) + 3;
+    const end = std.mem.indexOfAnyPos(u8, url, start, "/?#") orelse url.len;
+    const at = std.mem.lastIndexOfScalar(u8, url[start..end], '@') orelse return url;
+    return std.fmt.allocPrint(a, "{s}***{s}", .{ url[0..start], url[start + at ..] });
 }
 
 fn runGit(ctx: *const Context, dir: []const u8, args: []const []const u8) ![]const u8 {
@@ -438,7 +446,12 @@ fn runGit(ctx: *const Context, dir: []const u8, args: []const []const u8) ![]con
     try argv.appendSlice(ctx.arena, args);
     const res = try std.process.run(ctx.arena, ctx.io, .{ .argv = argv.items });
     if (res.term != .exited or res.term.exited != 0) {
-        return fail(ctx, "git {s} failed\n{s}", .{ args[0], std.mem.trimEnd(u8, res.stderr, "\r\n") });
+        var message = std.mem.trimEnd(u8, res.stderr, "\r\n");
+        for (args) |arg| {
+            if (std.mem.indexOf(u8, arg, "://") == null) continue;
+            message = try std.mem.replaceOwned(u8, ctx.arena, message, arg, try redactUrl(ctx.arena, arg));
+        }
+        return fail(ctx, "git {s} failed\n{s}", .{ args[0], message });
     }
     return res.stdout;
 }
@@ -455,7 +468,7 @@ fn printPreview(
     const w = ctx.err;
     try w.print("\n{s} {s}\n", .{ name, try printable(a, getStr(manifest, "version") orelse "") });
     if (getStr(manifest, "description")) |d| try w.print("  {s}\n", .{try printable(a, d)});
-    try w.print("  Source:    {s}", .{try printable(a, opts.target)});
+    try w.print("  Source:    {s}", .{try printable(a, try redactUrl(a, opts.target))});
     if (commit.len > 0) try w.print(" @ {s}", .{commit[0..@min(commit.len, 12)]});
     try w.print("\n  Target:    {s}{s}\n", .{ target, if (opts.link) " (link)" else "" });
 
@@ -872,4 +885,16 @@ test "project commands refuse a plugin directory linked outside the project" {
     try std.testing.expectEqual(1, try t.exec(&.{ "add", try t.path("src"), "--project", "--yes" }));
     try std.testing.expect(t.exists("outside/plugins/victim/plugin.json"));
     try std.testing.expect(!t.exists("outside/plugins/demo"));
+}
+
+test "plugin add does not print URL credentials" {
+    var t: TestEnv = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_][]const u8{ "https://user:s3cret@127.0.0.1:1/r.git", "http://user:s3cret@example.com/r" }) |url| {
+        try std.testing.expectEqual(1, try t.exec(&.{ "add", url, "--yes" }));
+        try expectContains(t.err.written(), "://***@");
+        try std.testing.expect(std.mem.indexOf(u8, t.err.written(), "s3cret") == null);
+    }
+    try std.testing.expectEqualStrings("https://h/a@b", try redactUrl(t.arena.allocator(), "https://h/a@b"));
 }
