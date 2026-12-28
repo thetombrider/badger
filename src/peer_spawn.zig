@@ -8,6 +8,8 @@ pub const PeerSpawnSpec = struct {
     exe: []const u8,
     bus: []const u8,
     session_id: []const u8,
+    // Absolute so it still identifies the same room from a worktree.
+    session_root: ?[]const u8 = null,
     name: []const u8,
     spawner: []const u8,
     task: []const u8,
@@ -53,6 +55,7 @@ pub fn buildPeerArgv(gpa: Allocator, io: Io, spec: PeerSpawnSpec) !PeerArgv {
         "--model",    spec.model,
     });
     if (spec.session_id.len > 0) try args.appendSlice(gpa, &.{ "--session", spec.session_id });
+    if (spec.session_root) |root| try args.appendSlice(gpa, &.{ "--session-root", root });
     if (spec.api_version) |version| try args.appendSlice(gpa, &.{ "--api-version", version });
     if (spec.system_prompt) |prompt| try args.appendSlice(gpa, &.{ "--system-prompt", prompt });
     for (spec.skills) |skill| try args.appendSlice(gpa, &.{ "--skill", skill });
@@ -102,6 +105,7 @@ test "both peer modes preserve session and Azure flags and resolve worktree bus 
             .exe = "badger",
             .bus = relative_bus,
             .session_id = "session-123",
+            .session_root = absolute_bus,
             .name = "reviewer",
             .spawner = "main",
             .task = "review changes",
@@ -122,6 +126,7 @@ test "both peer modes preserve session and Azure flags and resolve worktree bus 
         try std.testing.expect(std.fs.path.isAbsolute(bus));
         try std.testing.expectEqualStrings(absolute_bus, bus);
         try std.testing.expectEqualStrings(spec.session_id, flagValue(args, "--session").?);
+        try std.testing.expectEqualStrings(spec.session_root.?, flagValue(args, "--session-root").?);
         try std.testing.expectEqualStrings(spec.api_version.?, flagValue(args, "--api-version").?);
         try std.testing.expectEqualStrings(spec.system_prompt.?, flagValue(args, "--system-prompt").?);
         try std.testing.expectEqualStrings("first", flagValue(args, "--skill").?);

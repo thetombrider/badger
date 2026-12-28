@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional issue #14 regression: python3 tests/peer_spawn.py ./zig-out/bin/badger"""
+"""Peer spawn and shared-room regression: python3 tests/peer_spawn.py ./zig-out/bin/badger"""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -104,8 +104,11 @@ class PeerSpawnTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"{args!r} failed: {proc.stderr}\n{proc.stdout}")
         return proc.stdout
 
-    def check_peer(self, *args):
-        with subprocess.Popen([self.binary, *args, "--session", SESSION, "--json", *self.provider],
+    def check_peer(self, *args, bus=None):
+        target = ["--session", SESSION]
+        if bus is not None:
+            target += ["--bus", bus]
+        with subprocess.Popen([self.binary, *args, *target, "--json", *self.provider],
                               cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                               start_new_session=True) as proc:
@@ -114,14 +117,17 @@ class PeerSpawnTests(unittest.TestCase):
                     request = self.server.peer_requests.get(timeout=TIMEOUT)
                 except Empty:
                     request = None
-                listing = json.loads(self.run_command(self.binary, "ls", "--session", SESSION, "--json"))
+                listing = json.loads(self.run_command(self.binary, "ls", *target, "--json"))
                 peer = next((p for p in listing["peers"] if p["name"] == PEER), {})
                 # Inspect only the fixture peer, while it is still running.
                 peer_pid = peer.get("pid", 0)
                 peer_command = None
                 if peer_pid > 0:
                     peer_command = self.run_command("ps", "-ww", "-p", str(peer_pid), "-o", "command=")
-                room = self.run_command(self.binary, "read", "--session", SESSION, "--json", "--wait-ms", "2000")
+                room = self.run_command(self.binary, "read", *target, "--json", "--wait-ms", "2000")
+                if bus is not None:
+                    self.run_command(self.binary, "send", PEER, PEER_TASK, *target, "--from", "operator")
+                    room = self.run_command(self.binary, "read", *target, "--json")
                 self.server.finish_ask.set()
                 stdout, stderr = proc.communicate(timeout=TIMEOUT)
             finally:
@@ -164,10 +170,19 @@ class PeerSpawnTests(unittest.TestCase):
             messages = [(msg["from"], msg["to"], msg["body"])
                         for msg in map(json.loads, room.splitlines())]
             self.assertIn((PEER, sender, PEER_REPLY), messages)
+            if bus is not None:
+                self.assertIn(("operator", PEER, PEER_TASK), messages)
+                self.assertFalse((self.repo / bus).parent.joinpath("room.jsonl").exists())
+                if "worktree" in peer:
+                    self.assertFalse((Path(peer["worktree"]) / ".badger" / "sessions" / SESSION / "room.jsonl").exists())
 
     def test_cli_spawn(self):
         # No env fallback: a CLI-supplied fake key must still reach the worker.
         self.check_peer("spawn", PEER, "--task", PEER_TASK, "--api-key", FAKE_KEY)
+
+    def test_worktree_peer_uses_named_room_with_custom_bus(self):
+        # A custom bus can end in /bus without being the session's bus folder.
+        self.check_peer("spawn", PEER, "--task", PEER_TASK, "--api-key", FAKE_KEY, bus="custom/bus")
 
     def test_ask_spawn_agent(self):
         self.env["AZURE_OPENAI_API_KEY"] = FAKE_KEY

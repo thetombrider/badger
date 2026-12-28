@@ -54,6 +54,7 @@ const ParsedArgs = struct {
     // Multi-process peer flags
     bus_dir: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
+    session_root: ?[]const u8 = null,
     peer_name: ?[]const u8 = null,
     spawner_name: ?[]const u8 = null,
     task: ?[]const u8 = null,
@@ -257,6 +258,12 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             out.session_id = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--session-root")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.session_root = args[i];
             continue;
         }
         if (std.mem.eql(u8, arg, "--name")) {
@@ -521,7 +528,7 @@ pub fn main(init: std.process.Init) !void {
             var hub = try badger.hub.AgentHub.init(gpa, io, target.bus_dir, "badger", dummy_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
             defer hub.deinit();
             hub.owns_bus = false;
-            if (target.session_id.len > 0) try hub.setSessionId(target.session_id);
+            try hub.setSession(target.session_id, parsed.session_root);
 
             switch (parsed.mode) {
                 .ls => try badger.swarm.cmdLs(gpa, io, &hub, parsed.json_output),
@@ -735,7 +742,7 @@ pub fn main(init: std.process.Init) !void {
         hub.owns_bus = false;
         hub.environ = env;
         hub.cli_key = explicit_key;
-        if (target.session_id.len > 0) try hub.setSessionId(target.session_id);
+        try hub.setSession(target.session_id, parsed.session_root);
         if (cwd_owned) |c| try hub.setCwd(c);
         if (parsed.pane_mode) {
             hub.spawn_mode = detectSpawnMode(gpa, io, env);
@@ -769,7 +776,7 @@ pub fn main(init: std.process.Init) !void {
         hub.owns_bus = false;
         hub.environ = env;
         hub.cli_key = explicit_key;
-        if (parsed.session_id) |sid| try hub.setSessionId(sid);
+        if (parsed.session_id) |sid| try hub.setSession(sid, parsed.session_root);
         if (cwd_owned) |c| try hub.setCwd(c);
 
         try badger.agent.runPeerProcess(gpa, io, &hub, peer_name, spawner_name, task, combined_system_prompt orelse parsed.system_prompt);
@@ -801,7 +808,7 @@ pub fn main(init: std.process.Init) !void {
     hub.owns_bus = (parsed.bus_dir == null);
     hub.environ = env;
     hub.cli_key = explicit_key;
-    try hub.setSessionId(session_id);
+    try hub.setSession(session_id, parsed.session_root);
     if (cwd_owned) |c| try hub.setCwd(c);
     if (parsed.mode == .interactive and hub.owns_bus) {
         // A saved session may have a shutdown marker from /quit or /new.

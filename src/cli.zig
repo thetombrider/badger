@@ -1130,9 +1130,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                                 continue;
                             }
                         } else {
-                            if (cli.hub.session_id.len > 0) {
-                                session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, body) catch {};
-                            }
+                            cli.hub.appendRoomMessage("you", cli.agent.name, body);
                             cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                             try executeInteractiveTurn(cli, body);
                             continue;
@@ -1140,9 +1138,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                     }
                 }
 
-                if (cli.hub.session_id.len > 0) {
-                    session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, effective_prompt) catch {};
-                }
+                cli.hub.appendRoomMessage("you", cli.agent.name, effective_prompt);
                 cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                 try executeInteractiveTurn(cli, effective_prompt);
             },
@@ -1230,9 +1226,7 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
     cli.turn_active = false;
     cli.out_mutex.unlock(cli.io);
 
-    if (cli.hub.session_id.len > 0 and reply.len > 0) {
-        session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, cli.agent.name, "you", reply) catch {};
-    }
+    if (reply.len > 0) cli.hub.appendRoomMessage(cli.agent.name, "you", reply);
 
     cli.writeStdout("\n");
     cli.hub.pollEvents();
@@ -1280,7 +1274,7 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
     // A failed switch must not signal shutdown on the target bus.
     next.owns_bus = false;
     errdefer next.deinit();
-    try next.setSessionId(sid);
+    try next.setSession(sid, null);
     next.provider_config.session_id = next.session_id;
     if (hub.cwd.len > 0) try next.setCwd(hub.cwd);
     next.spawn_mode = hub.spawn_mode;
@@ -4901,7 +4895,7 @@ test "session switching restores saved history and preserves the active session 
     };
     var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
     defer hub.deinit();
-    try hub.setSessionId(sid);
+    try hub.setSession(sid, null);
     try hub.registerPeer("main", provider.model, .idle);
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("saved question") });
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .assistant, .content = @constCast("saved reply") });

@@ -184,6 +184,7 @@ pub const AgentHub = struct {
     io: Io,
     bus_dir: []u8,
     session_id: []u8 = &.{},
+    session_root: ?[]u8 = null,
     self_exe: []u8,
     cwd: []u8 = &.{},
     owns_bus: bool = true,
@@ -256,11 +257,33 @@ pub const AgentHub = struct {
         self.gpa.free(self.self_exe);
         if (self.cwd.len > 0) self.gpa.free(self.cwd);
         if (self.session_id.len > 0) self.gpa.free(self.session_id);
+        if (self.session_root) |root| self.gpa.free(root);
     }
 
-    pub fn setSessionId(self: *AgentHub, sid: []const u8) !void {
+    /// The bus is transport only. By default transcripts belong to the named
+    /// session in this cwd, even if the caller supplies a custom bus.
+    pub fn setSession(self: *AgentHub, sid: []const u8, explicit_root: ?[]const u8) !void {
+        const id = try self.gpa.dupe(u8, sid);
+        errdefer self.gpa.free(id);
+        const root = if (sid.len > 0) blk: {
+            const default_root = if (explicit_root == null) try session.sessionDirPath(self.gpa, sid) else null;
+            defer if (default_root) |path| self.gpa.free(path);
+            const path = explicit_root orelse default_root.?;
+            if (std.fs.path.isAbsolute(path)) break :blk try self.gpa.dupe(u8, path);
+            const cwd = try std.process.currentPathAlloc(self.io, self.gpa);
+            defer self.gpa.free(cwd);
+            // The root may not exist yet (e.g. a custom bus and a new session).
+            break :blk try std.fs.path.join(self.gpa, &.{ cwd, path });
+        } else null;
         if (self.session_id.len > 0) self.gpa.free(self.session_id);
-        self.session_id = try self.gpa.dupe(u8, sid);
+        if (self.session_root) |path| self.gpa.free(path);
+        self.session_id = id;
+        self.session_root = root;
+    }
+
+    pub fn appendRoomMessage(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) void {
+        const root = self.session_root orelse return;
+        session.appendRoomMessageAt(self.gpa, self.io, root, from, to, body) catch {};
     }
 
     pub fn setCwd(self: *AgentHub, path: []const u8) !void {
@@ -586,6 +609,7 @@ pub const AgentHub = struct {
             .exe = self.self_exe,
             .bus = self.bus_dir,
             .session_id = self.session_id,
+            .session_root = self.session_root,
             .name = name,
             .spawner = spawner,
             .task = task,
@@ -835,9 +859,7 @@ pub const AgentHub = struct {
     }
 
     fn recordPeerMessage(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) void {
-        if (self.session_id.len > 0) {
-            session.appendRoomMessage(self.gpa, self.io, self.session_id, from, to, body) catch {};
-        }
+        self.appendRoomMessage(from, to, body);
         self.publishEvent("msg", from, to, body, body, false);
     }
 
@@ -1142,12 +1164,14 @@ test "AgentHub IPC bus delivers direct and broadcast messages between peers" {
     var pm = plugins.PluginManager.init(gpa, io);
     defer pm.deinit();
 
-    const test_bus = ".zig-cache/test-ipc-bus";
-    Io.Dir.cwd().deleteTree(io, test_bus) catch {};
-    defer Io.Dir.cwd().deleteTree(io, test_bus) catch {};
-
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A standalone bus named 'bus' does not imply a session transcript.
+    const test_bus = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path});
+    defer gpa.free(test_bus);
     var hub = try AgentHub.init(gpa, io, test_bus, "badger", .{}, &hr, &mm, &pm);
     defer hub.deinit();
+    try hub.setSession("", null);
 
     try hub.registerPeer("main", "test-model", .running);
     try hub.registerPeer("reviewer", "test-model", .running);
@@ -1174,6 +1198,8 @@ test "AgentHub IPC bus delivers direct and broadcast messages between peers" {
     }
     try std.testing.expectEqual(@as(usize, 1), tester_msgs.items.len);
     try std.testing.expectEqualStrings("looks clean!", tester_msgs.items[0].body);
+    try std.testing.expect(hub.peerSpawnSpec("worker", "main", "task", "test-model").session_root == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "room.jsonl", .{}));
 }
 
 test "event watcher delivers pending events once across stops and restarts" {

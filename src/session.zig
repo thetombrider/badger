@@ -60,11 +60,21 @@ pub fn appendRoomMessage(
     to: []const u8,
     body: []const u8,
 ) !void {
-    const sdir = try sessionDirPath(gpa, session_id);
-    defer gpa.free(sdir);
-    try Io.Dir.cwd().createDirPath(io, sdir);
+    const root = try sessionDirPath(gpa, session_id);
+    defer gpa.free(root);
+    try appendRoomMessageAt(gpa, io, root, from, to, body);
+}
 
-    const path = try roomFilePath(gpa, session_id);
+pub fn appendRoomMessageAt(
+    gpa: std.mem.Allocator,
+    io: Io,
+    session_root: []const u8,
+    from: []const u8,
+    to: []const u8,
+    body: []const u8,
+) !void {
+    try Io.Dir.cwd().createDirPath(io, session_root);
+    const path = try std.fs.path.join(gpa, &.{ session_root, "room.jsonl" });
     defer gpa.free(path);
 
     const ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
@@ -84,17 +94,23 @@ pub fn appendRoomMessage(
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
-    try appendLineToFile(gpa, io, path, aw.written());
+    try appendLineToFile(path, aw.written());
 }
 
 pub fn loadRoom(gpa: std.mem.Allocator, io: Io, session_id: []const u8) !std.ArrayList(RoomEntry) {
+    const root = try sessionDirPath(gpa, session_id);
+    defer gpa.free(root);
+    return loadRoomAt(gpa, io, root);
+}
+
+pub fn loadRoomAt(gpa: std.mem.Allocator, io: Io, session_root: []const u8) !std.ArrayList(RoomEntry) {
     var entries: std.ArrayList(RoomEntry) = .empty;
     errdefer {
         for (entries.items) |*e| e.deinit(gpa);
         entries.deinit(gpa);
     }
 
-    const path = try roomFilePath(gpa, session_id);
+    const path = try std.fs.path.join(gpa, &.{ session_root, "room.jsonl" });
     defer gpa.free(path);
 
     const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch return entries;
@@ -179,21 +195,31 @@ pub fn appendMessage(
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
-    try appendLineToFile(gpa, io, path, aw.written());
+    try appendLineToFile(path, aw.written());
 }
 
-fn appendLineToFile(gpa: std.mem.Allocator, io: Io, path: []const u8, line: []const u8) !void {
-    const existing = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024)) catch null;
-    defer if (existing) |e| gpa.free(e);
+fn appendLineToFile(path: []const u8, line: []const u8) !void {
+    const posix = std.posix;
+    const fd = try posix.openat(Io.Dir.cwd().handle, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    }, 0o666);
+    defer _ = posix.system.close(fd);
 
-    if (existing) |e| {
-        const combined = try gpa.alloc(u8, e.len + line.len);
-        defer gpa.free(combined);
-        @memcpy(combined[0..e.len], e);
-        @memcpy(combined[e.len..], line);
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = combined });
-    } else {
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line });
+    // Include the newline in the same write. Never retry a partial write:
+    // another process may already have appended after it.
+    while (true) {
+        const rc = posix.system.write(fd, line.ptr, line.len);
+        switch (posix.errno(rc)) {
+            .SUCCESS => if (rc == line.len) return else return error.ShortWrite,
+            .INTR => continue,
+            .NOSPC => return error.NoSpaceLeft,
+            .FBIG => return error.FileTooBig,
+            .IO => return error.InputOutput,
+            else => |err| return posix.unexpectedErrno(err),
+        }
     }
 }
 
@@ -332,6 +358,36 @@ pub fn findLatestSessionId(gpa: std.mem.Allocator, io: Io) !?[]u8 {
     }
     if (list.items.len == 0) return null;
     return try gpa.dupe(u8, list.items[0].id);
+}
+
+test "room append preserves existing bytes beyond the old 8 MiB limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const file = try tmp.dir.createFile(io, "room.jsonl", .{ .read = true });
+    defer file.close(io);
+    const old_line = "{\"ts\":0,\"from\":\"a\",\"to\":\"b\",\"body\":\"old\"}\n";
+    const tail_offset = 8 * 1024 * 1024;
+    try file.writePositionalAll(io, old_line, 0);
+    try file.writePositionalAll(io, old_line, tail_offset);
+
+    try appendRoomMessageAt(gpa, io, root, "peer", "main", "new\nline");
+    var prefix: [old_line.len]u8 = undefined;
+    try std.testing.expectEqual(prefix.len, try file.readPositionalAll(io, &prefix, 0));
+    try std.testing.expectEqualStrings(old_line, &prefix);
+    var tail: [256]u8 = undefined;
+    const n = try file.readPositionalAll(io, &tail, tail_offset);
+    try std.testing.expect(std.mem.startsWith(u8, tail[0..n], old_line));
+    const appended = tail[old_line.len..n];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, appended, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, appended, "\n"));
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, appended, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("new\nline", parsed.value.object.get("body").?.string);
 }
 
 test "unified session layout persists agent private thread and shared room.jsonl" {

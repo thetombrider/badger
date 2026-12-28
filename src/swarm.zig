@@ -367,7 +367,7 @@ pub fn cmdRead(
     }
 
     // 2. Shared room feed (`room.jsonl`)
-    if (hub.session_id.len == 0) return error.MissingSessionId;
+    const session_root = hub.session_root orelse return error.MissingSessionId;
     var printed: usize = 0;
     const deadline_ns: i128 = if (opts.wait_ms > 0)
         Io.Clock.awake.now(io).nanoseconds + @as(i128, opts.wait_ms) * std.time.ns_per_ms
@@ -375,7 +375,7 @@ pub fn cmdRead(
         0;
 
     while (true) {
-        var entries = try session.loadRoom(gpa, io, hub.session_id);
+        var entries = try session.loadRoomAt(gpa, io, session_root);
         defer {
             for (entries.items) |*e| e.deinit(gpa);
             entries.deinit(gpa);
