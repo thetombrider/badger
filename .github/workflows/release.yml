@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Zig
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Release tags must have the form vX.Y.Z.\n' >&2
+            exit 1
+          fi
+          version=$(awk -F '"' '/^    \.minimum_zig_version = / { print $2 }' build.zig.zon)
+          test "$version" = 0.17.1 # Update the checksum when bumping Zig.
+          archive="zig-x86_64-linux-$version.tar.xz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$RUNNER_TEMP/$archive" "https://ziglang.org/download/$version/$archive"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${archive%.tar.xz}" >> "$GITHUB_PATH"
+      - name: Run tests
+        run: |
+          zig build test
+          python3 tests/install.py
+      - name: Build and verify release assets
+        shell: bash
+        run: |
+          sh scripts/build-release.sh dist
+          version=$(dist/badger-linux-x86_64 --version)
+          if [[ "$version" != "badger ${GITHUB_REF_NAME#v}" ]]; then
+            printf 'Tag %s does not match binary version: %s\n' "$GITHUB_REF_NAME" "$version" >&2
+            exit 1
+          fi
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/badger-*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

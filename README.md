@@ -1,7 +1,37 @@
 # badger
 Native Zig coding agent with multi-process sibling peers, hybrid room, MCP, hooks, and plugins
 
-## Install and update Badger
+## Install Badger
+
+The installer downloads the latest stable [GitHub release](https://github.com/thetombrider/badger/releases/latest).
+It supports macOS and Linux on ARM64 and x86-64. It needs `curl` and either `sha256sum` or `shasum`.
+It verifies the binary against the release checksum and installs it in `~/.local/bin` without `sudo`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/thetombrider/badger/main/install.sh | sh
+```
+
+To review the script first, download it to a file:
+
+```sh
+curl -fsSLo install.sh https://raw.githubusercontent.com/thetombrider/badger/main/install.sh
+```
+
+After you review the script, run `sh install.sh`.
+If `~/.local/bin` is not on your `PATH`, add it in your shell config.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+badger --version
+```
+
+To update a release install, run the same installer with `--replace`. This replaces an existing regular file at `~/.local/bin/badger`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/thetombrider/badger/main/install.sh | sh -s -- --replace
+```
+
+## Build and update from source
 
 Build a checkout with Zig 0.17.1. The binary is `zig-out/bin/badger`.
 
@@ -10,9 +40,9 @@ zig build -Doptimize=ReleaseFast
 ```
 
 On macOS and Linux, you can opt in to a separate, per-user install. Keep Git
-and a compatible Zig compiler on `PATH`. Git needs access to the private
+and a compatible Zig compiler on `PATH`. Git needs access to the
 [`thetombrider/badger`](https://github.com/thetombrider/badger) repository over HTTPS.
-Configure a Git credential helper with access to the repository. For GitHub
+If Git requires authentication, configure a Git credential helper. For GitHub
 CLI, run `gh auth login` and then
 [`gh auth setup-git`](https://cli.github.com/manual/gh_auth_setup-git).
 The updater clears `GIT_*` variables and disables Git terminal prompts.
@@ -60,7 +90,7 @@ group remains. Other processes in the same group can delay cleanup. If cleanup
 stops after it removes the marker, Badger leaves the unmarked directory alone.
 Badger also leaves unmarked directories from older versions alone.
 
-Badger does not update a normal checkout build or a package-managed binary.
+`badger update` only updates the managed source install. It does not update a release binary, a normal checkout build, or a package-managed binary.
 For a checkout, pull or check out a trusted revision and run `zig build` again.
 For a package-managed install, use your package manager. If a managed build
 fails after a Zig toolchain change, install the Zig version required by the
@@ -71,6 +101,19 @@ and then `python3 tests/update.py zig-out/bin/badger`. The test uses Git, Python
 3, a temporary home, and two local ReleaseFast builds. It does not contact
 GitHub or use your installed Badger. Add `--interruptions-only` to test Ctrl-C,
 SIGKILL, and staging cleanup without running the ReleaseFast builds.
+
+## Publish a release
+
+Set `.version` in `build.zig.zon` and commit the change. Tag that commit with `v` followed by the same version.
+For example, to publish version `0.1.0`:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The release workflow runs the tests and builds the four platform binaries. It uploads the binaries and their SHA-256 checksums to a draft release.
+After all uploads succeed, the workflow publishes the release and marks it as latest. The installer then downloads that release.
 
 ## Performance
 
