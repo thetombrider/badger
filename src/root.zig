@@ -36,6 +36,7 @@ test {
     _ = session;
     _ = @import("room_append_test.zig");
     _ = hub;
+    _ = @import("hub_event_log_test.zig");
     _ = agent;
     _ = markdown;
     _ = cli;

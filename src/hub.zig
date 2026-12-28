@@ -6,6 +6,7 @@ const hooks = @import("hooks.zig");
 const mcp = @import("mcp.zig");
 const plugins = @import("plugins.zig");
 const session = @import("session.zig");
+const fs_append = @import("fs_append.zig");
 const peer_spawn = @import("peer_spawn.zig");
 const KeyRelay = @import("peer_credential.zig").KeyRelay;
 
@@ -208,7 +209,8 @@ pub const AgentHub = struct {
 
     // Event watcher for live cross-process UI display
     event_poll_mutex: Io.Mutex = .init,
-    seen_events: std.StringHashMapUnmanaged(void) = .empty,
+    events_offset: u64 = 0,
+    local_agent_name: ?[]u8 = null,
     watcher_stop: Io.Event = .unset,
     watcher_thread: ?std.Thread = null,
     event_ctx: ?*anyopaque = null,
@@ -229,10 +231,8 @@ pub const AgentHub = struct {
         const exe_dup = try gpa.dupe(u8, self_exe);
         errdefer gpa.free(exe_dup);
 
-        // Ensure IPC directory layout exists: peers/, inbox/, events/
         try ensureSubdir(gpa, io, dir_dup, "peers");
         try ensureSubdir(gpa, io, dir_dup, "inbox");
-        try ensureSubdir(gpa, io, dir_dup, "events");
 
         return .{
             .gpa = gpa,
@@ -250,9 +250,7 @@ pub const AgentHub = struct {
         self.stopEventWatcher();
         self.shutdownChildren();
 
-        var it = self.seen_events.keyIterator();
-        while (it.next()) |k| self.gpa.free(k.*);
-        self.seen_events.deinit(self.gpa);
+        if (self.local_agent_name) |name| self.gpa.free(name);
 
         for (self.traces.items) |*t| t.deinit(self.gpa);
         self.traces.deinit(self.gpa);
@@ -359,12 +357,19 @@ pub const AgentHub = struct {
         self.children = .empty;
     }
 
-    pub fn startEventWatcher(self: *AgentHub, ctx: ?*anyopaque, cb: EventCallback) !void {
+    pub fn startEventWatcher(self: *AgentHub, local_agent_name: []const u8, ctx: ?*anyopaque, cb: EventCallback) !void {
         std.debug.assert(self.watcher_thread == null);
-        self.event_ctx = ctx;
-        self.event_cb = cb;
+        const name = try self.gpa.dupe(u8, local_agent_name);
+        errdefer self.gpa.free(name);
+
+        self.event_poll_mutex.lockUncancelable(self.io);
+        defer self.event_poll_mutex.unlock(self.io);
         self.watcher_stop.reset();
         self.watcher_thread = try std.Thread.spawn(.{}, watcherLoop, .{self});
+        if (self.local_agent_name) |old| self.gpa.free(old);
+        self.local_agent_name = name;
+        self.event_ctx = ctx;
+        self.event_cb = cb;
     }
 
     pub fn stopEventWatcher(self: *AgentHub) void {
@@ -385,79 +390,104 @@ pub const AgentHub = struct {
     }
 
     pub fn pollEvents(self: *AgentHub) void {
-        // Foreground refreshes can race the watcher's scan of seen_events.
+        // Foreground refreshes and the watcher share one cursor.
         self.event_poll_mutex.lockUncancelable(self.io);
         defer self.event_poll_mutex.unlock(self.io);
+        self.tailEvents(self.local_agent_name, false);
+    }
 
-        const events_dir = std.fmt.allocPrint(self.gpa, "{s}/events", .{self.bus_dir}) catch return;
-        defer self.gpa.free(events_dir);
+    /// Restore all historical tool traces without displaying historical bus events.
+    /// Call on a new hub, before starting its watcher.
+    pub fn restoreEvents(self: *AgentHub, local_agent_name: []const u8) void {
+        self.tailEvents(local_agent_name, true);
+    }
 
-        var dir = Io.Dir.cwd().openDir(self.io, events_dir, .{ .iterate = true }) catch return;
-        defer dir.close(self.io);
+    fn tailEvents(self: *AgentHub, local_agent_name: ?[]const u8, restoring: bool) void {
+        const path = std.fs.path.join(self.gpa, &.{ self.bus_dir, "events.jsonl" }) catch return;
+        defer self.gpa.free(path);
+        const file = Io.Dir.cwd().openFile(self.io, path, .{}) catch return;
+        defer file.close(self.io);
 
-        var names: std.ArrayList([]u8) = .empty;
-        defer {
-            for (names.items) |n| self.gpa.free(n);
-            names.deinit(self.gpa);
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.reader(self.io, &read_buf);
+        reader.seekTo(self.events_offset) catch return;
+
+        var line: Io.Writer.Allocating = .init(self.gpa);
+        defer line.deinit();
+        while (true) {
+            line.clearRetainingCapacity();
+            // EOF without a newline leaves the offset at the start of the line.
+            _ = reader.interface.streamDelimiter(&line.writer, '\n') catch return;
+            reader.interface.toss(1);
+            self.events_offset = reader.logicalPos();
+            self.consumeEvent(line.written(), local_agent_name, restoring);
+        }
+    }
+
+    fn consumeEvent(
+        self: *AgentHub,
+        raw: []const u8,
+        local_agent_name: ?[]const u8,
+        restoring: bool,
+    ) void {
+        // A torn append can be followed immediately by a complete append. In
+        // that case the newline-delimited buffer contains both records and the
+        // full parse fails. Try each later object boundary so the valid suffix
+        // is not swallowed with the torn prefix.
+        if (self.consumeEventRecord(raw, local_agent_name, restoring)) return;
+        var start: usize = 1;
+        while (std.mem.indexOfScalarPos(u8, raw, start, '{')) |pos| {
+            if (self.consumeEventRecord(raw[pos..], local_agent_name, restoring)) return;
+            start = pos + 1;
+        }
+    }
+
+    fn consumeEventRecord(
+        self: *AgentHub,
+        raw: []const u8,
+        local_agent_name: ?[]const u8,
+        restoring: bool,
+    ) bool {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return true;
+        const obj = parsed.value.object;
+
+        const kind = getJsonStr(obj, "kind") orelse return true;
+        const agent = getJsonStr(obj, "agent") orelse return true;
+        const target = getJsonStr(obj, "target") orelse "";
+        const text = getJsonStr(obj, "text") orelse "";
+        const is_err = if (obj.get("is_error")) |v| (v == .bool and v.bool) else false;
+
+        // Local tool calls are already recorded by Agent.runTurn during live
+        // operation. Historical replay has no in-memory trace yet, so it must
+        // retain the local agent's entries too.
+        const local = if (local_agent_name) |name| std.mem.eql(u8, agent, name) else false;
+        if (std.mem.eql(u8, kind, "tool") and (restoring or !local)) {
+            const full = getJsonStr(obj, "full_output") orelse text;
+            self.recordTrace(agent, target, text, full, is_err);
         }
 
-        var it = dir.iterate();
-        while (it.next(self.io) catch null) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-            if (self.seen_events.contains(entry.name)) continue;
-            names.append(self.gpa, self.gpa.dupe(u8, entry.name) catch continue) catch continue;
-        }
-
-        if (names.items.len == 0) return;
-
-        std.mem.sort([]u8, names.items, {}, struct {
-            fn lt(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lt);
-
-        for (names.items) |fname| {
-            const key_dup = self.gpa.dupe(u8, fname) catch continue;
-            self.seen_events.put(self.gpa, key_dup, {}) catch {
-                self.gpa.free(key_dup);
-                continue;
-            };
-
-            const fpath = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ events_dir, fname }) catch continue;
-            defer self.gpa.free(fpath);
-            const raw = Io.Dir.cwd().readFileAlloc(self.io, fpath, self.gpa, .limited(64 * 1024)) catch continue;
-            defer self.gpa.free(raw);
-
-            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch continue;
-            defer parsed.deinit();
-            if (parsed.value != .object) continue;
-            const obj = parsed.value.object;
-
-            const kind = getJsonStr(obj, "kind") orelse continue;
-            const agent = getJsonStr(obj, "agent") orelse continue;
-            const target = getJsonStr(obj, "target") orelse "";
-            const text = getJsonStr(obj, "text") orelse "";
-            const is_err = if (obj.get("is_error")) |v| (v == .bool and v.bool) else false;
-
-            // Record remote peer tool calls into traces so Ctrl+O shows them too
-            if (std.mem.eql(u8, kind, "tool") and !std.mem.eql(u8, agent, "main")) {
-                const full = getJsonStr(obj, "full_output") orelse text;
-                self.recordTrace(agent, target, text, full, is_err);
-            }
-
+        if (!restoring) {
             if (self.event_cb) |cb| {
-                var ev: BusEvent = .{
-                    .kind = self.gpa.dupe(u8, kind) catch continue,
-                    .agent = self.gpa.dupe(u8, agent) catch continue,
-                    .target = self.gpa.dupe(u8, target) catch continue,
-                    .text = self.gpa.dupe(u8, text) catch continue,
+                const kind_dup = self.gpa.dupe(u8, kind) catch return true;
+                defer self.gpa.free(kind_dup);
+                const agent_dup = self.gpa.dupe(u8, agent) catch return true;
+                defer self.gpa.free(agent_dup);
+                const target_dup = self.gpa.dupe(u8, target) catch return true;
+                defer self.gpa.free(target_dup);
+                const text_dup = self.gpa.dupe(u8, text) catch return true;
+                defer self.gpa.free(text_dup);
+                cb(self.event_ctx, .{
+                    .kind = kind_dup,
+                    .agent = agent_dup,
+                    .target = target_dup,
+                    .text = text_dup,
                     .is_error = is_err,
-                };
-                defer ev.deinit(self.gpa);
-                cb(self.event_ctx, ev);
+                });
             }
         }
+        return true;
     }
 
     pub fn publishEvent(
@@ -490,12 +520,11 @@ pub const AgentHub = struct {
         jw.write(is_error) catch return;
         jw.endObject() catch return;
 
-        const ts = Io.Clock.real.now(self.io).nanoseconds;
-        const n = self.seq.fetchAdd(1, .monotonic);
-        const pid = currentPid();
-        const path = std.fmt.allocPrint(self.gpa, "{s}/events/{d:0>20}-{d}-{d}.json", .{ self.bus_dir, ts, pid, n }) catch return;
+        aw.writer.writeByte('\n') catch return;
+
+        const path = std.fs.path.join(self.gpa, &.{ self.bus_dir, "events.jsonl" }) catch return;
         defer self.gpa.free(path);
-        writeFileAtomic(self.gpa, self.io, path, aw.written()) catch {};
+        fs_append.appendLineToFile(path, aw.written()) catch {};
     }
 
     pub fn recordTrace(
@@ -1544,7 +1573,7 @@ test "event watcher delivers pending events once across stops and restarts" {
     var hub = try AgentHub.init(gpa, io, bus, "badger", .{}, &hr, &mm, &pm);
     defer hub.deinit();
 
-    try hub.startEventWatcher(&observer, Observer.receive);
+    try hub.startEventWatcher("main", &observer, Observer.receive);
     hub.publishEvent("msg", "peer", "main", "live", null, false);
     try observer.notified.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     hub.publishEvent("msg", "peer", "main", "before stop", null, false);
@@ -1554,7 +1583,7 @@ test "event watcher delivers pending events once across stops and restarts" {
     hub.publishEvent("msg", "peer", "main", "while stopped", null, false);
     hub.stopEventWatcher();
     try std.testing.expectEqual(2, observer.calls);
-    try hub.startEventWatcher(&observer, Observer.receive);
+    try hub.startEventWatcher("main", &observer, Observer.receive);
     hub.pollEvents();
     hub.stopEventWatcher();
     try std.testing.expectEqual(3, observer.calls);

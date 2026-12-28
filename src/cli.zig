@@ -862,7 +862,7 @@ fn onBusEvent(ctx_ptr: ?*anyopaque, ev: hub_mod.BusEvent) void {
 
 pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     const start_traces = cli.hub.traces.items.len;
-    try cli.hub.startEventWatcher(cli, onBusEvent);
+    try cli.hub.startEventWatcher(cli.agent.name, cli, onBusEvent);
     defer cli.hub.stopEventWatcher();
     cli.renderer.reset();
 
@@ -1027,7 +1027,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     const home_dir = if (cli.env) |e| e.get("HOME") else null;
     refreshCliSkills(cli, home_dir);
 
-    try cli.hub.startEventWatcher(cli, onBusEvent);
+    try cli.hub.startEventWatcher(cli.agent.name, cli, onBusEvent);
     defer {
         cli.hub.stopEventWatcher();
         cli.hub.shutdownChildren();
@@ -1293,8 +1293,7 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
                 return error.SessionActive;
             }
         }
-        // Index past events without redisplaying them in the current pane.
-        next.pollEvents();
+        next.restoreEvents(agent.name);
         try next.clearShutdown();
     }
     errdefer if (was_shutdown) next.signalShutdown();
@@ -1322,7 +1321,7 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
 
     var start = hub.hook_reg.dispatch(.{ .event = .session_start, .agent_name = agent.name }) catch hooks.Decision{};
     start.deinit(cli.gpa);
-    if (watching) hub.startEventWatcher(cli, onBusEvent) catch |err| {
+    if (watching) hub.startEventWatcher(agent.name, cli, onBusEvent) catch |err| {
         cli.printStderr("  Could not restart the peer event watcher: {s}.\n", .{@errorName(err)});
     };
 }
@@ -4906,7 +4905,7 @@ test "session switching restores saved history and preserves the active session 
     defer agent.deinit();
     var cli = CliContext.init(gpa, io, &agent, &hub, false, false);
     defer cli.deinit();
-    try hub.startEventWatcher(&cli, onBusEvent);
+    try hub.startEventWatcher(agent.name, &cli, onBusEvent);
     defer hub.stopEventWatcher();
 
     try startNewSession(&cli);
