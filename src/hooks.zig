@@ -1,5 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
+const posix = std.posix;
+
+const shell_hook_timeout: Io.Duration = .fromSeconds(15);
 
 pub const Event = enum {
     session_start,
@@ -190,7 +193,14 @@ pub const HookRegistry = struct {
                     if (std.mem.indexOf(u8, target, m) == null) continue;
                 }
 
-                var d: Decision = self.runShellHook(hook.command, payload_json) catch .{ .allow = true };
+                var d: Decision = self.runShellHook(hook.command, payload_json, shell_hook_timeout) catch |err| blk: {
+                    if (err == error.HookTimedOut) {
+                        std.log.warn("{s} hook from {s} timed out after {d} seconds; continuing", .{
+                            hook.event.asString(), hook.source, shell_hook_timeout.toSeconds(),
+                        });
+                    }
+                    break :blk .{ .allow = true };
+                };
                 if (!d.allow) return d;
                 if (d.ask) {
                     ask_requested = true;
@@ -239,38 +249,10 @@ pub const HookRegistry = struct {
         return .{ .allow = true };
     }
 
-    fn runShellHook(self: *HookRegistry, command: []const u8, stdin_json: []const u8) !Decision {
-        var child = try std.process.spawn(self.io, .{
-            .argv = &.{ "/bin/sh", "-c", command },
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-        });
-        defer child.kill(self.io);
-
-        if (child.stdin) |stdin_file| {
-            stdin_file.writeStreamingAll(self.io, stdin_json) catch {};
-            stdin_file.close(self.io);
-            child.stdin = null;
-        }
-
+    fn runShellHook(self: *HookRegistry, command: []const u8, stdin_json: []const u8, timeout: Io.Duration) !Decision {
         var stdout_buf: std.ArrayList(u8) = .empty;
         defer stdout_buf.deinit(self.gpa);
-
-        if (child.stdout) |stdout_file| {
-            var read_buf: [4096]u8 = undefined;
-            var freader = stdout_file.reader(self.io, &read_buf);
-            var aw: Io.Writer.Allocating = .init(self.gpa);
-            defer aw.deinit();
-            _ = freader.interface.streamRemaining(&aw.writer) catch {};
-            try stdout_buf.appendSlice(self.gpa, aw.written());
-        }
-
-        const term = try child.wait(self.io);
-        const exit_ok = switch (term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
+        const exit_ok = try collectShellHook(self.io, self.gpa, command, stdin_json, &stdout_buf, timeout);
 
         const out_trimmed = std.mem.trim(u8, stdout_buf.items, " \t\r\n");
         if (out_trimmed.len > 0 and out_trimmed[0] == '{') {
@@ -316,6 +298,113 @@ pub const HookRegistry = struct {
         return .{ .allow = true };
     }
 };
+
+fn collectShellHook(
+    io: Io,
+    gpa: std.mem.Allocator,
+    command: []const u8,
+    stdin_json: []const u8,
+    stdout_buf: *std.ArrayList(u8),
+    timeout: Io.Duration,
+) !bool {
+    const deadline = Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = timeout, .clock = .awake });
+    const child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", command },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    var stdin_pipe = child.stdin;
+    var stdout_pipe = child.stdout;
+    defer closeHookPipe(io, &stdin_pipe);
+    defer closeHookPipe(io, &stdout_pipe);
+
+    const pid = child.id.?;
+    errdefer {
+        // Kill the group before reaping its leader. Descendants may still hold the pipes.
+        // SIGTERM alone can be ignored by a hook.
+        posix.kill(-pid, .KILL) catch {
+            posix.kill(pid, .KILL) catch {};
+        };
+        _ = waitHookExit(pid, 0) catch null;
+    }
+
+    const stdin_fd = stdin_pipe.?.handle;
+    const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    // Only the parent's write end changes. A writable pipe can still block on a large write.
+    switch (posix.errno(posix.system.fcntl(stdin_fd, posix.F.SETFL, nonblock))) {
+        .SUCCESS => {},
+        else => |err| return posix.unexpectedErrno(err),
+    }
+
+    var pending = stdin_json;
+    var read_buf: [4096]u8 = undefined;
+    while (true) {
+        if (pending.len == 0) closeHookPipe(io, &stdin_pipe);
+        const remaining = Io.Clock.Timestamp.now(io, .awake).durationTo(deadline).raw;
+        if (remaining.nanoseconds <= 0) return error.HookTimedOut;
+        var poll_ms: i32 = @intCast(@min(@max(1, remaining.toMilliseconds()), std.math.maxInt(i32)));
+
+        if (stdin_pipe == null and stdout_pipe == null) {
+            // EOF does not imply exit. Keep the same deadline while waiting for the shell.
+            if (try waitHookExit(pid, posix.W.NOHANG)) |exit_ok| return exit_ok;
+            poll_ms = @min(poll_ms, 10);
+        }
+
+        var fds = [_]posix.pollfd{
+            .{ .fd = if (stdin_pipe) |file| file.handle else -1, .events = posix.POLL.OUT, .revents = 0 },
+            .{ .fd = if (stdout_pipe) |file| file.handle else -1, .events = posix.POLL.IN, .revents = 0 },
+        };
+        switch (posix.errno(posix.system.poll(&fds, fds.len, poll_ms))) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+
+        if (fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0) {
+            closeHookPipe(io, &stdin_pipe);
+        } else if (fds[0].revents & posix.POLL.OUT != 0) {
+            const rc = posix.system.write(stdin_fd, pending.ptr, @min(pending.len, read_buf.len));
+            switch (posix.errno(rc)) {
+                .SUCCESS => pending = pending[@intCast(rc)..],
+                .AGAIN, .INTR => {},
+                .PIPE => closeHookPipe(io, &stdin_pipe), // Hooks may choose not to read the payload.
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        }
+
+        if (fds[1].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) != 0) {
+            const n = try posix.read(fds[1].fd, &read_buf);
+            if (n == 0) {
+                closeHookPipe(io, &stdout_pipe);
+            } else {
+                try stdout_buf.appendSlice(gpa, read_buf[0..n]);
+            }
+        }
+    }
+}
+
+fn waitHookExit(pid: posix.pid_t, options: u32) !?bool {
+    while (true) {
+        var status: c_int = undefined;
+        const rc = posix.system.waitpid(pid, &status, @intCast(options));
+        switch (posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return null;
+                const bits: u32 = @bitCast(status);
+                return posix.W.IFEXITED(bits) and posix.W.EXITSTATUS(bits) == 0;
+            },
+            .INTR => if (options == posix.W.NOHANG) return null,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+    }
+}
+
+fn closeHookPipe(io: Io, pipe: *?Io.File) void {
+    if (pipe.*) |file| file.close(io);
+    pipe.* = null;
+}
 
 fn encodePayloadJson(gpa: std.mem.Allocator, payload: HookPayload) ![]u8 {
     var aw: Io.Writer.Allocating = .init(gpa);
@@ -378,6 +467,58 @@ test "HookRegistry native hook blocks pre_tool" {
     defer d2.deinit(gpa);
     try std.testing.expect(!d2.allow);
     try std.testing.expectEqualStrings("bash blocked", d2.reason.?);
+}
+
+test "HookRegistry shell hook allows after writing large stderr" {
+    const gpa = std.testing.allocator;
+    var reg = HookRegistry.init(gpa, std.testing.io);
+    defer reg.deinit();
+
+    // Call the runner directly so dispatch's fail-open path cannot hide an error.
+    var d = try reg.runShellHook(
+        "dd if=/dev/zero bs=1024 count=256 >&2 2>/dev/null && printf '%s\\n' '{\"decision\":\"allow\"}'",
+        "{}",
+        .fromSeconds(2),
+    );
+    defer d.deinit(gpa);
+    try std.testing.expect(d.allow and !d.ask);
+}
+
+test "HookRegistry shell hook can read stdin and return a block reason" {
+    const gpa = std.testing.allocator;
+    var reg = HookRegistry.init(gpa, std.testing.io);
+    defer reg.deinit();
+
+    var d = try reg.runShellHook(
+        "IFS= read -r payload || :; printf '%s' \"$payload\"",
+        "{\"action\":\"block\",\"reason\":\"payload received\"}",
+        .fromSeconds(2),
+    );
+    defer d.deinit(gpa);
+    try std.testing.expect(!d.allow and !d.ask);
+    try std.testing.expectEqualStrings("payload received", d.reason.?);
+}
+
+test "HookRegistry times out promptly during stdin, stdout, and exit waits" {
+    const io = std.testing.io;
+    var reg = HookRegistry.init(std.testing.allocator, io);
+    defer reg.deinit();
+
+    // Replace the shell, so there is no grandchild to leak. The sleep is finite
+    // so a regression cannot hang the test indefinitely.
+    const large_payload = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(large_payload);
+    @memset(large_payload, 'x');
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "trap '' TERM; exec /bin/sleep 3", large_payload },
+        .{ "trap '' TERM; exec /bin/sleep 3", "{}" },
+        .{ "trap '' TERM; exec /bin/sleep 3 1>&-", "{}" },
+    };
+    for (cases) |case| {
+        const start = Io.Clock.Timestamp.now(io, .awake);
+        try std.testing.expectError(error.HookTimedOut, reg.runShellHook(case[0], case[1], .fromMilliseconds(100)));
+        try std.testing.expect(start.untilNow(io).raw.toMilliseconds() < 2000);
+    }
 }
 
 test "HookRegistry shell action=ask propagates ask_requested to native pre_tool hook" {
