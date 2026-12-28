@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const badger = @import("badger");
+const update = @import("update.zig");
 
 const ProviderPreset = badger.types.ProviderPreset;
 
@@ -112,6 +113,7 @@ const ParsedArgs = union(enum) {
         provider_preset: ?ProviderPreset = null,
         positional_provider: ?[]const u8 = null,
     },
+    update: struct { install: bool = false },
     help,
     version,
 };
@@ -147,6 +149,7 @@ const Flag = enum {
     spawner_name,
     task,
     system_prompt,
+    install,
 
     const names = std.StaticStringMap(Flag).initComptime(.{
         .{ "--provider", .provider_preset },
@@ -184,11 +187,12 @@ const Flag = enum {
         .{ "--spawner", .spawner_name },
         .{ "--task", .task },
         .{ "--system-prompt", .system_prompt },
+        .{ "--install", .install },
     });
 
     fn takesValue(self: Flag) bool {
         return switch (self) {
-            .continue_latest, .json_output, .stream_json, .headless, .pane_mode, .shared_workspace, .clean_worktrees, .follow => false,
+            .continue_latest, .json_output, .stream_json, .headless, .pane_mode, .shared_workspace, .clean_worktrees, .follow, .install => false,
             else => true,
         };
     }
@@ -353,6 +357,7 @@ fn printHelp(io: Io) void {
         \\  badger sessions [--json]               List saved sessions in this workspace
         \\  badger login [provider] [--headless]   Authenticate via OAuth PKCE (OpenRouter) & save to keychain
         \\  badger logout [provider]               Remove saved credential from keychain / ~/.badger/auth.json
+        \\  badger update [--install]              Update the managed install from main. Use --install for first setup.
         \\
         \\Options:
         \\  --provider <preset>   openrouter (default) | opencode-go | azure-foundry | openai | ollama | custom
@@ -396,9 +401,18 @@ pub fn main(init: std.process.Init) !void {
             return;
         },
         .version => {
-            var buf: [64]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "badger {s}\n", .{badger.version}) catch return;
+            const s = if (badger.update_revision) |revision|
+                "badger " ++ badger.version ++ " (commit " ++ revision ++ ")\n"
+            else
+                "badger " ++ badger.version ++ "\n";
             Io.File.stdout().writeStreamingAll(io, s) catch {};
+            return;
+        },
+        .update => |opts| {
+            update.run(arena, io, env, opts.install, badger.update_revision) catch |err| {
+                update.reportError(arena, io, err);
+                std.process.exit(1);
+            };
             return;
         },
         .sessions => |opts| {
@@ -986,6 +1000,10 @@ fn registerWorker(hub: *badger.ipc_bus.IpcBus, name: []const u8, model: []const 
     }
 }
 
+test {
+    _ = update;
+}
+
 test "parseArgs accepts supported flags and positionals by command" {
     const cases = [_]struct { command: Command, args: []const []const u8 }{
         .{ .command = .interactive, .args = &.{"badger"} },
@@ -1007,6 +1025,9 @@ test "parseArgs accepts supported flags and positionals by command" {
         .{ .command = .plugin, .args = &.{ "badger", "plugin", "--help" } },
         .{ .command = .login, .args = &.{ "badger", "login", "openrouter", "--headless" } },
         .{ .command = .logout, .args = &.{ "badger", "logout", "--provider", "ollama" } },
+        .{ .command = .update, .args = &.{ "badger", "update" } },
+        .{ .command = .update, .args = &.{ "badger", "update", "--install" } },
+        .{ .command = .help, .args = &.{ "badger", "update", "--help" } },
         .{ .command = .help, .args = &.{ "badger", "ask", "-h" } },
         .{ .command = .version, .args = &.{ "badger", "-v" } },
     };
@@ -1032,6 +1053,9 @@ test "parseArgs rejects unknown flags, misplaced flags, and invalid values" {
         .{ .args = &.{ "badger", "--model", "m", "plugin", "list" } },
         .{ .args = &.{ "badger", "login", "--api-key", "key" } },
         .{ .args = &.{ "badger", "logout", "--headless" } },
+        .{ .args = &.{ "badger", "update", "--json" } },
+        .{ .args = &.{ "badger", "ask", "--install" } },
+        .{ .args = &.{ "badger", "update", "v1" }, .err = error.UnexpectedArgument },
         .{ .args = &.{ "badger", "ask", "--typo" }, .err = error.UnknownFlag },
         .{ .args = &.{ "badger", "--typo" }, .err = error.UnknownFlag },
         .{ .args = &.{ "badger", "ask", "--model" }, .err = error.MissingFlagValue },

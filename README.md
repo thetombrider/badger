@@ -1,6 +1,77 @@
 # badger
 Native Zig coding agent with multi-process sibling peers, hybrid room, MCP, hooks, and plugins
 
+## Install and update Badger
+
+Build a checkout with Zig 0.17.1. The binary is `zig-out/bin/badger`.
+
+```sh
+zig build -Doptimize=ReleaseFast
+```
+
+On macOS and Linux, you can opt in to a separate, per-user install. Keep Git
+and a compatible Zig compiler on `PATH`. Git needs access to the private
+[`thetombrider/badger`](https://github.com/thetombrider/badger) repository over HTTPS.
+Configure a Git credential helper with access to the repository. For GitHub
+CLI, run `gh auth login` and then
+[`gh auth setup-git`](https://cli.github.com/manual/gh_auth_setup-git).
+The updater clears `GIT_*` variables and disables Git terminal prompts.
+Environment-only Git credentials, such as `GIT_ASKPASS`, are not supported.
+
+Badger requires the canonical HTTPS URL and does not support SSH rewrites.
+If a Git `insteadOf` rule rewrites all GitHub URLs to SSH, add an HTTPS
+exception for Badger. Git uses the longest matching prefix, so the broader
+rule still applies to other repositories.
+
+```sh
+url=https://github.com/thetombrider/badger.git
+git config --global --add "url.$url.insteadOf" "$url"
+git ls-remote --get-url "$url"
+```
+
+The last command must print the canonical HTTPS URL. If a rule already matches
+that exact URL, narrow or remove that specific rule.
+
+```sh
+./zig-out/bin/badger update --install
+"$HOME/.badger/bin/badger" update
+```
+
+`--install` creates `~/.badger/bin/badger` only if that path is unused. It does
+not change your shell config. To use `badger update` without the full path, put
+`~/.badger/bin` ahead of other Badger installs on `PATH`. The updater does not
+follow symlinks for `.badger` or `bin`, and neither directory can be writable by
+your group or by other users.
+
+The managed install follows `main`, not a stable release channel. Each update
+fetches a commit over HTTPS, checks Git object integrity, and builds it locally.
+This trusts the repository and its maintainers. It does not verify commit signatures.
+Badger skips the build if the commit is already installed. It refuses to update
+if `main` no longer contains the installed commit. The updater checks the new
+binary before it replaces the old one. A failed update leaves the old binary
+in place. Start a new Badger process to use the new binary.
+
+Press Ctrl-C to cancel an update in your terminal. Git and Zig share Badger's
+foreground job, so they receive Ctrl-C too.
+
+After an interruption, a later update cleans up a marked staging directory
+only if it can lock the directory's lease and confirm that no recorded process
+group remains. Other processes in the same group can delay cleanup. If cleanup
+stops after it removes the marker, Badger leaves the unmarked directory alone.
+Badger also leaves unmarked directories from older versions alone.
+
+Badger does not update a normal checkout build or a package-managed binary.
+For a checkout, pull or check out a trusted revision and run `zig build` again.
+For a package-managed install, use your package manager. If a managed build
+fails after a Zig toolchain change, install the Zig version required by the
+new checkout's `build.zig.zon`, then retry.
+
+To run the offline updater integration test on macOS or Linux, run `zig build`
+and then `python3 tests/update.py zig-out/bin/badger`. The test uses Git, Python
+3, a temporary home, and two local ReleaseFast builds. It does not contact
+GitHub or use your installed Badger. Add `--interruptions-only` to test Ctrl-C,
+SIGKILL, and staging cleanup without running the ReleaseFast builds.
+
 ## Performance
 
 Measured on an Apple M1 Mac (8 GiB RAM, macOS 27.3), using a native Zig 0.17.1

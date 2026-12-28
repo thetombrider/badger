@@ -1,4 +1,5 @@
 pub const version = @import("build_options").version;
+pub const update_revision = @import("build_options").update_revision;
 
 pub const types = @import("types.zig");
 pub const config = @import("config.zig");
