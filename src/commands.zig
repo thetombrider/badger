@@ -1548,6 +1548,17 @@ fn runLoginMenu(cli: *CliContext, headless: bool) !void {
     }
 }
 
+fn saveLoginKey(cli: *CliContext, home: ?[]const u8, preset: types.ProviderPreset, key: []const u8) ?auth.StoreBackend {
+    return auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key) catch |err| {
+        cli.printStdout(
+            "  {s}Could not save the API key for {s} ({s}).{s}\n" ++
+                "  The new key is active in this session. A future session may still use the previous key.\n\n",
+            .{ md.FG_WARN, preset.asString(), @errorName(err), md.RESET },
+        );
+        return null;
+    };
+}
+
 fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless: bool) !void {
     const home = if (cli.env) |e| e.get("HOME") else null;
     // Load only global ~/.badger/config.json so an untrusted workspace config cannot hijack login endpoints.
@@ -1573,13 +1584,14 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.api_version = null;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            const backend = auth.saveApiKey(cli.gpa, cli.io, home, "openrouter", key_dup) catch .auth_file;
+            const saved = saveLoginKey(cli, home, .openrouter, key_dup);
             config.saveProviderConfig(cli.gpa, cli.io, home, .openrouter, .{
                 .base_url = url_dup,
                 .model = model_dup,
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
+            const backend = saved orelse return;
             cli.printStdout("  {s}✓ Authenticated with openrouter{s} {s}(key saved to {s}){s}\n\n", .{
                 md.FG_GREEN, md.RESET, md.FG_DIM, backend.label(), md.RESET,
             });
@@ -1618,13 +1630,14 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.api_version = null;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            const backend = auth.saveApiKey(cli.gpa, cli.io, home, preset.asString(), key_dup) catch .auth_file;
+            const saved = saveLoginKey(cli, home, preset, key_dup);
             config.saveProviderConfig(cli.gpa, cli.io, home, preset, .{
                 .base_url = url_dup,
                 .model = model_dup,
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
+            const backend = saved orelse return;
             cli.printStdout("  {s}✓ Logged in to {s}{s} {s}(key saved to {s}){s}\n\n", .{
                 md.FG_GREEN, preset.asString(), md.RESET, md.FG_DIM, backend.label(), md.RESET,
             });
@@ -1737,11 +1750,7 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.api_key = key_dup;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            var key_saved_label: ?[]const u8 = null;
-            if (key_trim.len > 0) {
-                const backend = auth.saveApiKey(cli.gpa, cli.io, home, "azure-foundry", key_dup) catch .auth_file;
-                key_saved_label = backend.label();
-            }
+            const saved = if (key_trim.len > 0) saveLoginKey(cli, home, .azure_foundry, key_dup) else null;
             config.saveProviderConfig(cli.gpa, cli.io, home, .azure_foundry, .{
                 .base_url = url_dup,
                 .model = model_dup,
@@ -1750,9 +1759,10 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
-            if (key_saved_label) |lbl| {
+            if (key_trim.len > 0) {
+                const backend = saved orelse return;
                 cli.printStdout("  {s}✓ Configured azure-foundry{s} · {s} · {s} {s}(settings in ~/.badger/config.json, key in {s}){s}\n\n", .{
-                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, lbl, md.RESET,
+                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, backend.label(), md.RESET,
                 });
             } else {
                 cli.printStdout("  {s}✓ Configured azure-foundry{s} · {s} · {s} {s}(settings in ~/.badger/config.json){s}\n\n", .{
@@ -1897,20 +1907,17 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.api_version = null;
             cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
-            var key_saved_label: ?[]const u8 = null;
-            if (key_trim.len > 0) {
-                const backend = auth.saveApiKey(cli.gpa, cli.io, home, "custom", key_dup) catch .auth_file;
-                key_saved_label = backend.label();
-            }
+            const saved = if (key_trim.len > 0) saveLoginKey(cli, home, .custom, key_dup) else null;
             config.saveProviderConfig(cli.gpa, cli.io, home, .custom, .{
                 .base_url = url_dup,
                 .model = model_dup,
             }, true) catch |err| {
                 cli.printStdout("  {s}warning: could not save ~/.badger/config.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
             };
-            if (key_saved_label) |lbl| {
+            if (key_trim.len > 0) {
+                const backend = saved orelse return;
                 cli.printStdout("  {s}✓ Configured custom provider{s} · {s} · {s} {s}(settings in ~/.badger/config.json, key in {s}){s}\n\n", .{
-                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, lbl, md.RESET,
+                    md.FG_GREEN, md.RESET, model_dup, url_dup, md.FG_DIM, backend.label(), md.RESET,
                 });
             } else {
                 cli.printStdout("  {s}✓ Configured custom provider{s} · {s} · {s} {s}(settings in ~/.badger/config.json){s}\n\n", .{
