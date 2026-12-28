@@ -684,6 +684,7 @@ fn readConfigObjectForUpdate(arena: std.mem.Allocator, io: Io, path: []const u8)
 
 fn getOrCreateJsonObject(arena: std.mem.Allocator, parent: *std.json.ObjectMap, key: []const u8) !*std.json.ObjectMap {
     if (parent.getPtr(key)) |value| {
+        if (value.* == .null) value.* = .{ .object = .empty };
         if (value.* == .object) return &value.object;
         return error.InvalidConfig;
     }
@@ -1562,6 +1563,44 @@ test "provider saves preserve malformed existing global config" {
     const after_provider = try readFileAlloc(gpa, io, path, config_file_limit);
     defer gpa.free(after_provider);
     try std.testing.expectEqualStrings(malformed, after_provider);
+}
+
+test "provider saves treat null provider containers as absent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(home);
+    try tmp.dir.createDirPath(io, ".badger");
+    const path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
+    defer gpa.free(path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".badger/config.json", .data = "{\"providers\":null}" });
+    try saveGlobalConfig(gpa, io, home, .{
+        .preset = .openrouter,
+        .base_url = "https://example.test/v1",
+        .model = "model",
+    }, null, null);
+    {
+        const raw = try readFileAlloc(gpa, io, path, config_file_limit);
+        defer gpa.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+        defer parsed.deinit();
+        const providers = parsed.value.object.get("providers").?.object;
+        try std.testing.expectEqualStrings("model", providers.get("openrouter").?.object.get("model").?.string);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".badger/config.json", .data = "{\"providers\":{\"openrouter\":null}}" });
+    try saveProviderConfig(gpa, io, home, .openrouter, .{ .model = "saved-model" }, true);
+    {
+        const raw = try readFileAlloc(gpa, io, path, config_file_limit);
+        defer gpa.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+        defer parsed.deinit();
+        const active = parsed.value.object.get("providers").?.object.get("openrouter").?.object;
+        try std.testing.expectEqualStrings("saved-model", active.get("model").?.string);
+    }
 }
 
 test "MCP config arguments allocate only string values" {
