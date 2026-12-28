@@ -1284,6 +1284,8 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
     next.provider_config.session_id = next.session_id;
     if (hub.cwd.len > 0) try next.setCwd(hub.cwd);
     next.spawn_mode = hub.spawn_mode;
+    next.environ = hub.environ;
+    next.cli_key = hub.cli_key;
     next.max_peers = hub.max_peers;
     const was_shutdown = resuming and next.isShutdownSignaled();
     if (resuming) {

@@ -2,6 +2,8 @@ pub const types = @import("types.zig");
 pub const config = @import("config.zig");
 pub const auth = @import("auth.zig");
 pub const swarm = @import("swarm.zig");
+pub const peer_spawn = @import("peer_spawn.zig");
+pub const peer_credential = @import("peer_credential.zig");
 pub const provider = @import("provider.zig");
 pub const tools = @import("tools.zig");
 pub const hooks = @import("hooks.zig");
@@ -21,6 +23,8 @@ test {
     _ = config;
     _ = auth;
     _ = swarm;
+    _ = peer_spawn;
+    _ = peer_credential;
     _ = provider;
     _ = tools;
     _ = hooks;

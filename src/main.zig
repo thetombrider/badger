@@ -32,6 +32,7 @@ const ParsedArgs = struct {
     provider_preset: ?badger.types.ProviderPreset = null,
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    peer_key_socket: ?[]const u8 = null,
     model: ?[]const u8 = null,
     api_version: ?[]const u8 = null,
     continue_latest: bool = false,
@@ -226,6 +227,12 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             out.api_key = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--peer-key-socket")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.peer_key_socket = args[i];
             continue;
         }
         if (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "-m")) {
@@ -601,7 +608,15 @@ pub fn main(init: std.process.Init) !void {
     const env_key = preset.resolveApiKeyFromEnv(env);
     var saved_cred: ?badger.auth.LoadedCredential = null;
     defer if (saved_cred) |*sc| sc.deinit(gpa);
-    const api_key: []const u8 = parsed.api_key orelse blk: {
+    const relayed_key = if (parsed.peer_key_socket) |path| blk: {
+        if (parsed.mode != .interactive or parsed.bus_dir == null or parsed.spawner_name == null or parsed.api_key != null) {
+            return error.InvalidPeerKeySocket;
+        }
+        break :blk try badger.peer_credential.receive(gpa, io, path);
+    } else null;
+    defer if (relayed_key) |key| gpa.free(key);
+    const explicit_key = parsed.api_key orelse relayed_key;
+    const api_key: []const u8 = explicit_key orelse blk: {
         if (env_key.len > 0) break :blk env_key;
         if (badger.auth.loadApiKey(gpa, io, home_dir, preset.asString())) |sc| {
             saved_cred = sc;
@@ -718,6 +733,8 @@ pub fn main(init: std.process.Init) !void {
         var hub = try badger.hub.AgentHub.init(gpa, io, target.bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
         defer hub.deinit();
         hub.owns_bus = false;
+        hub.environ = env;
+        hub.cli_key = explicit_key;
         if (target.session_id.len > 0) try hub.setSessionId(target.session_id);
         if (cwd_owned) |c| try hub.setCwd(c);
         if (parsed.pane_mode) {
@@ -750,6 +767,8 @@ pub fn main(init: std.process.Init) !void {
         var hub = try badger.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
         defer hub.deinit();
         hub.owns_bus = false;
+        hub.environ = env;
+        hub.cli_key = explicit_key;
         if (parsed.session_id) |sid| try hub.setSessionId(sid);
         if (cwd_owned) |c| try hub.setCwd(c);
 
@@ -780,6 +799,8 @@ pub fn main(init: std.process.Init) !void {
     var hub = try badger.hub.AgentHub.init(gpa, io, bus_dir, self_exe, provider_cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
     defer hub.deinit();
     hub.owns_bus = (parsed.bus_dir == null);
+    hub.environ = env;
+    hub.cli_key = explicit_key;
     try hub.setSessionId(session_id);
     if (cwd_owned) |c| try hub.setCwd(c);
     if (parsed.mode == .interactive and hub.owns_bus) {

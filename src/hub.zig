@@ -5,6 +5,8 @@ const hooks = @import("hooks.zig");
 const mcp = @import("mcp.zig");
 const plugins = @import("plugins.zig");
 const session = @import("session.zig");
+const peer_spawn = @import("peer_spawn.zig");
+const KeyRelay = @import("peer_credential.zig").KeyRelay;
 
 pub const PeerStatus = enum {
     running,
@@ -186,6 +188,8 @@ pub const AgentHub = struct {
     cwd: []u8 = &.{},
     owns_bus: bool = true,
     spawn_mode: SpawnMode = .headless,
+    environ: ?*const std.process.Environ.Map = null,
+    cli_key: ?[]const u8 = null,
     provider_config: types.ProviderConfig,
     hook_reg: *hooks.HookRegistry,
     mcp_mgr: *mcp.McpManager,
@@ -577,6 +581,46 @@ pub const AgentHub = struct {
         try writeFileAtomic(self.gpa, self.io, path, aw.written());
     }
 
+    pub fn peerSpawnSpec(self: *const AgentHub, name: []const u8, spawner: []const u8, task: []const u8, model: []const u8) peer_spawn.PeerSpawnSpec {
+        return .{
+            .exe = self.self_exe,
+            .bus = self.bus_dir,
+            .session_id = self.session_id,
+            .name = name,
+            .spawner = spawner,
+            .task = task,
+            .provider = self.provider_config.preset,
+            .base_url = self.provider_config.base_url,
+            .model = model,
+            .api_version = self.provider_config.api_version,
+        };
+    }
+
+    pub fn spawnHeadlessPeer(self: *AgentHub, spec: peer_spawn.PeerSpawnSpec, key: ?[]const u8) !std.process.Child {
+        var argv = try peer_spawn.buildPeerArgv(self.gpa, self.io, spec);
+        defer argv.deinit(self.gpa);
+        var env = if (key) |value| blk: {
+            const parent = self.environ orelse return error.MissingPeerEnvironment;
+            break :blk try peer_spawn.credentialEnv(self.gpa, parent, spec.provider, value);
+        } else null;
+        defer if (env) |*map| map.deinit();
+        return std.process.spawn(self.io, .{
+            .argv = argv.args.items,
+            .cwd = if (spec.worktree) |path| .{ .path = path } else .inherit,
+            .environ_map = if (env) |*map| map else null,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+    }
+
+    pub fn explicitPeerKey(self: *const AgentHub) ?[]const u8 {
+        const key = self.cli_key orelse return null;
+        // A /provider or /login change can replace the active credential.
+        const active = self.provider_config.api_key;
+        return if (active.ptr == key.ptr and active.len == key.len) key else null;
+    }
+
     pub fn spawnPeerProcess(
         self: *AgentHub,
         spawner_name: []const u8,
@@ -620,154 +664,110 @@ pub const AgentHub = struct {
             try self.registerPeer(peer_name, model, .running);
         }
 
-        const abs_bus_owned: ?[]u8 = if (wt_info != null and self.bus_dir.len > 0 and self.bus_dir[0] != '/')
-            Io.Dir.cwd().realPathFileAlloc(self.io, self.bus_dir, self.gpa) catch null
+        var spec = self.peerSpawnSpec(peer_name, spawner_name, task, model);
+        spec.worktree = if (wt_info) |w| w.path else null;
+        spec.system_prompt = system_prompt_override;
+        const key = self.explicitPeerKey();
+
+        const child = if (self.spawn_mode == .headless)
+            try self.spawnHeadlessPeer(spec, key)
         else
-            null;
-        defer if (abs_bus_owned) |ab| self.gpa.free(ab);
-        const bus_arg = abs_bus_owned orelse self.bus_dir;
+            try self.spawnTerminalPeer(spec, base_cwd, key) orelse return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.children.append(self.gpa, child);
+    }
 
-        var argv: std.ArrayList([]const u8) = .empty;
-        defer argv.deinit(self.gpa);
+    /// Returns the GUI launcher to track, if the transport leaves one running.
+    fn spawnTerminalPeer(self: *AgentHub, spec: peer_spawn.PeerSpawnSpec, base_cwd: []const u8, key: ?[]const u8) !?std.process.Child {
+        var relay: ?KeyRelay = if (key != null) try KeyRelay.init(self.io) else null;
+        defer if (relay) |*r| r.deinit(self.io);
+        var interactive = spec;
+        interactive.mode = .interactive;
+        interactive.key_socket = if (relay) |*r| &r.path else null;
+        var badger_args = try peer_spawn.buildPeerArgv(self.gpa, self.io, interactive);
+        defer badger_args.deinit(self.gpa);
+        const cwd_arg = spec.worktree orelse base_cwd;
 
-        const initial_prompt = try std.fmt.allocPrint(
-            self.gpa,
-            "Sibling peer '{s}' spawned you with this task:\n{s}\n\nCollaborate with '{s}' and other sibling peers via `send_message` and `read_messages`. Only send messages with real results or questions (no empty acknowledgments). You are also a full interactive session — the user may type follow-up prompts directly into your terminal.",
-            .{ spawner_name, task, spawner_name },
-        );
-        defer self.gpa.free(initial_prompt);
-
-        const cwd_arg = if (wt_info) |w| w.path else base_cwd;
-
-        if (self.spawn_mode != .headless) {
-            var badger_args: std.ArrayList([]const u8) = .empty;
-            defer badger_args.deinit(self.gpa);
-
-            try badger_args.appendSlice(self.gpa, &.{
-                self.self_exe,
-                "--bus",
-                bus_arg,
-                "--name",
-                peer_name,
-                "--spawner",
-                spawner_name,
-                "--provider",
-                self.provider_config.preset.asString(),
-                "--base-url",
-                self.provider_config.base_url,
-                "--model",
-                model,
-            });
-            if (self.provider_config.api_version) |av| {
-                try badger_args.appendSlice(self.gpa, &.{ "--api-version", av });
-            }
-            if (self.session_id.len > 0) {
-                try badger_args.appendSlice(self.gpa, &.{ "--session", self.session_id });
-            }
-            if (system_prompt_override) |sp| {
-                try badger_args.appendSlice(self.gpa, &.{ "--system-prompt", sp });
-            }
-            try badger_args.append(self.gpa, initial_prompt);
-
-            if (self.spawn_mode == .macos_terminal or self.spawn_mode == .macos_iterm) {
-                const shell_cmd = try buildShellCommand(self.gpa, cwd_arg, badger_args.items);
-                defer self.gpa.free(shell_cmd);
-                const escaped = try escapeAppleScript(self.gpa, shell_cmd);
-                defer self.gpa.free(escaped);
-                const script = if (self.spawn_mode == .macos_iterm)
-                    try std.fmt.allocPrint(self.gpa, "tell application \"iTerm\" to create window with default profile command \"{s}\"", .{escaped})
-                else
-                    try std.fmt.allocPrint(self.gpa, "tell application \"Terminal\" to do script \"{s}\"", .{escaped});
-                defer self.gpa.free(script);
-
-                var child = try std.process.spawn(self.io, .{
-                    .argv = &.{ "osascript", "-e", script },
-                    .stdin = .ignore,
-                    .stdout = .ignore,
-                    .stderr = .ignore,
-                });
-                _ = child.wait(self.io) catch {};
-                return;
-            }
-
-            switch (self.spawn_mode) {
-                .rex => try argv.appendSlice(self.gpa, &.{
-                    "rex", "run", "--label", peer_name, "--split=right", "--focus=false", "--cwd", cwd_arg, "--shell=none", "--",
-                }),
-                .tmux => try argv.appendSlice(self.gpa, &.{ "tmux", "split-window", "-d", "-h", "-c", cwd_arg, "--" }),
-                .konsole => try argv.appendSlice(self.gpa, &.{ "konsole", "--workdir", cwd_arg, "-e" }),
-                .kitty => try argv.appendSlice(self.gpa, &.{ "kitty", "--directory", cwd_arg }),
-                .ghostty => try argv.appendSlice(self.gpa, &.{ "ghostty", "-e" }),
-                .wezterm => try argv.appendSlice(self.gpa, &.{ "wezterm", "start", "--cwd", cwd_arg, "--" }),
-                .alacritty => try argv.appendSlice(self.gpa, &.{ "alacritty", "--working-directory", cwd_arg, "-e" }),
-                .gnome_terminal => try argv.appendSlice(self.gpa, &.{ "gnome-terminal", "--" }),
-                .xterm => try argv.appendSlice(self.gpa, &.{ "xterm", "-e" }),
-                .headless, .macos_terminal, .macos_iterm => unreachable,
-            }
-            try argv.appendSlice(self.gpa, badger_args.items);
+        if (self.spawn_mode == .macos_terminal or self.spawn_mode == .macos_iterm) {
+            const shell_cmd = try buildShellCommand(self.gpa, cwd_arg, badger_args.args.items);
+            defer self.gpa.free(shell_cmd);
+            const escaped = try escapeAppleScript(self.gpa, shell_cmd);
+            defer self.gpa.free(escaped);
+            const script = if (self.spawn_mode == .macos_iterm)
+                try std.fmt.allocPrint(self.gpa, "tell application \"iTerm\" to create window with default profile command \"{s}\"", .{escaped})
+            else
+                try std.fmt.allocPrint(self.gpa, "tell application \"Terminal\" to do script \"{s}\"", .{escaped});
+            defer self.gpa.free(script);
 
             var child = try std.process.spawn(self.io, .{
-                .argv = argv.items,
+                .argv = &.{ "osascript", "-e", script },
                 .stdin = .ignore,
                 .stdout = .ignore,
                 .stderr = .ignore,
             });
-
-            if (self.spawn_mode == .rex) {
-                _ = child.wait(self.io) catch {};
-            } else if (self.spawn_mode == .tmux) {
-                _ = child.wait(self.io) catch {};
-                var tile = std.process.spawn(self.io, .{
-                    .argv = &.{ "tmux", "select-layout", "tiled" },
-                    .stdin = .ignore,
-                    .stdout = .ignore,
-                    .stderr = .ignore,
-                }) catch null;
-                if (tile) |*t| {
-                    _ = t.wait(self.io) catch {};
-                }
-            } else {
-                // Separate GUI terminal window — let it run independently; shutdown sentinel closes badger cleanly
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                try self.children.append(self.gpa, child);
-            }
-            return;
+            _ = child.wait(self.io) catch {};
+            if (relay) |*r| try r.send(self.io, key.?);
+            return null;
         }
 
-        try argv.appendSlice(self.gpa, &.{
-            self.self_exe,
-            "peer",
-            "--bus",
-            self.bus_dir,
-            "--name",
-            peer_name,
-            "--spawner",
-            spawner_name,
-            "--provider",
-            self.provider_config.preset.asString(),
-            "--base-url",
-            self.provider_config.base_url,
-            "--model",
-            model,
-            "--task",
-            task,
-        });
-        if (system_prompt_override) |sp| {
-            try argv.appendSlice(self.gpa, &.{ "--system-prompt", sp });
-        }
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.gpa);
+        const cwd_option = if (spec.worktree != null and (self.spawn_mode == .ghostty or self.spawn_mode == .gnome_terminal))
+            try std.fmt.allocPrint(self.gpa, "--working-directory={s}", .{cwd_arg})
+        else
+            null;
+        defer if (cwd_option) |option| self.gpa.free(option);
 
-        const child = try std.process.spawn(self.io, .{
+        switch (self.spawn_mode) {
+            .rex => try argv.appendSlice(self.gpa, &.{
+                "rex", "run", "--label", spec.name, "--split=right", "--focus=false", "--cwd", cwd_arg, "--shell=none", "--",
+            }),
+            .tmux => try argv.appendSlice(self.gpa, &.{ "tmux", "split-window", "-d", "-h", "-c", cwd_arg, "--" }),
+            .konsole => try argv.appendSlice(self.gpa, &.{ "konsole", "--workdir", cwd_arg, "-e" }),
+            .kitty => try argv.appendSlice(self.gpa, &.{ "kitty", "--directory", cwd_arg }),
+            .ghostty => {
+                try argv.append(self.gpa, "ghostty");
+                if (cwd_option) |option| try argv.append(self.gpa, option);
+                try argv.append(self.gpa, "-e");
+            },
+            .wezterm => try argv.appendSlice(self.gpa, &.{ "wezterm", "start", "--cwd", cwd_arg, "--" }),
+            .alacritty => try argv.appendSlice(self.gpa, &.{ "alacritty", "--working-directory", cwd_arg, "-e" }),
+            .gnome_terminal => {
+                try argv.append(self.gpa, "gnome-terminal");
+                if (cwd_option) |option| try argv.append(self.gpa, option);
+                try argv.append(self.gpa, "--");
+            },
+            .xterm => try argv.appendSlice(self.gpa, &.{ "xterm", "-e" }),
+            .headless, .macos_terminal, .macos_iterm => unreachable,
+        }
+        try argv.appendSlice(self.gpa, badger_args.args.items);
+
+        var child = try std.process.spawn(self.io, .{
             .argv = argv.items,
-            .cwd = if (wt_info) |w| .{ .path = w.path } else .inherit,
+            .cwd = if (self.spawn_mode == .xterm and spec.worktree != null) .{ .path = cwd_arg } else .inherit,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
         });
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        try self.children.append(self.gpa, child);
+        errdefer child.kill(self.io);
+        if (self.spawn_mode == .rex) {
+            _ = child.wait(self.io) catch {};
+        } else if (self.spawn_mode == .tmux) {
+            _ = child.wait(self.io) catch {};
+            var tile = std.process.spawn(self.io, .{
+                .argv = &.{ "tmux", "select-layout", "tiled" },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }) catch null;
+            if (tile) |*t| {
+                _ = t.wait(self.io) catch {};
+            }
+        }
+        if (relay) |*r| try r.send(self.io, key.?);
+        return if (self.spawn_mode == .rex or self.spawn_mode == .tmux) null else child;
     }
 
     pub fn sendMessage(self: *AgentHub, from: []const u8, to: []const u8, body: []const u8) !usize {
@@ -1088,7 +1088,7 @@ pub fn isPidAlive(pid: i64) bool {
     if (pid <= 0) return false;
     if (@import("builtin").os.tag == .windows) return true;
     const process_id = std.math.cast(std.posix.pid_t, pid) orelse return false;
-    std.posix.kill(process_id, @enumFromInt(0)) catch |err| return err == error.PermissionDenied;
+    std.posix.kill(process_id, @fromBackingInt(@intCast(0))) catch |err| return err == error.PermissionDenied;
     return true;
 }
 

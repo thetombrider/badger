@@ -112,9 +112,6 @@ pub fn cmdSpawn(
     defer gpa.free(shut_path);
     Io.Dir.cwd().deleteFile(io, shut_path) catch {};
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-
     var wt_info: ?hub_mod.WorktreeInfo = null;
     defer if (wt_info) |*w| w.deinit(gpa);
 
@@ -137,58 +134,12 @@ pub fn cmdSpawn(
             try hub.setPeerWorktreeMeta(opts.name, hub.provider_config.model, .running, w.path, w.branch);
         }
 
-        const abs_bus_owned: ?[]u8 = if (wt_info != null and hub.bus_dir.len > 0 and hub.bus_dir[0] != '/')
-            Io.Dir.cwd().realPathFileAlloc(io, hub.bus_dir, gpa) catch null
-        else
-            null;
-        defer if (abs_bus_owned) |ab| gpa.free(ab);
-        const bus_arg = abs_bus_owned orelse hub.bus_dir;
-
-        // Detached headless swarm worker (`badger peer ...`)
-        try argv.append(gpa, hub.self_exe);
-        try argv.append(gpa, "peer");
-        try argv.append(gpa, "--bus");
-        try argv.append(gpa, bus_arg);
-        if (hub.session_id.len > 0) {
-            try argv.append(gpa, "--session");
-            try argv.append(gpa, hub.session_id);
-        }
-        try argv.append(gpa, "--name");
-        try argv.append(gpa, opts.name);
-        try argv.append(gpa, "--spawner");
-        try argv.append(gpa, opts.spawner);
-        try argv.append(gpa, "--task");
-        try argv.append(gpa, opts.task orelse "");
-        try argv.append(gpa, "--provider");
-        try argv.append(gpa, hub.provider_config.preset.asString());
-        try argv.append(gpa, "--base-url");
-        try argv.append(gpa, hub.provider_config.base_url);
-        try argv.append(gpa, "--model");
-        try argv.append(gpa, hub.provider_config.model);
-        if (hub.provider_config.api_key.len > 0) {
-            try argv.append(gpa, "--api-key");
-            try argv.append(gpa, hub.provider_config.api_key);
-        }
-        if (hub.provider_config.api_version) |av| {
-            try argv.append(gpa, "--api-version");
-            try argv.append(gpa, av);
-        }
-        if (opts.system_prompt) |sp| {
-            try argv.append(gpa, "--system-prompt");
-            try argv.append(gpa, sp);
-        }
-        for (opts.skills) |sk| {
-            try argv.append(gpa, "--skill");
-            try argv.append(gpa, sk);
-        }
-
-        _ = try std.process.spawn(io, .{
-            .argv = argv.items,
-            .cwd = if (wt_info) |w| .{ .path = w.path } else .inherit,
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        });
+        var spec = hub.peerSpawnSpec(opts.name, opts.spawner, opts.task orelse "", hub.provider_config.model);
+        spec.worktree = if (wt_info) |w| w.path else null;
+        spec.system_prompt = opts.system_prompt;
+        spec.skills = opts.skills;
+        // Environment and stored credentials can be resolved by the worker itself.
+        _ = try hub.spawnHeadlessPeer(spec, hub.explicitPeerKey());
     }
 
     // Wait briefly (up to 1s) for the peer to register its PID in peers/<name>.json
