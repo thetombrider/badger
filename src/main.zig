@@ -526,7 +526,7 @@ pub fn main(init: std.process.Init) !void {
                 try aw.writer.writeByte('\n');
                 Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
             } else if (sk_list.items.len == 0) {
-                Io.File.stdout().writeStreamingAll(io, "No Agent Skills found in .badger/skills/, .agents/skills/, or ~/.badger/skills/.\n") catch {};
+                Io.File.stdout().writeStreamingAll(io, "No Agent Skills found in .badger/skills/, .agents/skills/, ~/.badger/skills/, or ~/.agents/skills/.\n") catch {};
             } else {
                 for (sk_list.items) |s| {
                     const line = try std.fmt.allocPrint(gpa, "${s}\t{s}\t({s})\n", .{ s.name, s.description, s.path });

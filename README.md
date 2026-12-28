@@ -123,6 +123,19 @@ commands. Saving an Authorization value to `config.json` writes it in plaintext.
 
 `/mcp list`, `/mcp add ...`, and `/mcp remove ...` work without opening the menu.
 
+## Discover Agent Skills
+
+Badger looks for `<skill>/SKILL.md` in these directories, in this order:
+
+1. `.badger/skills/` in the current workspace
+2. `.agents/skills/` in the current workspace
+3. `~/.badger/skills/` in your home directory
+4. `~/.agents/skills/` in your home directory
+
+If two skills have the same name, Badger uses the first match.
+
+Run `badger skills` to list discovered skills. In an interactive session, use `/skills`.
+
 ## Install plugins
 
 ```sh

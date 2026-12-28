@@ -1096,8 +1096,8 @@ pub fn loadWorkspaceInstructions(gpa: std.mem.Allocator, io: Io, home_dir: ?[]co
     return try aw.toOwnedSlice();
 }
 
-/// Discovers SKILL.md skills from `.badger/skills/`, `.agents/skills/`, `~/.badger/skills/`,
-/// plus built-in default skills shipped with badger (overridable by local/global skills).
+/// Discovers SKILL.md skills in precedence order: `.badger/skills/`, `.agents/skills/`,
+/// `~/.badger/skills/`, `~/.agents/skills/`, then built-in skills.
 pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !std.ArrayList(SkillEntry) {
     var skills: std.ArrayList(SkillEntry) = .empty;
     errdefer {
@@ -1108,9 +1108,11 @@ pub fn discoverSkills(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) !st
     scanSkillsDir(gpa, io, ".badger/skills", &skills) catch {};
     scanSkillsDir(gpa, io, ".agents/skills", &skills) catch {};
     if (home_dir) |home| {
-        const global_dir = try std.fmt.allocPrint(gpa, "{s}/.badger/skills", .{home});
-        defer gpa.free(global_dir);
-        scanSkillsDir(gpa, io, global_dir, &skills) catch {};
+        for ([_][]const u8{ ".badger/skills", ".agents/skills" }) |relative_dir| {
+            const global_dir = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ home, relative_dir });
+            defer gpa.free(global_dir);
+            scanSkillsDir(gpa, io, global_dir, &skills) catch {};
+        }
     }
 
     // Built-in default skills (only added if not overridden by workspace/global skill)
@@ -1709,6 +1711,42 @@ test "discoverSkills ships built-in badger-plugins skill by default" {
         }
     }
     try std.testing.expect(found);
+}
+
+test "discoverSkills includes home .agents skills after home .badger skills" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(home);
+
+    for ([_][]const u8{
+        ".agents/skills/global-agents-test",
+        ".agents/skills/global-shared-test",
+        ".badger/skills/global-shared-test",
+    }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        const path = try std.fmt.allocPrint(gpa, "{s}/SKILL.md", .{dir});
+        defer gpa.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = dir });
+    }
+
+    var skills = try discoverSkills(gpa, io, home);
+    defer {
+        for (skills.items) |*s| s.deinit(gpa);
+        skills.deinit(gpa);
+    }
+
+    for ([_][]const u8{ ".agents/skills/global-agents-test", ".badger/skills/global-shared-test" }) |dir| {
+        var count: usize = 0;
+        for (skills.items) |s| {
+            if (!std.mem.eql(u8, s.name, std.fs.path.basename(dir))) continue;
+            count += 1;
+            try std.testing.expectEqualStrings(dir, s.body);
+        }
+        try std.testing.expectEqual(@as(usize, 1), count);
+    }
 }
 
 test "deployment API settings merge by exact Azure deployment name" {
