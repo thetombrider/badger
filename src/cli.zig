@@ -54,7 +54,7 @@ pub const CliContext = struct {
     prompt_active: bool = false,
     picker_active: bool = false,
     prompt_cursor_row: usize = 0,
-    // Display width of each prompt row from the top through the cursor, whose width ends at the cursor.
+    // Display width of each prompt row above the cursor, then the cursor's column in its own row.
     prompt_row_widths: std.ArrayList(usize) = .empty,
     working_rule_up: usize = 0,
     prompt_size: TerminalSize = .{},
@@ -3005,7 +3005,11 @@ fn recordRowWidths(gpa: std.mem.Allocator, widths: *std.ArrayList(usize), frame:
         defer gpa.free(plain);
         try widths.append(gpa, utf8DisplayCols(plain));
     }
-    try widths.append(gpa, cursor_col);
+    const cursor_row_text = try sanitizeTerminalText(gpa, rows.next() orelse "");
+    defer gpa.free(cursor_row_text);
+    // At the end of its row, the cursor wraps only if the last character does.
+    const at_end = cursor_col >= utf8DisplayCols(cursor_row_text);
+    try widths.append(gpa, if (at_end) cursor_col -| 1 else cursor_col);
 }
 
 /// Terminals rewrap rows on resize, so a row wider than `cols` now takes several.
@@ -3026,11 +3030,19 @@ test "prompt erase follows rows rewrapped by a resize" {
     var widths: std.ArrayList(usize) = .empty;
     defer widths.deinit(gpa);
     try recordRowWidths(gpa, &widths, "\x1b[2m" ++ @as([98]u8, @splat('-')) ++ "\x1b[0m\n  ┃ draft\n", 1, 9);
-    try std.testing.expectEqualSlices(usize, &.{ 98, 9 }, widths.items);
+    try std.testing.expectEqualSlices(usize, &.{ 98, 8 }, widths.items);
     try std.testing.expectEqual(@as(usize, 1), reflowedRowsAboveCursor(widths.items, 100));
     try std.testing.expectEqual(@as(usize, 2), reflowedRowsAboveCursor(widths.items, 50));
     try std.testing.expectEqual(@as(usize, 3), reflowedRowsAboveCursor(widths.items, 40));
     try std.testing.expectEqual(@as(usize, 1), reflowedRowsAboveCursor(widths.items, 200));
+
+    // A draft ending exactly at the new right edge does not wrap, but a cursor inside it can.
+    const draft = "  ┃ " ++ @as([46]u8, @splat('x')) ++ "\n";
+    try recordRowWidths(gpa, &widths, draft, 0, 50);
+    try std.testing.expectEqual(@as(usize, 0), reflowedRowsAboveCursor(widths.items, 50));
+    try std.testing.expectEqual(@as(usize, 1), reflowedRowsAboveCursor(widths.items, 49));
+    try recordRowWidths(gpa, &widths, draft, 0, 46);
+    try std.testing.expectEqual(@as(usize, 1), reflowedRowsAboveCursor(widths.items, 46));
 }
 
 fn clearInlinePromptLocked(cli: *CliContext) void {
