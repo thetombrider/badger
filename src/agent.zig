@@ -28,6 +28,7 @@ pub const Agent = struct {
     name: []u8,
     hub: *hub_mod.AgentHub,
     provider_config: types.ProviderConfig,
+    provider_client: provider.ProviderClient,
     messages: std.ArrayList(types.Message) = .empty,
     usage: types.Usage = .{},
     session_id: ?[]u8 = null,
@@ -50,6 +51,7 @@ pub const Agent = struct {
             .name = try gpa.dupe(u8, name),
             .hub = hub,
             .provider_config = provider_config,
+            .provider_client = provider.ProviderClient.init(gpa, io),
             .session_id = if (session_id) |sid| try gpa.dupe(u8, sid) else null,
         };
         errdefer self.deinit();
@@ -74,6 +76,7 @@ pub const Agent = struct {
     }
 
     pub fn deinit(self: *Agent) void {
+        self.provider_client.deinit();
         self.gpa.free(self.name);
         if (self.session_id) |sid| self.gpa.free(sid);
         if (self.last_error) |e| self.gpa.free(e);
@@ -143,6 +146,7 @@ pub const Agent = struct {
         if (!pre_dec.allow) {
             return self.gpa.dupe(u8, pre_dec.reason orelse "Turn blocked by pre_turn hook");
         }
+        defer self.provider_client.finishTurn();
 
         var cloned_images: []types.ImageAttachment = &.{};
         if (images.len > 0) {
@@ -203,9 +207,7 @@ pub const Agent = struct {
             }
             try self.injectUnreadPeerMessages();
 
-            var comp = provider.streamCompletion(
-                self.gpa,
-                self.io,
+            var comp = self.provider_client.streamCompletion(
                 self.provider_config,
                 self.messages.items,
                 tool_defs.items,
@@ -690,6 +692,172 @@ fn getStr(val: std.json.Value, key: []const u8) ?[]const u8 {
     if (val != .object) return null;
     const v = val.object.get(key) orelse return null;
     return if (v == .string) v.string else null;
+}
+
+test "runTurn replays tool results through the provider seam and rolls back a cancelled first step" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const hooks = @import("hooks.zig");
+    const Mock = struct {
+        calls: usize = 0,
+        events: std.ArrayList(hooks.Event) = .empty,
+        tool_output_seen: bool = false,
+        final_text_seen: bool = false,
+
+        fn hook(ctx: ?*anyopaque, allocator: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.events.append(allocator, payload.event) catch unreachable;
+            if (payload.event == .post_tool) {
+                self.tool_output_seen = std.mem.indexOf(u8, payload.tool_output orelse "", "fixture-peer") != null;
+            }
+            if (payload.event == .post_turn) {
+                self.final_text_seen = std.mem.eql(u8, payload.message orelse "", "Tool finished.");
+            }
+            return .{};
+        }
+
+        fn stream(ctx: ?*anyopaque, allocator: std.mem.Allocator, cfg: types.ProviderConfig, messages: []const types.Message, defs: []const types.ToolDef, callbacks: provider.StreamCallbacks) !provider.CompletionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("fake-agent-key", cfg.api_key);
+            const last = messages[messages.len - 1];
+            switch (self.calls) {
+                1 => {
+                    try std.testing.expectEqual(.user, last.role);
+                    try std.testing.expectEqualStrings("List peers", last.content.?);
+                    for (defs) |def| {
+                        if (std.mem.eql(u8, def.name, "list_agents")) break;
+                    } else return error.MissingListAgentsTool;
+                    const calls = try allocator.alloc(types.ToolCall, 1);
+                    errdefer allocator.free(calls);
+                    calls[0] = try (types.ToolCall{
+                        .id = @constCast("call-1"),
+                        .name = @constCast("list_agents"),
+                        .arguments = @constCast("{}"),
+                    }).clone(allocator);
+                    return .{ .content = &.{}, .tool_calls = calls, .usage = .{ .total_tokens = 3 }, .finish_reason = &.{} };
+                },
+                2 => {
+                    try std.testing.expectEqual(.tool, last.role);
+                    try std.testing.expectEqualStrings("call-1", last.tool_call_id.?);
+                    try std.testing.expect(std.mem.indexOf(u8, last.content.?, "fixture-peer") != null);
+                    return .{
+                        .content = try allocator.dupe(u8, "Tool finished."),
+                        .tool_calls = &.{},
+                        .usage = .{ .total_tokens = 4 },
+                        .finish_reason = &.{},
+                    };
+                },
+                3 => {
+                    try std.testing.expectEqualStrings("Cancel during stream", last.content.?);
+                    callbacks.cancel_flag.?.store(true, .release);
+                    return .{
+                        .content = try allocator.dupe(u8, "Discarded after cancellation"),
+                        .tool_calls = &.{},
+                        .usage = .{ .total_tokens = 100 },
+                        .finish_reason = &.{},
+                    };
+                },
+                else => return error.UnexpectedProviderCall,
+            }
+        }
+    };
+    var mock: Mock = .{};
+    defer mock.events.deinit(gpa);
+    var hook_reg = hooks.HookRegistry.init(gpa, io);
+    defer hook_reg.deinit();
+    for ([_]hooks.Event{ .pre_turn, .pre_tool, .post_tool, .post_turn }) |event| {
+        try hook_reg.addNative(.{ .event = event, .ctx = &mock, .callback = Mock.hook });
+    }
+    var mcp_mgr = @import("mcp.zig").McpManager.init(gpa, io);
+    defer mcp_mgr.deinit();
+    var plugin_mgr = @import("plugins.zig").PluginManager.init(gpa, io);
+    defer plugin_mgr.deinit();
+    try plugin_mgr.registerBuiltins();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bus_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path});
+    defer gpa.free(bus_dir);
+    const cfg: types.ProviderConfig = .{ .preset = .custom, .base_url = "http://127.0.0.1:1/v1", .api_key = "fake-agent-key" };
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus_dir, "badger", cfg, &hook_reg, &mcp_mgr, &plugin_mgr);
+    defer hub.deinit();
+    try hub.registerPeer("fixture-peer", "mock", .idle);
+
+    var agent = try Agent.init(gpa, io, "main", &hub, cfg, null, null);
+    defer agent.deinit();
+    agent.provider_client.stream_fn = Mock.stream;
+    agent.provider_client.stream_ctx = &mock;
+
+    const reply = try agent.runTurn("List peers", .{});
+    defer gpa.free(reply);
+    try std.testing.expectEqualStrings("Tool finished.", reply);
+    try std.testing.expect(mock.tool_output_seen and mock.final_text_seen);
+    try std.testing.expectEqual(7, agent.usage.total_tokens);
+
+    const history_len = agent.messages.items.len;
+    var flag: std.atomic.Value(bool) = .init(false);
+    try std.testing.expectError(error.TurnCancelled, agent.runTurn("Cancel during stream", .{ .cancel_flag = &flag }));
+    try std.testing.expectEqual(history_len, agent.messages.items.len);
+    try std.testing.expectEqual(7, agent.usage.total_tokens);
+    try std.testing.expectEqual(3, mock.calls);
+    try std.testing.expectEqualSlices(hooks.Event, &.{ .pre_turn, .pre_tool, .post_tool, .post_turn, .pre_turn }, mock.events.items);
+}
+
+test "a later turn opens a fresh connection after the provider closes its idle socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Fixture = struct {
+        fn replyThenClose(listener: *Io.net.Server, fixture_io: Io) !void {
+            const socket = try listener.accept(fixture_io);
+            defer socket.close(fixture_io);
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var input = socket.reader(fixture_io, &read_buf);
+            var output = socket.writer(fixture_io, &write_buf);
+            var http = std.http.Server.init(&input.interface, &output.interface);
+            var req = try http.receiveHead();
+            const body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            // Advertise keep-alive, but close after the reply, as on idle timeout.
+            try req.respond(body, .{ .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }} });
+        }
+
+        fn deadline(fixture_io: Io, cancel: *std.atomic.Value(bool)) !void {
+            try Io.sleep(fixture_io, .fromSeconds(3), .awake);
+            cancel.store(true, .release);
+        }
+    };
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try bind.listen(io, .{});
+    defer listener.deinit(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
+    defer gpa.free(url);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bus = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path});
+    defer gpa.free(bus);
+    var hooks = @import("hooks.zig").HookRegistry.init(gpa, io);
+    defer hooks.deinit();
+    var mcp = @import("mcp.zig").McpManager.init(gpa, io);
+    defer mcp.deinit();
+    var plugins = @import("plugins.zig").PluginManager.init(gpa, io);
+    defer plugins.deinit();
+    const config: types.ProviderConfig = .{ .preset = .custom, .base_url = url, .api_key = "fake-turn-key" };
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", config, &hooks, &mcp, &plugins);
+    defer hub.deinit();
+    var agent = try Agent.init(gpa, io, "main", &hub, config, null, null);
+    defer agent.deinit();
+    var flag: std.atomic.Value(bool) = .init(false);
+    var watchdog = try io.concurrent(Fixture.deadline, .{ io, &flag });
+    defer watchdog.cancel(io) catch {};
+    for ([_][]const u8{ "first task", "follow-up" }) |prompt| {
+        var fixture = try io.concurrent(Fixture.replyThenClose, .{ &listener, io });
+        defer fixture.cancel(io) catch {};
+        const text = try agent.runTurn(prompt, .{ .cancel_flag = &flag });
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("ok", text);
+        try fixture.await(io); // The previous server socket is closed before the next turn.
+    }
 }
 
 test "runTurnWithImages does not double-free or leave dangling image on failed turn" {
