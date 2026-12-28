@@ -1130,9 +1130,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                                 continue;
                             }
                         } else {
-                            if (cli.hub.session_id.len > 0) {
-                                session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, body) catch {};
-                            }
+                            cli.hub.appendRoomMessage("you", cli.agent.name, body);
                             cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                             try executeInteractiveTurn(cli, body);
                             continue;
@@ -1140,9 +1138,7 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                     }
                 }
 
-                if (cli.hub.session_id.len > 0) {
-                    session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, "you", cli.agent.name, effective_prompt) catch {};
-                }
+                cli.hub.appendRoomMessage("you", cli.agent.name, effective_prompt);
                 cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                 try executeInteractiveTurn(cli, effective_prompt);
             },
@@ -1230,9 +1226,7 @@ fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_menti
     cli.turn_active = false;
     cli.out_mutex.unlock(cli.io);
 
-    if (cli.hub.session_id.len > 0 and reply.len > 0) {
-        session.appendRoomMessage(cli.gpa, cli.io, cli.hub.session_id, cli.agent.name, "you", reply) catch {};
-    }
+    if (reply.len > 0) cli.hub.appendRoomMessage(cli.agent.name, "you", reply);
 
     cli.writeStdout("\n");
     cli.hub.pollEvents();
@@ -1280,10 +1274,12 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
     // A failed switch must not signal shutdown on the target bus.
     next.owns_bus = false;
     errdefer next.deinit();
-    try next.setSessionId(sid);
+    try next.setSession(sid, null);
     next.provider_config.session_id = next.session_id;
     if (hub.cwd.len > 0) try next.setCwd(hub.cwd);
     next.spawn_mode = hub.spawn_mode;
+    next.environ = hub.environ;
+    next.cli_key = hub.cli_key;
     next.max_peers = hub.max_peers;
     const was_shutdown = resuming and next.isShutdownSignaled();
     if (resuming) {
@@ -4901,7 +4897,7 @@ test "session switching restores saved history and preserves the active session 
     };
     var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
     defer hub.deinit();
-    try hub.setSessionId(sid);
+    try hub.setSession(sid, null);
     try hub.registerPeer("main", provider.model, .idle);
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("saved question") });
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .assistant, .content = @constCast("saved reply") });
@@ -4952,6 +4948,77 @@ test "session switching restores saved history and preserves the active session 
     hub.owns_bus = false;
     defer hub.owns_bus = true;
     try std.testing.expectError(error.SharedBus, resumeSession(&cli, new_sid));
+}
+
+test "resuming a session restores its persisted custom room root" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var hook_reg = hooks.HookRegistry.init(gpa, io);
+    defer hook_reg.deinit();
+    var mcp_mgr = mcp.McpManager.init(gpa, io);
+    defer mcp_mgr.deinit();
+    var plugin_mgr = @import("plugins.zig").PluginManager.init(gpa, io);
+    defer plugin_mgr.deinit();
+
+    const sid = try session.generateSessionId(gpa, io);
+    defer gpa.free(sid);
+    const dir = try session.sessionDirPath(gpa, sid);
+    defer gpa.free(dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var room_tmp = std.testing.tmpDir(.{});
+    defer room_tmp.cleanup();
+    const custom_root = try room_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(custom_root);
+
+    const bus = try session.sessionBusDirPath(gpa, sid);
+    defer gpa.free(bus);
+    const provider: types.ProviderConfig = .{
+        .preset = .ollama,
+        .base_url = "http://localhost",
+        .api_key = "",
+        .model = "test-model",
+        .session_id = sid,
+    };
+    var hub = try hub_mod.AgentHub.init(gpa, io, bus, "badger", provider, &hook_reg, &mcp_mgr, &plugin_mgr);
+    defer hub.deinit();
+    try hub.setSession(sid, custom_root);
+    try hub.registerPeer("main", provider.model, .idle);
+    hub.appendRoomMessage("main", "you", "before resume");
+
+    var agent = try agent_mod.Agent.init(gpa, io, "main", &hub, provider, "test system prompt", sid);
+    defer agent.deinit();
+    var cli = CliContext.init(gpa, io, &agent, &hub, false, false);
+    defer cli.deinit();
+
+    try startNewSession(&cli);
+    const new_dir = try session.sessionDirPath(gpa, hub.session_id);
+    defer gpa.free(new_dir);
+    defer Io.Dir.cwd().deleteTree(io, new_dir) catch {};
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    const new_root = try std.fs.path.join(gpa, &.{ cwd, new_dir });
+    defer gpa.free(new_root);
+    try std.testing.expectEqualStrings(new_root, hub.session_root.?);
+    try std.testing.expect(!std.mem.eql(u8, custom_root, hub.session_root.?));
+
+    try resumeSession(&cli, sid);
+    try std.testing.expectEqualStrings(custom_root, hub.session_root.?);
+    hub.appendRoomMessage("main", "you", "after resume");
+
+    var entries = try session.loadRoomAt(gpa, io, custom_root);
+    defer {
+        for (entries.items) |*entry| entry.deinit(gpa);
+        entries.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 2), entries.items.len);
+    try std.testing.expectEqualStrings("after resume", entries.items[1].body);
+
+    var default_entries = try session.loadRoom(gpa, io, sid);
+    defer {
+        for (default_entries.items) |*entry| entry.deinit(gpa);
+        default_entries.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 0), default_entries.items.len);
 }
 
 test "picker viewport keeps each selected item on screen" {
