@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const fs_atomic = @import("fs_atomic.zig");
 const types = @import("types.zig");
 const hooks = @import("hooks.zig");
 const mcp = @import("mcp.zig");
@@ -1062,14 +1063,7 @@ fn ensureSubdir(gpa: std.mem.Allocator, io: Io, base: []const u8, sub: []const u
 }
 
 fn writeFileAtomic(gpa: std.mem.Allocator, io: Io, path: []const u8, data: []const u8) !void {
-    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}", .{ path, currentPid() });
-    defer gpa.free(tmp);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data });
-    Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), path, io) catch {
-        // Fallback if rename fails across filesystems
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
-        Io.Dir.cwd().deleteFile(io, tmp) catch {};
-    };
+    try fs_atomic.writeFileAtomic(gpa, io, path, data, .{});
 }
 
 fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
