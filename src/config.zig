@@ -200,7 +200,7 @@ pub fn loadGlobalUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u
         const global_path = std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home}) catch null;
         if (global_path) |gp| {
             defer gpa.free(gp);
-            mergeConfigFile(gpa, io, gp, .global, &cfg);
+            mergeConfigFile(gpa, io, gp, .global, &cfg) catch {};
         }
     }
     return cfg;
@@ -215,17 +215,20 @@ pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) Use
 
 fn loadUserConfigAt(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8, project_path: []const u8) UserConfig {
     var cfg = loadGlobalUserConfig(gpa, io, home_dir);
-    mergeConfigFile(gpa, io, project_path, .project, &cfg);
+    mergeConfigFile(gpa, io, project_path, .project, &cfg) catch {};
     return cfg;
 }
 
-fn mergeConfigFile(gpa: std.mem.Allocator, io: Io, path: []const u8, layer: ConfigLayer, cfg: *UserConfig) void {
-    const content = readFileAlloc(gpa, io, path, config_file_limit) catch return;
+fn mergeConfigFile(gpa: std.mem.Allocator, io: Io, path: []const u8, layer: ConfigLayer, cfg: *UserConfig) !void {
+    const content = readFileAlloc(gpa, io, path, config_file_limit) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
     defer gpa.free(content);
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, content, .{}) catch return;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, content, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return;
-    mergeConfigObject(gpa, parsed.value.object, layer, std.fs.path.dirname(path) orelse ".", cfg) catch {};
+    if (parsed.value != .object) return error.InvalidConfig;
+    try mergeConfigObject(gpa, parsed.value.object, layer, std.fs.path.dirname(path) orelse ".", cfg);
 }
 
 pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *UserConfig) !void {
@@ -308,7 +311,11 @@ fn mergeConfigObject(
             .authorization = try duplicateOpt(gpa, stringField(item.object, "authorization")),
         } } else if (stringField(item.object, "command")) |command| blk: {
             const source_args = arrayField(item.object, "args");
-            const args = try gpa.alloc([]u8, source_args.len);
+            var string_count: usize = 0;
+            for (source_args) |arg| {
+                if (arg == .string) string_count += 1;
+            }
+            const args = try gpa.alloc([]u8, string_count);
             var count: usize = 0;
             errdefer {
                 for (args[0..count]) |arg| gpa.free(arg);
@@ -420,8 +427,9 @@ fn captureExtraFields(gpa: std.mem.Allocator, obj: std.json.ObjectMap, cfg: *Use
 
 fn isManagedField(key: []const u8) bool {
     const managed = [_][]const u8{
-        "provider", "base_url", "model", "api_version", "approvals", "approval_mode",
-        "allowed_commands", "providers", "disabled_plugins", "hooks", "peer_profiles", "mcp_servers", "skills",
+        "provider",         "base_url",  "model",            "api_version", "approvals",     "approval_mode",
+        "allowed_commands", "providers", "disabled_plugins", "hooks",       "peer_profiles", "mcp_servers",
+        "skills",
     };
     for (managed) |field| if (std.mem.eql(u8, key, field)) return true;
     return false;
@@ -665,6 +673,148 @@ fn writeConfigFileAtomic(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
     try fs_atomic.writeFileAtomic(gpa, io, cfg_path, content, .{ .mode = 0o600 });
 }
 
+fn readConfigObjectForUpdate(arena: std.mem.Allocator, io: Io, path: []const u8) !std.json.ObjectMap {
+    const raw = readFileAlloc(arena, io, path, config_file_limit) catch |err| switch (err) {
+        error.FileNotFound => return .empty,
+        else => return err,
+    };
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+    return if (value == .object) value.object else error.InvalidConfig;
+}
+
+fn getOrCreateJsonObject(arena: std.mem.Allocator, parent: *std.json.ObjectMap, key: []const u8) !*std.json.ObjectMap {
+    if (parent.getPtr(key)) |value| {
+        if (value.* == .object) return &value.object;
+        return error.InvalidConfig;
+    }
+    try parent.put(arena, key, .{ .object = .empty });
+    return &(parent.getPtr(key).?.object);
+}
+
+fn setJsonString(arena: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, value: []const u8) !void {
+    try obj.put(arena, key, .{ .string = value });
+}
+
+fn removeJsonField(obj: *std.json.ObjectMap, key: []const u8) void {
+    _ = obj.*.fetchOrderedRemove(key);
+}
+
+fn writeUpdatedConfigObject(gpa: std.mem.Allocator, io: Io, path: []const u8, root_obj: std.json.ObjectMap) !void {
+    const out_json = try std.json.Stringify.valueAlloc(gpa, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
+    defer gpa.free(out_json);
+    try writeConfigFileAtomic(gpa, io, path, out_json);
+}
+
+fn updateGlobalConfigDocument(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cfg_path: []const u8,
+    provider_cfg: types.ProviderConfig,
+    approvals: ?bool,
+    approval_mode: ?[]const u8,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_obj = try readConfigObjectForUpdate(arena, io, cfg_path);
+
+    try setJsonString(arena, &root_obj, "provider", provider_cfg.preset.asString());
+    if (provider_cfg.base_url.len > 0) {
+        try setJsonString(arena, &root_obj, "base_url", provider_cfg.base_url);
+    } else {
+        removeJsonField(&root_obj, "base_url");
+    }
+    if (provider_cfg.model.len > 0) {
+        try setJsonString(arena, &root_obj, "model", provider_cfg.model);
+    } else {
+        removeJsonField(&root_obj, "model");
+    }
+    if (provider_cfg.api_version) |api_version| {
+        if (api_version.len > 0) {
+            try setJsonString(arena, &root_obj, "api_version", api_version);
+        } else {
+            removeJsonField(&root_obj, "api_version");
+        }
+    } else {
+        removeJsonField(&root_obj, "api_version");
+    }
+    if (approvals) |value| try root_obj.put(arena, "approvals", .{ .bool = value });
+    if (approval_mode) |value| if (value.len > 0) try setJsonString(arena, &root_obj, "approval_mode", value);
+
+    const providers = try getOrCreateJsonObject(arena, &root_obj, "providers");
+    const saved = try getOrCreateJsonObject(arena, providers, provider_cfg.preset.asString());
+    if (provider_cfg.base_url.len > 0) try setJsonString(arena, saved, "base_url", provider_cfg.base_url);
+    if (provider_cfg.model.len > 0) try setJsonString(arena, saved, "model", provider_cfg.model);
+    if (provider_cfg.api_version) |api_version| {
+        if (api_version.len > 0) {
+            try setJsonString(arena, saved, "api_version", api_version);
+        } else {
+            removeJsonField(saved, "api_version");
+        }
+    } else {
+        removeJsonField(saved, "api_version");
+    }
+
+    try writeUpdatedConfigObject(gpa, io, cfg_path, root_obj);
+}
+
+fn updateProviderConfigDocument(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cfg_path: []const u8,
+    preset: types.ProviderPreset,
+    upd: ProviderConfigUpdate,
+    set_active: bool,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_obj = try readConfigObjectForUpdate(arena, io, cfg_path);
+    const providers = try getOrCreateJsonObject(arena, &root_obj, "providers");
+    const saved = try getOrCreateJsonObject(arena, providers, preset.asString());
+
+    if (upd.base_url) |value| if (value.len > 0) try setJsonString(arena, saved, "base_url", value);
+    if (upd.model) |value| if (value.len > 0) try setJsonString(arena, saved, "model", value);
+    if (upd.clear_api_version) {
+        removeJsonField(saved, "api_version");
+    } else if (upd.api_version) |value| if (value.len > 0) {
+        try setJsonString(arena, saved, "api_version", value);
+    };
+
+    if (set_active) {
+        try setJsonString(arena, &root_obj, "provider", preset.asString());
+        if (saved.get("base_url")) |value| {
+            if (value == .string and value.string.len > 0) {
+                try setJsonString(arena, &root_obj, "base_url", value.string);
+            } else if (preset.defaultBaseUrl().len > 0) {
+                try setJsonString(arena, &root_obj, "base_url", preset.defaultBaseUrl());
+            }
+        } else if (preset.defaultBaseUrl().len > 0) {
+            try setJsonString(arena, &root_obj, "base_url", preset.defaultBaseUrl());
+        }
+        if (saved.get("model")) |value| {
+            if (value == .string and value.string.len > 0) {
+                try setJsonString(arena, &root_obj, "model", value.string);
+            } else {
+                try setJsonString(arena, &root_obj, "model", preset.defaultModel());
+            }
+        } else {
+            try setJsonString(arena, &root_obj, "model", preset.defaultModel());
+        }
+        if (saved.get("api_version")) |value| {
+            if (value == .string and value.string.len > 0) {
+                try setJsonString(arena, &root_obj, "api_version", value.string);
+            } else {
+                removeJsonField(&root_obj, "api_version");
+            }
+        } else {
+            removeJsonField(&root_obj, "api_version");
+        }
+    }
+
+    try writeUpdatedConfigObject(gpa, io, cfg_path, root_obj);
+}
+
 /// Persists non-secret active runtime settings (provider, base_url, model, api_version, approvals)
 /// into `~/.badger/config.json` while keeping `providers.<preset>` in sync and preserving
 /// other saved providers and `allowed_commands`. Never writes API keys.
@@ -684,62 +834,7 @@ pub fn saveGlobalConfig(
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
     defer gpa.free(cfg_path);
 
-    var existing: UserConfig = .{};
-    defer existing.deinit(gpa);
-    mergeConfigFile(gpa, io, cfg_path, .global, &existing);
-
-    const pname = provider_cfg.preset.asString();
-    try replaceOptString(gpa, &existing.provider, pname);
-    if (provider_cfg.base_url.len > 0) {
-        try replaceOptString(gpa, &existing.base_url, provider_cfg.base_url);
-    } else if (existing.base_url) |old| {
-        gpa.free(old);
-        existing.base_url = null;
-    }
-    if (provider_cfg.model.len > 0) {
-        try replaceOptString(gpa, &existing.model, provider_cfg.model);
-    } else if (existing.model) |old| {
-        gpa.free(old);
-        existing.model = null;
-    }
-    if (provider_cfg.api_version) |av| {
-        if (av.len > 0) {
-            try replaceOptString(gpa, &existing.api_version, av);
-        } else if (existing.api_version) |old| {
-            gpa.free(old);
-            existing.api_version = null;
-        }
-    } else if (existing.api_version) |old| {
-        gpa.free(old);
-        existing.api_version = null;
-    }
-
-    // Keep per-provider entry in sync with active hot-swaps so restarts never revert to stale values
-    const pc = try getOrInsertProviderEntry(gpa, &existing.providers, pname);
-    if (provider_cfg.base_url.len > 0) {
-        try replaceOptString(gpa, &pc.base_url, provider_cfg.base_url);
-    }
-    if (provider_cfg.model.len > 0) {
-        try replaceOptString(gpa, &pc.model, provider_cfg.model);
-    }
-    if (provider_cfg.api_version) |av| {
-        if (av.len > 0) {
-            try replaceOptString(gpa, &pc.api_version, av);
-        } else if (pc.api_version) |old| {
-            gpa.free(old);
-            pc.api_version = null;
-        }
-    } else if (pc.api_version) |old| {
-        gpa.free(old);
-        pc.api_version = null;
-    }
-
-    if (approvals) |ap| existing.approvals = ap;
-    if (approval_mode) |am| {
-        if (am.len > 0) try replaceOptString(gpa, &existing.approval_mode, am);
-    }
-
-    try writeGlobalConfigFile(gpa, io, cfg_path, &existing);
+    try updateGlobalConfigDocument(gpa, io, cfg_path, provider_cfg, approvals, approval_mode);
 }
 
 /// Persists non-secret per-provider parameters (endpoint, deployment/model, api_version)
@@ -761,47 +856,7 @@ pub fn saveProviderConfig(
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
     defer gpa.free(cfg_path);
 
-    var existing: UserConfig = .{};
-    defer existing.deinit(gpa);
-    mergeConfigFile(gpa, io, cfg_path, .global, &existing);
-
-    const pname = preset.asString();
-    const pc = try getOrInsertProviderEntry(gpa, &existing.providers, pname);
-
-    if (upd.base_url) |u| if (u.len > 0) {
-        try replaceOptString(gpa, &pc.base_url, u);
-    };
-    if (upd.model) |m| if (m.len > 0) {
-        try replaceOptString(gpa, &pc.model, m);
-    };
-    if (upd.clear_api_version) {
-        if (pc.api_version) |old| gpa.free(old);
-        pc.api_version = null;
-    } else if (upd.api_version) |av| if (av.len > 0) {
-        try replaceOptString(gpa, &pc.api_version, av);
-    };
-
-    if (set_active) {
-        try replaceOptString(gpa, &existing.provider, pname);
-        if (pc.base_url) |u| {
-            try replaceOptString(gpa, &existing.base_url, u);
-        } else if (preset.defaultBaseUrl().len > 0) {
-            try replaceOptString(gpa, &existing.base_url, preset.defaultBaseUrl());
-        }
-        if (pc.model) |m| {
-            try replaceOptString(gpa, &existing.model, m);
-        } else {
-            try replaceOptString(gpa, &existing.model, preset.defaultModel());
-        }
-        if (pc.api_version) |av| {
-            try replaceOptString(gpa, &existing.api_version, av);
-        } else if (existing.api_version) |old| {
-            gpa.free(old);
-            existing.api_version = null;
-        }
-    }
-
-    try writeGlobalConfigFile(gpa, io, cfg_path, &existing);
+    try updateProviderConfigDocument(gpa, io, cfg_path, preset, upd, set_active);
 }
 
 pub const PwdApprovals = struct {
@@ -1471,10 +1526,59 @@ test "saveGlobalConfig preserves existing allowed_commands" {
 
     var reloaded: UserConfig = .{};
     defer reloaded.deinit(gpa);
-    mergeConfigFile(gpa, io, "/tmp/badger-config-save-test/.badger/config.json", .global, &reloaded);
+    try mergeConfigFile(gpa, io, "/tmp/badger-config-save-test/.badger/config.json", .global, &reloaded);
     try std.testing.expectEqual(@as(usize, 2), reloaded.allowed_commands.items.len);
     try std.testing.expectEqualStrings("zig build", reloaded.allowed_commands.items[0]);
     try std.testing.expectEqualStrings("npm test", reloaded.allowed_commands.items[1]);
+}
+
+test "provider saves preserve malformed existing global config" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(home);
+    try tmp.dir.createDirPath(io, ".badger");
+    const malformed = "{\"mcp_servers\":[,]}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = ".badger/config.json", .data = malformed });
+    const path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
+    defer gpa.free(path);
+
+    if (saveGlobalConfig(gpa, io, home, .{
+        .preset = .openrouter,
+        .base_url = "https://example.test/v1",
+        .model = "model",
+    }, null, null)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const after_global = try readFileAlloc(gpa, io, path, config_file_limit);
+    defer gpa.free(after_global);
+    try std.testing.expectEqualStrings(malformed, after_global);
+
+    if (saveProviderConfig(gpa, io, home, .openrouter, .{ .model = "model" }, true)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const after_provider = try readFileAlloc(gpa, io, path, config_file_limit);
+    defer gpa.free(after_provider);
+    try std.testing.expectEqualStrings(malformed, after_provider);
+}
+
+test "MCP config arguments allocate only string values" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+    try parseConfigJson(gpa,
+        \\{"mcp_servers":[{"name":"mixed","command":"server","args":[1,"kept",true,null]}]}
+    , &cfg);
+    try std.testing.expectEqual(@as(usize, 1), cfg.mcp_servers.items.len);
+    switch (cfg.mcp_servers.items[0].value.transport) {
+        .stdio => |stdio| {
+            try std.testing.expectEqual(@as(usize, 1), stdio.args.len);
+            try std.testing.expectEqualStrings("kept", stdio.args[0]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 test "updatePwdApprovals and loadPwdApprovals isolate rules per workspace directory" {
@@ -1620,11 +1724,12 @@ test "saving provider settings keeps deployment and MCP configuration" {
         .sub_path = ".badger/config.json",
         .data =
         \\{
-        \\  "providers":{"azure-foundry":{"deployments":{"prod-assistant":{"api":"responses"}}}},
+        \\  "providers":{"azure-foundry":{"x-provider":true,"deployments":{"prod-assistant":{"api":"responses","x-deployment":true}}}},
         \\  "disabled_plugins":["peers"],
-        \\  "hooks":[{"event":"pre_tool","command":"true","matcher":"read_file"}],
-        \\  "peer_profiles":[{"name":"reviewer","system_prompt":"Review this","model":"keep-model"}],
-        \\  "skills":["./skills",{"name":"inline","body":"Keep this"}],
+        \\  "hooks":[{"event":"pre_tool","command":"true","matcher":"read_file","x-hook":true},{"event":42,"x-skipped":true}],
+        \\  "peer_profiles":[{"name":"reviewer","system_prompt":"Review this","model":"keep-model","x-peer":true},{"name":42,"x-skipped":true}],
+        \\  "mcp_servers":[{"name":"keep","command":"keep-command","args":["keep-arg"],"x-owner":"team"},{"name":42,"x-skipped":true}],
+        \\  "skills":["./skills",{"name":"inline","body":"Keep this"},42],
         \\  "extension":{"keep":true}
         \\}
         ,
@@ -1681,15 +1786,26 @@ test "saving provider settings keeps deployment and MCP configuration" {
     const root = parsed.value.object;
     try std.testing.expectEqualStrings("peers", root.get("disabled_plugins").?.array.items[0].string);
     try std.testing.expectEqualStrings("read_file", root.get("hooks").?.array.items[0].object.get("matcher").?.string);
+    try std.testing.expect(root.get("hooks").?.array.items[0].object.get("x-hook").?.bool);
+    try std.testing.expect(root.get("hooks").?.array.items[1].object.get("x-skipped").?.bool);
     try std.testing.expectEqualStrings("keep-model", root.get("peer_profiles").?.array.items[0].object.get("model").?.string);
+    try std.testing.expect(root.get("peer_profiles").?.array.items[0].object.get("x-peer").?.bool);
+    try std.testing.expect(root.get("peer_profiles").?.array.items[1].object.get("x-skipped").?.bool);
     try std.testing.expectEqualStrings("./skills", root.get("skills").?.array.items[0].string);
+    try std.testing.expect(root.get("skills").?.array.items[2] == .integer);
     try std.testing.expect(root.get("extension").?.object.get("keep").?.bool);
-    const servers = root.get("mcp_servers").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), servers.len);
-    try std.testing.expectEqualStrings("mcp-demo", servers[0].object.get("command").?.string);
-    try std.testing.expectEqualStrings("arg with spaces", servers[0].object.get("args").?.array.items[0].string);
-    try std.testing.expectEqualStrings("https://example.test/mcp", servers[1].object.get("url").?.string);
-    try std.testing.expectEqualStrings("Bearer test-token", servers[1].object.get("authorization").?.string);
+    const deployment = root.get("providers").?.object.get("azure-foundry").?.object;
+    try std.testing.expect(deployment.get("x-provider").?.bool);
+    try std.testing.expect(deployment.get("deployments").?.object.get("prod-assistant").?.object.get("x-deployment").?.bool);
+    const configured = root.get("mcp_servers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), configured.len);
+    try std.testing.expectEqualStrings("keep-command", configured[0].object.get("command").?.string);
+    try std.testing.expectEqualStrings("team", configured[0].object.get("x-owner").?.string);
+    try std.testing.expect(configured[1].object.get("x-skipped").?.bool);
+    try std.testing.expectEqualStrings("mcp-demo", configured[2].object.get("command").?.string);
+    try std.testing.expectEqualStrings("arg with spaces", configured[2].object.get("args").?.array.items[0].string);
+    try std.testing.expectEqualStrings("https://example.test/mcp", configured[3].object.get("url").?.string);
+    try std.testing.expectEqualStrings("Bearer test-token", configured[3].object.get("authorization").?.string);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"disabled_plugins\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"hooks\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"peer_profiles\""));

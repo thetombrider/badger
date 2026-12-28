@@ -664,10 +664,13 @@ pub const PluginManager = struct {
         home_dir: ?[]const u8,
     ) !void {
         try self.registerBuiltins();
-        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr);
+        try self.loadDisabledConfig(user_cfg);
+        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .project);
 
-        // Plugin manifests remain ordered project-local before user-global.
+        // Keep project config/manifests ahead of global config/manifests so
+        // first-match MCP and peer lookup retains project precedence.
         self.scanPluginsDir(".badger/plugins", hook_reg, mcp_mgr) catch {};
+        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .global);
         if (home_dir) |home| {
             const global_plugins = std.fmt.allocPrint(self.gpa, "{s}/.badger/plugins", .{home}) catch return;
             defer self.gpa.free(global_plugins);
@@ -694,19 +697,25 @@ pub const PluginManager = struct {
         try self.loadAll(hook_reg, mcp_mgr, user_cfg, home_dir);
     }
 
+    fn loadDisabledConfig(self: *PluginManager, user_cfg: *const config.UserConfig) !void {
+        for (user_cfg.disabled_plugins.items) |name| {
+            try self.disabled_names.append(self.gpa, try self.gpa.dupe(u8, name));
+        }
+    }
+
     fn loadConfigFeatures(
         self: *PluginManager,
         user_cfg: *const config.UserConfig,
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
+        layer: config.ConfigLayer,
     ) !void {
-        for (user_cfg.disabled_plugins.items) |name| {
-            try self.disabled_names.append(self.gpa, try self.gpa.dupe(u8, name));
-        }
         for (user_cfg.hooks.items) |entry| {
+            if (entry.origin.layer != layer) continue;
             try hook_reg.addShell(entry.value.event, entry.value.command, entry.value.matcher, entry.origin.name);
         }
         for (user_cfg.peer_profiles.items) |entry| {
+            if (entry.origin.layer != layer) continue;
             try self.peer_profiles.append(self.gpa, .{
                 .name = try self.gpa.dupe(u8, entry.value.name),
                 .source = try self.gpa.dupe(u8, entry.origin.name),
@@ -715,6 +724,7 @@ pub const PluginManager = struct {
             });
         }
         for (user_cfg.mcp_servers.items) |entry| {
+            if (entry.origin.layer != layer) continue;
             const source = entry.origin.name;
             const server_cfg: mcp.ServerConfig = switch (entry.value.transport) {
                 .http => |http| .{
@@ -749,6 +759,7 @@ pub const PluginManager = struct {
             };
         }
         for (user_cfg.skills.items) |entry| {
+            if (entry.origin.layer != layer) continue;
             switch (entry.value) {
                 .path => |path| {
                     const resolved = if (std.fs.path.isAbsolute(path))
@@ -1824,7 +1835,8 @@ test "PluginManager loads typed config features without parsing config files" {
     defer mm.deinit();
 
     try pm.registerBuiltins();
-    try pm.loadConfigFeatures(&cfg, &hr, &mm);
+    try pm.loadDisabledConfig(&cfg);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
     pm.applyDisabledConfig();
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
     try std.testing.expect(pm.findPeerProfile("reviewer") != null);
@@ -1834,6 +1846,117 @@ test "PluginManager loads typed config features without parsing config files" {
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
     try std.testing.expectEqual(@as(usize, 1), pm.peer_profiles.items.len);
     try std.testing.expect(!pm.isPluginEnabled("peers"));
+}
+
+test "PluginManager keeps project manifest peers ahead of global config" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(home);
+    try tmp.dir.createDirPath(io, ".badger");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".badger/config.json",
+        .data = "{\"peer_profiles\":[{\"name\":\"reviewer\",\"system_prompt\":\"global\"}]}",
+    });
+    var cfg = config.loadGlobalUserConfig(gpa, io, home);
+    defer cfg.deinit(gpa);
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    try pm.registerBuiltins();
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    try pm.parseManifestJson(
+        "{\"name\":\"project-plugin\",\"peer_profiles\":[{\"name\":\"reviewer\",\"system_prompt\":\"project\"}]}",
+        "project/plugin.json",
+        "project-plugin",
+        &hr,
+        &mm,
+        true,
+    );
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global);
+    const reviewer = pm.findPeerProfile("reviewer").?;
+    try std.testing.expectEqualStrings("project", reviewer.system_prompt);
+}
+
+test "PluginManager routes MCP prompts to project manifests before global config" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(root);
+    const script_path = try std.fmt.allocPrint(gpa, "{s}/mcp_server.py", .{root});
+    defer gpa.free(script_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mcp_server.py", .data =
+        \\import json, sys
+        \\prefix = sys.argv[1]
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        result = {"capabilities": {"prompts": {}}, "serverInfo": {"name": prefix}}
+        \\    elif method == "prompts/list":
+        \\        result = {"prompts": [{"name": "review"}]}
+        \\    elif method == "prompts/get":
+        \\        result = {"messages": [{"role": "user", "content": {"type": "text", "text": prefix}}]}
+        \\    else:
+        \\        result = {}
+        \\    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+    });
+
+    var cfg: config.UserConfig = .{};
+    defer cfg.deinit(gpa);
+    var args = try gpa.alloc([]u8, 2);
+    args[0] = try gpa.dupe(u8, script_path);
+    args[1] = try gpa.dupe(u8, "global");
+    try cfg.mcp_servers.append(gpa, .{
+        .origin = .{
+            .layer = .global,
+            .name = try gpa.dupe(u8, "global-config"),
+            .dir = try gpa.dupe(u8, root),
+        },
+        .value = .{
+            .name = try gpa.dupe(u8, "docs"),
+            .transport = .{ .stdio = .{
+                .command = try gpa.dupe(u8, "python3"),
+                .args = args,
+            } },
+        },
+    });
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    try pm.registerBuiltins();
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    const manifest = try std.fmt.allocPrint(
+        gpa,
+        "{{\"name\":\"project-plugin\",\"mcp_servers\":[{{\"name\":\"docs\",\"command\":\"python3\",\"args\":[\"{s}\",\"project\"]}}]}}",
+        .{script_path},
+    );
+    defer gpa.free(manifest);
+    try pm.parseManifestJson(manifest, "project/plugin.json", "project-plugin", &hr, &mm, true);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global);
+
+    try std.testing.expectEqual(@as(usize, 2), mm.servers.items.len);
+    try std.testing.expectEqualStrings("project-plugin", mm.findServerByName("docs").?.config.source.?);
+    const prompt = try mm.getPromptByServerName("docs", "review", "{}");
+    defer gpa.free(prompt);
+    try std.testing.expectEqualStrings("project", prompt);
 }
 
 test "PluginManager registers built-ins and respects disable toggle" {
