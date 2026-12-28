@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const types = @import("types.zig");
 const fs_atomic = @import("fs_atomic.zig");
+const hooks = @import("hooks.zig");
 
 const config_file_limit = 512 * 1024;
 
@@ -29,6 +30,96 @@ pub const ProviderConfigUpdate = struct {
     clear_api_version: bool = false,
 };
 
+pub const ConfigLayer = enum { global, project };
+
+pub const ConfigOrigin = struct {
+    layer: ConfigLayer,
+    name: []u8,
+    dir: []u8,
+};
+
+pub fn Sourced(comptime T: type) type {
+    return struct { origin: ConfigOrigin, value: T };
+}
+
+pub const HookConfig = struct {
+    event: hooks.Event,
+    command: []u8,
+    matcher: ?[]u8,
+};
+
+pub const PeerProfileConfig = struct {
+    name: []u8,
+    system_prompt: []u8,
+    model: ?[]u8,
+};
+
+pub const McpServerConfig = struct {
+    pub const Transport = union(enum) {
+        http: struct { url: []u8, authorization: ?[]u8 },
+        stdio: struct { command: []u8, args: []([]u8) },
+    };
+
+    name: []u8,
+    transport: Transport,
+};
+
+pub const SkillConfig = union(enum) {
+    path: []u8,
+    file: struct { path: []u8, name: ?[]u8 },
+    inline_skill: struct { name: []u8, body: []u8, description: []u8 },
+};
+
+fn deinitOrigin(origin: *ConfigOrigin, gpa: std.mem.Allocator) void {
+    gpa.free(origin.name);
+    gpa.free(origin.dir);
+}
+
+fn deinitHook(entry: *Sourced(HookConfig), gpa: std.mem.Allocator) void {
+    deinitOrigin(&entry.origin, gpa);
+    gpa.free(entry.value.command);
+    if (entry.value.matcher) |m| gpa.free(m);
+}
+
+fn deinitPeer(entry: *Sourced(PeerProfileConfig), gpa: std.mem.Allocator) void {
+    deinitOrigin(&entry.origin, gpa);
+    gpa.free(entry.value.name);
+    gpa.free(entry.value.system_prompt);
+    if (entry.value.model) |m| gpa.free(m);
+}
+
+fn deinitMcp(entry: *Sourced(McpServerConfig), gpa: std.mem.Allocator) void {
+    deinitOrigin(&entry.origin, gpa);
+    gpa.free(entry.value.name);
+    switch (entry.value.transport) {
+        .http => |http| {
+            gpa.free(http.url);
+            if (http.authorization) |a| gpa.free(a);
+        },
+        .stdio => |stdio| {
+            gpa.free(stdio.command);
+            for (stdio.args) |arg| gpa.free(arg);
+            gpa.free(stdio.args);
+        },
+    }
+}
+
+fn deinitSkill(entry: *Sourced(SkillConfig), gpa: std.mem.Allocator) void {
+    deinitOrigin(&entry.origin, gpa);
+    switch (entry.value) {
+        .path => |path| gpa.free(path),
+        .file => |file| {
+            gpa.free(file.path);
+            if (file.name) |name| gpa.free(name);
+        },
+        .inline_skill => |skill| {
+            gpa.free(skill.name);
+            gpa.free(skill.body);
+            gpa.free(skill.description);
+        },
+    }
+}
+
 pub const UserConfig = struct {
     provider: ?[]u8 = null,
     base_url: ?[]u8 = null,
@@ -38,6 +129,12 @@ pub const UserConfig = struct {
     approval_mode: ?[]u8 = null,
     allowed_commands: std.ArrayList([]u8) = .empty,
     providers: std.StringHashMapUnmanaged(ProviderSavedConfig) = .empty,
+    disabled_plugins: std.ArrayList([]u8) = .empty,
+    hooks: std.ArrayList(Sourced(HookConfig)) = .empty,
+    peer_profiles: std.ArrayList(Sourced(PeerProfileConfig)) = .empty,
+    mcp_servers: std.ArrayList(Sourced(McpServerConfig)) = .empty,
+    skills: std.ArrayList(Sourced(SkillConfig)) = .empty,
+    extra_fields: std.StringHashMapUnmanaged([]u8) = .empty,
 
     pub fn getProviderConfig(self: *const UserConfig, preset: types.ProviderPreset) ?ProviderSavedConfig {
         return self.providers.get(preset.asString());
@@ -63,6 +160,22 @@ pub const UserConfig = struct {
             entry.value_ptr.deinit(gpa);
         }
         self.providers.deinit(gpa);
+        for (self.disabled_plugins.items) |name| gpa.free(name);
+        self.disabled_plugins.deinit(gpa);
+        for (self.hooks.items) |*entry| deinitHook(entry, gpa);
+        self.hooks.deinit(gpa);
+        for (self.peer_profiles.items) |*entry| deinitPeer(entry, gpa);
+        self.peer_profiles.deinit(gpa);
+        for (self.mcp_servers.items) |*entry| deinitMcp(entry, gpa);
+        self.mcp_servers.deinit(gpa);
+        for (self.skills.items) |*entry| deinitSkill(entry, gpa);
+        self.skills.deinit(gpa);
+        var extras = self.extra_fields.iterator();
+        while (extras.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            gpa.free(entry.value_ptr.*);
+        }
+        self.extra_fields.deinit(gpa);
         self.* = .{};
     }
 };
@@ -87,29 +200,141 @@ pub fn loadGlobalUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u
         const global_path = std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home}) catch null;
         if (global_path) |gp| {
             defer gpa.free(gp);
-            mergeConfigFile(gpa, io, gp, &cfg);
+            mergeConfigFile(gpa, io, gp, .global, &cfg) catch {};
         }
     }
     return cfg;
 }
 
+/// Global first, then project. Scalars and valid same-name MCP servers and
+/// peer profiles take the later value; hooks and skills concatenate, and
+/// disabled plugin names form a union. Named replacements keep their slot.
 pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) UserConfig {
+    return loadUserConfigAt(gpa, io, home_dir, ".badger/config.json");
+}
+
+fn loadUserConfigAt(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8, project_path: []const u8) UserConfig {
     var cfg = loadGlobalUserConfig(gpa, io, home_dir);
-    mergeConfigFile(gpa, io, ".badger/config.json", &cfg);
+    mergeConfigFile(gpa, io, project_path, .project, &cfg) catch {};
     return cfg;
 }
 
-fn mergeConfigFile(gpa: std.mem.Allocator, io: Io, path: []const u8, cfg: *UserConfig) void {
-    const content = readFileAlloc(gpa, io, path, config_file_limit) catch return;
+fn mergeConfigFile(gpa: std.mem.Allocator, io: Io, path: []const u8, layer: ConfigLayer, cfg: *UserConfig) !void {
+    const content = readFileAlloc(gpa, io, path, config_file_limit) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
     defer gpa.free(content);
-    parseConfigJson(gpa, content, cfg) catch {};
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, content, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConfig;
+    try mergeConfigObject(gpa, parsed.value.object, layer, std.fs.path.dirname(path) orelse ".", cfg);
 }
 
 pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *UserConfig) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return;
-    const obj = parsed.value.object;
+    try mergeConfigObject(gpa, parsed.value.object, .project, ".badger", cfg);
+}
+
+fn stringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string and v.string.len > 0) v.string else null;
+}
+
+fn arrayField(obj: std.json.ObjectMap, key: []const u8) []const std.json.Value {
+    const v = obj.get(key) orelse return &.{};
+    return if (v == .array) v.array.items else &.{};
+}
+
+fn duplicateOpt(gpa: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
+    return if (value) |v| try gpa.dupe(u8, v) else null;
+}
+
+fn duplicateOrigin(gpa: std.mem.Allocator, origin: ConfigOrigin) !ConfigOrigin {
+    return .{
+        .layer = origin.layer,
+        .name = try gpa.dupe(u8, origin.name),
+        .dir = try gpa.dupe(u8, origin.dir),
+    };
+}
+
+fn mergeConfigObject(
+    gpa: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    layer: ConfigLayer,
+    dir: []const u8,
+    cfg: *UserConfig,
+) !void {
+    const origin: ConfigOrigin = .{
+        .layer = layer,
+        .dir = try gpa.dupe(u8, dir),
+        .name = try gpa.dupe(u8, if (layer == .global) "user-config" else "project-config"),
+    };
+    defer {
+        // Each stored feature takes its own origin copy.
+        gpa.free(origin.name);
+        gpa.free(origin.dir);
+    }
+    for (arrayField(obj, "disabled_plugins")) |item| {
+        if (item != .string) continue;
+        for (cfg.disabled_plugins.items) |name| {
+            if (std.mem.eql(u8, name, item.string)) break;
+        } else try cfg.disabled_plugins.append(gpa, try gpa.dupe(u8, item.string));
+    }
+    for (arrayField(obj, "hooks")) |item| {
+        if (item != .object) continue;
+        const event = hooks.Event.fromString(stringField(item.object, "event") orelse continue) orelse continue;
+        const command = stringField(item.object, "command") orelse continue;
+        try cfg.hooks.append(gpa, .{ .origin = try duplicateOrigin(gpa, origin), .value = .{
+            .event = event,
+            .command = try gpa.dupe(u8, command),
+            .matcher = try duplicateOpt(gpa, stringField(item.object, "matcher")),
+        } });
+    }
+    for (arrayField(obj, "peer_profiles")) |item| {
+        if (item != .object) continue;
+        const name = stringField(item.object, "name") orelse continue;
+        const value: PeerProfileConfig = .{
+            .name = try gpa.dupe(u8, name),
+            .system_prompt = try gpa.dupe(u8, stringField(item.object, "system_prompt") orelse continue),
+            .model = try duplicateOpt(gpa, stringField(item.object, "model")),
+        };
+        try mergeNamed(PeerProfileConfig, gpa, &cfg.peer_profiles, origin, value);
+    }
+    for (arrayField(obj, "mcp_servers")) |item| {
+        if (item != .object) continue;
+        const name = stringField(item.object, "name") orelse continue;
+        const transport: McpServerConfig.Transport = if (stringField(item.object, "url")) |url| .{ .http = .{
+            .url = try gpa.dupe(u8, url),
+            .authorization = try duplicateOpt(gpa, stringField(item.object, "authorization")),
+        } } else if (stringField(item.object, "command")) |command| blk: {
+            const source_args = arrayField(item.object, "args");
+            var string_count: usize = 0;
+            for (source_args) |arg| {
+                if (arg == .string) string_count += 1;
+            }
+            const args = try gpa.alloc([]u8, string_count);
+            var count: usize = 0;
+            errdefer {
+                for (args[0..count]) |arg| gpa.free(arg);
+                gpa.free(args);
+            }
+            for (source_args) |arg| {
+                if (arg != .string) continue;
+                args[count] = try gpa.dupe(u8, arg.string);
+                count += 1;
+            }
+            break :blk .{ .stdio = .{ .command = try gpa.dupe(u8, command), .args = args[0..count] } };
+        } else continue;
+        try mergeNamed(McpServerConfig, gpa, &cfg.mcp_servers, origin, .{ .name = try gpa.dupe(u8, name), .transport = transport });
+    }
+    for (arrayField(obj, "skills")) |item| {
+        const skill = try duplicateSkill(gpa, item) orelse continue;
+        try cfg.skills.append(gpa, .{ .origin = try duplicateOrigin(gpa, origin), .value = skill });
+    }
+    try captureExtraFields(gpa, obj, cfg);
 
     if (obj.get("provider")) |v| if (v == .string and v.string.len > 0) {
         if (cfg.provider) |old| gpa.free(old);
@@ -166,6 +391,61 @@ pub fn parseConfigJson(gpa: std.mem.Allocator, json_bytes: []const u8, cfg: *Use
             };
         }
     };
+}
+
+fn duplicateSkill(gpa: std.mem.Allocator, item: std.json.Value) !?SkillConfig {
+    if (item == .string) return .{ .path = try gpa.dupe(u8, item.string) };
+    if (item != .object) return null;
+    const obj = item.object;
+    if (stringField(obj, "path")) |path| return .{ .file = .{
+        .path = try gpa.dupe(u8, path),
+        .name = try duplicateOpt(gpa, stringField(obj, "name")),
+    } };
+    const name = stringField(obj, "name") orelse return null;
+    const body = stringField(obj, "body") orelse return null;
+    return .{ .inline_skill = .{
+        .name = try gpa.dupe(u8, name),
+        .body = try gpa.dupe(u8, body),
+        .description = try gpa.dupe(u8, stringField(obj, "description") orelse "Plugin skill"),
+    } };
+}
+
+fn captureExtraFields(gpa: std.mem.Allocator, obj: std.json.ObjectMap, cfg: *UserConfig) !void {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (isManagedField(entry.key_ptr.*)) continue;
+        const encoded = try std.json.Stringify.valueAlloc(gpa, entry.value_ptr.*, .{});
+        if (cfg.extra_fields.fetchRemove(entry.key_ptr.*)) |old| {
+            gpa.free(old.key);
+            gpa.free(old.value);
+        }
+        const key = try gpa.dupe(u8, entry.key_ptr.*);
+        errdefer gpa.free(key);
+        try cfg.extra_fields.put(gpa, key, encoded);
+    }
+}
+
+fn isManagedField(key: []const u8) bool {
+    const managed = [_][]const u8{
+        "provider",         "base_url",  "model",            "api_version", "approvals",     "approval_mode",
+        "allowed_commands", "providers", "disabled_plugins", "hooks",       "peer_profiles", "mcp_servers",
+        "skills",
+    };
+    for (managed) |field| if (std.mem.eql(u8, key, field)) return true;
+    return false;
+}
+
+fn mergeNamed(comptime T: type, gpa: std.mem.Allocator, list: *std.ArrayList(Sourced(T)), origin: ConfigOrigin, value: T) !void {
+    const entry: Sourced(T) = .{ .origin = try duplicateOrigin(gpa, origin), .value = value };
+    for (list.items) |*existing| {
+        if (std.mem.eql(u8, existing.value.name, value.name)) {
+            if (T == PeerProfileConfig) deinitPeer(@ptrCast(existing), gpa);
+            if (T == McpServerConfig) deinitMcp(@ptrCast(existing), gpa);
+            existing.* = entry;
+            return;
+        }
+    }
+    try list.append(gpa, entry);
 }
 
 fn mergeDeploymentApis(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged(types.ProviderApi), obj: std.json.ObjectMap) !void {
@@ -280,38 +560,260 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
         }
         try jw.endObject();
     }
-    try writeUnmanagedConfigFields(gpa, io, cfg_path, &jw);
+    if (cfg.disabled_plugins.items.len > 0) {
+        try jw.objectField("disabled_plugins");
+        try jw.beginArray();
+        for (cfg.disabled_plugins.items) |name| try jw.write(name);
+        try jw.endArray();
+    }
+    if (cfg.hooks.items.len > 0) {
+        try jw.objectField("hooks");
+        try jw.beginArray();
+        for (cfg.hooks.items) |entry| {
+            try jw.beginObject();
+            try jw.objectField("event");
+            try jw.write(entry.value.event.asString());
+            try jw.objectField("command");
+            try jw.write(entry.value.command);
+            if (entry.value.matcher) |matcher| {
+                try jw.objectField("matcher");
+                try jw.write(matcher);
+            }
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
+    if (cfg.peer_profiles.items.len > 0) {
+        try jw.objectField("peer_profiles");
+        try jw.beginArray();
+        for (cfg.peer_profiles.items) |entry| {
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(entry.value.name);
+            try jw.objectField("system_prompt");
+            try jw.write(entry.value.system_prompt);
+            if (entry.value.model) |model| {
+                try jw.objectField("model");
+                try jw.write(model);
+            }
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
+    if (cfg.mcp_servers.items.len > 0) {
+        try jw.objectField("mcp_servers");
+        try jw.beginArray();
+        for (cfg.mcp_servers.items) |entry| {
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(entry.value.name);
+            switch (entry.value.transport) {
+                .http => |http| {
+                    try jw.objectField("url");
+                    try jw.write(http.url);
+                    if (http.authorization) |auth| {
+                        try jw.objectField("authorization");
+                        try jw.write(auth);
+                    }
+                },
+                .stdio => |stdio| {
+                    try jw.objectField("command");
+                    try jw.write(stdio.command);
+                    try jw.objectField("args");
+                    try jw.beginArray();
+                    for (stdio.args) |arg| try jw.write(arg);
+                    try jw.endArray();
+                },
+            }
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
+    if (cfg.skills.items.len > 0) {
+        try jw.objectField("skills");
+        try jw.beginArray();
+        for (cfg.skills.items) |entry| switch (entry.value) {
+            .path => |path| try jw.write(path),
+            .file => |file| {
+                try jw.beginObject();
+                try jw.objectField("path");
+                try jw.write(file.path);
+                if (file.name) |name| {
+                    try jw.objectField("name");
+                    try jw.write(name);
+                }
+                try jw.endObject();
+            },
+            .inline_skill => |skill| {
+                try jw.beginObject();
+                try jw.objectField("name");
+                try jw.write(skill.name);
+                try jw.objectField("body");
+                try jw.write(skill.body);
+                try jw.objectField("description");
+                try jw.write(skill.description);
+                try jw.endObject();
+            },
+        };
+        try jw.endArray();
+    }
+    var extras = cfg.extra_fields.iterator();
+    while (extras.next()) |entry| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, entry.value_ptr.*, .{});
+        defer parsed.deinit();
+        try jw.objectField(entry.key_ptr.*);
+        try jw.write(parsed.value);
+    }
     try jw.endObject();
     try aw.writer.writeByte('\n');
     try writeConfigFileAtomic(gpa, io, cfg_path, aw.written());
 }
 
-// Provider and approval updates must not discard settings owned by the plugin/MCP loader.
-fn writeUnmanagedConfigFields(gpa: std.mem.Allocator, io: Io, path: []const u8, jw: *std.json.Stringify) !void {
-    const raw = readFileAlloc(gpa, io, path, config_file_limit) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    defer gpa.free(raw);
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidConfig;
-
-    var it = parsed.value.object.iterator();
-    while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
-        const managed = [_][]const u8{ "provider", "base_url", "model", "api_version", "approvals", "approval_mode", "allowed_commands", "providers" };
-        for (managed) |field| {
-            if (std.mem.eql(u8, key, field)) break;
-        } else {
-            try jw.objectField(key);
-            try jw.write(entry.value_ptr.*);
-        }
-    }
-}
-
 fn writeConfigFileAtomic(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, content: []const u8) !void {
     try fs_atomic.writeFileAtomic(gpa, io, cfg_path, content, .{ .mode = 0o600 });
+}
+
+fn readConfigObjectForUpdate(arena: std.mem.Allocator, io: Io, path: []const u8) !std.json.ObjectMap {
+    const raw = readFileAlloc(arena, io, path, config_file_limit) catch |err| switch (err) {
+        error.FileNotFound => return .empty,
+        else => return err,
+    };
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+    return if (value == .object) value.object else error.InvalidConfig;
+}
+
+fn getOrCreateJsonObject(arena: std.mem.Allocator, parent: *std.json.ObjectMap, key: []const u8) !*std.json.ObjectMap {
+    if (parent.getPtr(key)) |value| {
+        if (value.* == .null) value.* = .{ .object = .empty };
+        if (value.* == .object) return &value.object;
+        return error.InvalidConfig;
+    }
+    try parent.put(arena, key, .{ .object = .empty });
+    return &(parent.getPtr(key).?.object);
+}
+
+fn setJsonString(arena: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, value: []const u8) !void {
+    try obj.put(arena, key, .{ .string = value });
+}
+
+fn removeJsonField(obj: *std.json.ObjectMap, key: []const u8) void {
+    _ = obj.*.fetchOrderedRemove(key);
+}
+
+fn writeUpdatedConfigObject(gpa: std.mem.Allocator, io: Io, path: []const u8, root_obj: std.json.ObjectMap) !void {
+    const out_json = try std.json.Stringify.valueAlloc(gpa, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
+    defer gpa.free(out_json);
+    try writeConfigFileAtomic(gpa, io, path, out_json);
+}
+
+fn updateGlobalConfigDocument(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cfg_path: []const u8,
+    provider_cfg: types.ProviderConfig,
+    approvals: ?bool,
+    approval_mode: ?[]const u8,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_obj = try readConfigObjectForUpdate(arena, io, cfg_path);
+
+    try setJsonString(arena, &root_obj, "provider", provider_cfg.preset.asString());
+    if (provider_cfg.base_url.len > 0) {
+        try setJsonString(arena, &root_obj, "base_url", provider_cfg.base_url);
+    } else {
+        removeJsonField(&root_obj, "base_url");
+    }
+    if (provider_cfg.model.len > 0) {
+        try setJsonString(arena, &root_obj, "model", provider_cfg.model);
+    } else {
+        removeJsonField(&root_obj, "model");
+    }
+    if (provider_cfg.api_version) |api_version| {
+        if (api_version.len > 0) {
+            try setJsonString(arena, &root_obj, "api_version", api_version);
+        } else {
+            removeJsonField(&root_obj, "api_version");
+        }
+    } else {
+        removeJsonField(&root_obj, "api_version");
+    }
+    if (approvals) |value| try root_obj.put(arena, "approvals", .{ .bool = value });
+    if (approval_mode) |value| if (value.len > 0) try setJsonString(arena, &root_obj, "approval_mode", value);
+
+    const providers = try getOrCreateJsonObject(arena, &root_obj, "providers");
+    const saved = try getOrCreateJsonObject(arena, providers, provider_cfg.preset.asString());
+    if (provider_cfg.base_url.len > 0) try setJsonString(arena, saved, "base_url", provider_cfg.base_url);
+    if (provider_cfg.model.len > 0) try setJsonString(arena, saved, "model", provider_cfg.model);
+    if (provider_cfg.api_version) |api_version| {
+        if (api_version.len > 0) {
+            try setJsonString(arena, saved, "api_version", api_version);
+        } else {
+            removeJsonField(saved, "api_version");
+        }
+    } else {
+        removeJsonField(saved, "api_version");
+    }
+
+    try writeUpdatedConfigObject(gpa, io, cfg_path, root_obj);
+}
+
+fn updateProviderConfigDocument(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cfg_path: []const u8,
+    preset: types.ProviderPreset,
+    upd: ProviderConfigUpdate,
+    set_active: bool,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_obj = try readConfigObjectForUpdate(arena, io, cfg_path);
+    const providers = try getOrCreateJsonObject(arena, &root_obj, "providers");
+    const saved = try getOrCreateJsonObject(arena, providers, preset.asString());
+
+    if (upd.base_url) |value| if (value.len > 0) try setJsonString(arena, saved, "base_url", value);
+    if (upd.model) |value| if (value.len > 0) try setJsonString(arena, saved, "model", value);
+    if (upd.clear_api_version) {
+        removeJsonField(saved, "api_version");
+    } else if (upd.api_version) |value| if (value.len > 0) {
+        try setJsonString(arena, saved, "api_version", value);
+    };
+
+    if (set_active) {
+        try setJsonString(arena, &root_obj, "provider", preset.asString());
+        if (saved.get("base_url")) |value| {
+            if (value == .string and value.string.len > 0) {
+                try setJsonString(arena, &root_obj, "base_url", value.string);
+            } else if (preset.defaultBaseUrl().len > 0) {
+                try setJsonString(arena, &root_obj, "base_url", preset.defaultBaseUrl());
+            }
+        } else if (preset.defaultBaseUrl().len > 0) {
+            try setJsonString(arena, &root_obj, "base_url", preset.defaultBaseUrl());
+        }
+        if (saved.get("model")) |value| {
+            if (value == .string and value.string.len > 0) {
+                try setJsonString(arena, &root_obj, "model", value.string);
+            } else {
+                try setJsonString(arena, &root_obj, "model", preset.defaultModel());
+            }
+        } else {
+            try setJsonString(arena, &root_obj, "model", preset.defaultModel());
+        }
+        if (saved.get("api_version")) |value| {
+            if (value == .string and value.string.len > 0) {
+                try setJsonString(arena, &root_obj, "api_version", value.string);
+            } else {
+                removeJsonField(&root_obj, "api_version");
+            }
+        } else {
+            removeJsonField(&root_obj, "api_version");
+        }
+    }
+
+    try writeUpdatedConfigObject(gpa, io, cfg_path, root_obj);
 }
 
 /// Persists non-secret active runtime settings (provider, base_url, model, api_version, approvals)
@@ -333,62 +835,7 @@ pub fn saveGlobalConfig(
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
     defer gpa.free(cfg_path);
 
-    var existing: UserConfig = .{};
-    defer existing.deinit(gpa);
-    mergeConfigFile(gpa, io, cfg_path, &existing);
-
-    const pname = provider_cfg.preset.asString();
-    try replaceOptString(gpa, &existing.provider, pname);
-    if (provider_cfg.base_url.len > 0) {
-        try replaceOptString(gpa, &existing.base_url, provider_cfg.base_url);
-    } else if (existing.base_url) |old| {
-        gpa.free(old);
-        existing.base_url = null;
-    }
-    if (provider_cfg.model.len > 0) {
-        try replaceOptString(gpa, &existing.model, provider_cfg.model);
-    } else if (existing.model) |old| {
-        gpa.free(old);
-        existing.model = null;
-    }
-    if (provider_cfg.api_version) |av| {
-        if (av.len > 0) {
-            try replaceOptString(gpa, &existing.api_version, av);
-        } else if (existing.api_version) |old| {
-            gpa.free(old);
-            existing.api_version = null;
-        }
-    } else if (existing.api_version) |old| {
-        gpa.free(old);
-        existing.api_version = null;
-    }
-
-    // Keep per-provider entry in sync with active hot-swaps so restarts never revert to stale values
-    const pc = try getOrInsertProviderEntry(gpa, &existing.providers, pname);
-    if (provider_cfg.base_url.len > 0) {
-        try replaceOptString(gpa, &pc.base_url, provider_cfg.base_url);
-    }
-    if (provider_cfg.model.len > 0) {
-        try replaceOptString(gpa, &pc.model, provider_cfg.model);
-    }
-    if (provider_cfg.api_version) |av| {
-        if (av.len > 0) {
-            try replaceOptString(gpa, &pc.api_version, av);
-        } else if (pc.api_version) |old| {
-            gpa.free(old);
-            pc.api_version = null;
-        }
-    } else if (pc.api_version) |old| {
-        gpa.free(old);
-        pc.api_version = null;
-    }
-
-    if (approvals) |ap| existing.approvals = ap;
-    if (approval_mode) |am| {
-        if (am.len > 0) try replaceOptString(gpa, &existing.approval_mode, am);
-    }
-
-    try writeGlobalConfigFile(gpa, io, cfg_path, &existing);
+    try updateGlobalConfigDocument(gpa, io, cfg_path, provider_cfg, approvals, approval_mode);
 }
 
 /// Persists non-secret per-provider parameters (endpoint, deployment/model, api_version)
@@ -410,47 +857,7 @@ pub fn saveProviderConfig(
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
     defer gpa.free(cfg_path);
 
-    var existing: UserConfig = .{};
-    defer existing.deinit(gpa);
-    mergeConfigFile(gpa, io, cfg_path, &existing);
-
-    const pname = preset.asString();
-    const pc = try getOrInsertProviderEntry(gpa, &existing.providers, pname);
-
-    if (upd.base_url) |u| if (u.len > 0) {
-        try replaceOptString(gpa, &pc.base_url, u);
-    };
-    if (upd.model) |m| if (m.len > 0) {
-        try replaceOptString(gpa, &pc.model, m);
-    };
-    if (upd.clear_api_version) {
-        if (pc.api_version) |old| gpa.free(old);
-        pc.api_version = null;
-    } else if (upd.api_version) |av| if (av.len > 0) {
-        try replaceOptString(gpa, &pc.api_version, av);
-    };
-
-    if (set_active) {
-        try replaceOptString(gpa, &existing.provider, pname);
-        if (pc.base_url) |u| {
-            try replaceOptString(gpa, &existing.base_url, u);
-        } else if (preset.defaultBaseUrl().len > 0) {
-            try replaceOptString(gpa, &existing.base_url, preset.defaultBaseUrl());
-        }
-        if (pc.model) |m| {
-            try replaceOptString(gpa, &existing.model, m);
-        } else {
-            try replaceOptString(gpa, &existing.model, preset.defaultModel());
-        }
-        if (pc.api_version) |av| {
-            try replaceOptString(gpa, &existing.api_version, av);
-        } else if (existing.api_version) |old| {
-            gpa.free(old);
-            existing.api_version = null;
-        }
-    }
-
-    try writeGlobalConfigFile(gpa, io, cfg_path, &existing);
+    try updateProviderConfigDocument(gpa, io, cfg_path, preset, upd, set_active);
 }
 
 pub const PwdApprovals = struct {
@@ -1120,10 +1527,97 @@ test "saveGlobalConfig preserves existing allowed_commands" {
 
     var reloaded: UserConfig = .{};
     defer reloaded.deinit(gpa);
-    mergeConfigFile(gpa, io, "/tmp/badger-config-save-test/.badger/config.json", &reloaded);
+    try mergeConfigFile(gpa, io, "/tmp/badger-config-save-test/.badger/config.json", .global, &reloaded);
     try std.testing.expectEqual(@as(usize, 2), reloaded.allowed_commands.items.len);
     try std.testing.expectEqualStrings("zig build", reloaded.allowed_commands.items[0]);
     try std.testing.expectEqualStrings("npm test", reloaded.allowed_commands.items[1]);
+}
+
+test "provider saves preserve malformed existing global config" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(home);
+    try tmp.dir.createDirPath(io, ".badger");
+    const malformed = "{\"mcp_servers\":[,]}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = ".badger/config.json", .data = malformed });
+    const path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
+    defer gpa.free(path);
+
+    if (saveGlobalConfig(gpa, io, home, .{
+        .preset = .openrouter,
+        .base_url = "https://example.test/v1",
+        .model = "model",
+    }, null, null)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const after_global = try readFileAlloc(gpa, io, path, config_file_limit);
+    defer gpa.free(after_global);
+    try std.testing.expectEqualStrings(malformed, after_global);
+
+    if (saveProviderConfig(gpa, io, home, .openrouter, .{ .model = "model" }, true)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const after_provider = try readFileAlloc(gpa, io, path, config_file_limit);
+    defer gpa.free(after_provider);
+    try std.testing.expectEqualStrings(malformed, after_provider);
+}
+
+test "provider saves treat null provider containers as absent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(home);
+    try tmp.dir.createDirPath(io, ".badger");
+    const path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{home});
+    defer gpa.free(path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".badger/config.json", .data = "{\"providers\":null}" });
+    try saveGlobalConfig(gpa, io, home, .{
+        .preset = .openrouter,
+        .base_url = "https://example.test/v1",
+        .model = "model",
+    }, null, null);
+    {
+        const raw = try readFileAlloc(gpa, io, path, config_file_limit);
+        defer gpa.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+        defer parsed.deinit();
+        const providers = parsed.value.object.get("providers").?.object;
+        try std.testing.expectEqualStrings("model", providers.get("openrouter").?.object.get("model").?.string);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".badger/config.json", .data = "{\"providers\":{\"openrouter\":null}}" });
+    try saveProviderConfig(gpa, io, home, .openrouter, .{ .model = "saved-model" }, true);
+    {
+        const raw = try readFileAlloc(gpa, io, path, config_file_limit);
+        defer gpa.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+        defer parsed.deinit();
+        const active = parsed.value.object.get("providers").?.object.get("openrouter").?.object;
+        try std.testing.expectEqualStrings("saved-model", active.get("model").?.string);
+    }
+}
+
+test "MCP config arguments allocate only string values" {
+    const gpa = std.testing.allocator;
+    var cfg: UserConfig = .{};
+    defer cfg.deinit(gpa);
+    try parseConfigJson(gpa,
+        \\{"mcp_servers":[{"name":"mixed","command":"server","args":[1,"kept",true,null]}]}
+    , &cfg);
+    try std.testing.expectEqual(@as(usize, 1), cfg.mcp_servers.items.len);
+    switch (cfg.mcp_servers.items[0].value.transport) {
+        .stdio => |stdio| {
+            try std.testing.expectEqual(@as(usize, 1), stdio.args.len);
+            try std.testing.expectEqualStrings("kept", stdio.args[0]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 test "updatePwdApprovals and loadPwdApprovals isolate rules per workspace directory" {
@@ -1260,16 +1754,28 @@ test "saving provider settings keeps deployment and MCP configuration" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const fake_home = "/tmp/badger-provider-cfg-test";
-    Io.Dir.cwd().deleteTree(io, fake_home) catch {};
-    defer Io.Dir.cwd().deleteTree(io, fake_home) catch {};
-    try Io.Dir.cwd().createDirPath(io, fake_home ++ "/.badger");
-    try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = fake_home ++ "/.badger/config.json",
-        .data = "{\"providers\":{\"azure-foundry\":{\"deployments\":{\"prod-assistant\":{\"api\":\"responses\"}}}}}",
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fake_home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(fake_home);
+    try tmp.dir.createDirPath(io, ".badger");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".badger/config.json",
+        .data =
+        \\{
+        \\  "providers":{"azure-foundry":{"x-provider":true,"deployments":{"prod-assistant":{"api":"responses","x-deployment":true}}}},
+        \\  "disabled_plugins":["peers"],
+        \\  "hooks":[{"event":"pre_tool","command":"true","matcher":"read_file","x-hook":true},{"event":42,"x-skipped":true}],
+        \\  "peer_profiles":[{"name":"reviewer","system_prompt":"Review this","model":"keep-model","x-peer":true},{"name":42,"x-skipped":true}],
+        \\  "mcp_servers":[{"name":"keep","command":"keep-command","args":["keep-arg"],"x-owner":"team"},{"name":42,"x-skipped":true}],
+        \\  "skills":["./skills",{"name":"inline","body":"Keep this"},42],
+        \\  "extension":{"keep":true}
+        \\}
+        ,
     });
 
-    const path = fake_home ++ "/.badger/config.json";
+    const path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{fake_home});
+    defer gpa.free(path);
     try upsertMcpServerInConfig(gpa, io, path, "local", null, null, "mcp-demo", &.{"arg with spaces"});
     try upsertMcpServerInConfig(gpa, io, path, "remote", "https://example.test/mcp", "Bearer test-token", null, &.{});
 
@@ -1316,10 +1822,73 @@ test "saving provider settings keeps deployment and MCP configuration" {
     defer gpa.free(raw);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
     defer parsed.deinit();
-    const servers = parsed.value.object.get("mcp_servers").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), servers.len);
-    try std.testing.expectEqualStrings("mcp-demo", servers[0].object.get("command").?.string);
-    try std.testing.expectEqualStrings("arg with spaces", servers[0].object.get("args").?.array.items[0].string);
-    try std.testing.expectEqualStrings("https://example.test/mcp", servers[1].object.get("url").?.string);
-    try std.testing.expectEqualStrings("Bearer test-token", servers[1].object.get("authorization").?.string);
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("peers", root.get("disabled_plugins").?.array.items[0].string);
+    try std.testing.expectEqualStrings("read_file", root.get("hooks").?.array.items[0].object.get("matcher").?.string);
+    try std.testing.expect(root.get("hooks").?.array.items[0].object.get("x-hook").?.bool);
+    try std.testing.expect(root.get("hooks").?.array.items[1].object.get("x-skipped").?.bool);
+    try std.testing.expectEqualStrings("keep-model", root.get("peer_profiles").?.array.items[0].object.get("model").?.string);
+    try std.testing.expect(root.get("peer_profiles").?.array.items[0].object.get("x-peer").?.bool);
+    try std.testing.expect(root.get("peer_profiles").?.array.items[1].object.get("x-skipped").?.bool);
+    try std.testing.expectEqualStrings("./skills", root.get("skills").?.array.items[0].string);
+    try std.testing.expect(root.get("skills").?.array.items[2] == .integer);
+    try std.testing.expect(root.get("extension").?.object.get("keep").?.bool);
+    const deployment = root.get("providers").?.object.get("azure-foundry").?.object;
+    try std.testing.expect(deployment.get("x-provider").?.bool);
+    try std.testing.expect(deployment.get("deployments").?.object.get("prod-assistant").?.object.get("x-deployment").?.bool);
+    const configured = root.get("mcp_servers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), configured.len);
+    try std.testing.expectEqualStrings("keep-command", configured[0].object.get("command").?.string);
+    try std.testing.expectEqualStrings("team", configured[0].object.get("x-owner").?.string);
+    try std.testing.expect(configured[1].object.get("x-skipped").?.bool);
+    try std.testing.expectEqualStrings("mcp-demo", configured[2].object.get("command").?.string);
+    try std.testing.expectEqualStrings("arg with spaces", configured[2].object.get("args").?.array.items[0].string);
+    try std.testing.expectEqualStrings("https://example.test/mcp", configured[3].object.get("url").?.string);
+    try std.testing.expectEqualStrings("Bearer test-token", configured[3].object.get("authorization").?.string);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"disabled_plugins\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"hooks\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"peer_profiles\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"skills\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"mcp_servers\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"extension\""));
+}
+
+test "loadUserConfig merges global then project with named project precedence" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, ".badger");
+    try tmp.dir.createDirPath(io, "project/.badger");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".badger/config.json",
+        .data =
+        \\{"model":"global-model","disabled_plugins":["one"],"hooks":[{"event":"pre_turn","command":"global"}],
+        \\ "peer_profiles":[{"name":"reviewer","system_prompt":"global"}],
+        \\ "mcp_servers":[{"name":"same","command":"global"},{"name":"global-only","command":"global-only"}]}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.badger/config.json",
+        .data =
+        \\{"model":"project-model","disabled_plugins":["two"],"hooks":[{"event":"post_turn","command":"project"}],
+        \\ "peer_profiles":[{"name":"reviewer","system_prompt":"project"}],
+        \\ "mcp_servers":[{"name":"same","command":"project"},{"name":"project-only","command":"project-only"}]}
+        ,
+    });
+    const project_path = try std.fmt.allocPrint(gpa, "{s}/project/.badger/config.json", .{root});
+    defer gpa.free(project_path);
+
+    var cfg = loadUserConfigAt(gpa, io, root, project_path);
+    defer cfg.deinit(gpa);
+
+    try std.testing.expectEqualStrings("project-model", cfg.model.?);
+    try std.testing.expectEqual(@as(usize, 2), cfg.disabled_plugins.items.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.hooks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cfg.peer_profiles.items.len);
+    try std.testing.expectEqualStrings("project", cfg.peer_profiles.items[0].value.system_prompt);
+    try std.testing.expectEqual(@as(usize, 3), cfg.mcp_servers.items.len);
+    try std.testing.expectEqualStrings("project", cfg.mcp_servers.items[0].value.transport.stdio.command);
 }

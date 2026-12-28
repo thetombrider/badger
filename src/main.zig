@@ -657,7 +657,7 @@ pub fn main(init: std.process.Init) !void {
 
     const is_tty_init = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
     plugin_mgr.ui_host.backend.has_ui = is_tty_init and parsed.mode == .interactive and !parsed.json_output;
-    try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, env.get("HOME"));
+    try plugin_mgr.loadAll(&hook_reg, &mcp_mgr, &user_cfg, env.get("HOME"));
 
     const raw_exe = if (args.len > 0) args[0] else "badger";
     const abs_exe_owned: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, raw_exe, gpa) catch null;

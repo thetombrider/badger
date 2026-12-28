@@ -655,28 +655,23 @@ pub const PluginManager = struct {
         };
     }
 
-    /// Loads built-in plugins, `.badger/config.json`, `.badger/plugins/*/plugin.json`,
-    /// `~/.badger/config.json`, and `~/.badger/plugins/*/plugin.json`.
+    /// Loads typed config features, then project-local and user-global plugin manifests.
     pub fn loadAll(
         self: *PluginManager,
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
+        user_cfg: *const config.UserConfig,
         home_dir: ?[]const u8,
     ) !void {
         try self.registerBuiltins();
+        try self.loadDisabledConfig(user_cfg);
+        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .project);
 
-        // 1. Project-local config
-        self.loadManifestFile(".badger/config.json", "project-config", hook_reg, mcp_mgr, false) catch {};
-
-        // 2. Project-local plugins: .badger/plugins/<name>/plugin.json
+        // Keep project config/manifests ahead of global config/manifests so
+        // first-match MCP and peer lookup retains project precedence.
         self.scanPluginsDir(".badger/plugins", hook_reg, mcp_mgr) catch {};
-
-        // 3. User-global config & plugins: ~/.badger/plugins/<name>/plugin.json
+        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .global);
         if (home_dir) |home| {
-            const global_cfg = std.fmt.allocPrint(self.gpa, "{s}/.badger/config.json", .{home}) catch return;
-            defer self.gpa.free(global_cfg);
-            self.loadManifestFile(global_cfg, "user-config", hook_reg, mcp_mgr, false) catch {};
-
             const global_plugins = std.fmt.allocPrint(self.gpa, "{s}/.badger/plugins", .{home}) catch return;
             defer self.gpa.free(global_plugins);
             self.scanPluginsDir(global_plugins, hook_reg, mcp_mgr) catch {};
@@ -690,6 +685,7 @@ pub const PluginManager = struct {
         self: *PluginManager,
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
+        user_cfg: *const config.UserConfig,
         home_dir: ?[]const u8,
     ) !void {
         hook_reg.clearExternalHooks();
@@ -698,7 +694,108 @@ pub const PluginManager = struct {
         for (self.disabled_names.items) |n| self.gpa.free(n);
         self.disabled_names.clearRetainingCapacity();
 
-        try self.loadAll(hook_reg, mcp_mgr, home_dir);
+        try self.loadAll(hook_reg, mcp_mgr, user_cfg, home_dir);
+    }
+
+    fn loadDisabledConfig(self: *PluginManager, user_cfg: *const config.UserConfig) !void {
+        for (user_cfg.disabled_plugins.items) |name| {
+            try self.disabled_names.append(self.gpa, try self.gpa.dupe(u8, name));
+        }
+    }
+
+    fn loadConfigFeatures(
+        self: *PluginManager,
+        user_cfg: *const config.UserConfig,
+        hook_reg: *hooks.HookRegistry,
+        mcp_mgr: *mcp.McpManager,
+        layer: config.ConfigLayer,
+    ) !void {
+        for (user_cfg.hooks.items) |entry| {
+            if (entry.origin.layer != layer) continue;
+            try hook_reg.addShell(entry.value.event, entry.value.command, entry.value.matcher, entry.origin.name);
+        }
+        for (user_cfg.peer_profiles.items) |entry| {
+            if (entry.origin.layer != layer) continue;
+            try self.peer_profiles.append(self.gpa, .{
+                .name = try self.gpa.dupe(u8, entry.value.name),
+                .source = try self.gpa.dupe(u8, entry.origin.name),
+                .system_prompt = try self.gpa.dupe(u8, entry.value.system_prompt),
+                .model = if (entry.value.model) |model| try self.gpa.dupe(u8, model) else null,
+            });
+        }
+        for (user_cfg.mcp_servers.items) |entry| {
+            if (entry.origin.layer != layer) continue;
+            const source = entry.origin.name;
+            const server_cfg: mcp.ServerConfig = switch (entry.value.transport) {
+                .http => |http| .{
+                    .name = try self.gpa.dupe(u8, entry.value.name),
+                    .source = try self.gpa.dupe(u8, source),
+                    .transport = .http,
+                    .url = try self.gpa.dupe(u8, http.url),
+                    .auth_header = if (http.authorization) |auth| try self.gpa.dupe(u8, auth) else null,
+                },
+                .stdio => |stdio| blk: {
+                    const args = try self.gpa.alloc([]u8, stdio.args.len);
+                    var count: usize = 0;
+                    errdefer {
+                        for (args[0..count]) |arg| self.gpa.free(arg);
+                        self.gpa.free(args);
+                    }
+                    for (stdio.args) |arg| {
+                        args[count] = try self.gpa.dupe(u8, arg);
+                        count += 1;
+                    }
+                    break :blk .{
+                        .name = try self.gpa.dupe(u8, entry.value.name),
+                        .source = try self.gpa.dupe(u8, source),
+                        .transport = .stdio,
+                        .command = try self.gpa.dupe(u8, stdio.command),
+                        .args = args,
+                    };
+                },
+            };
+            mcp_mgr.addAndConnect(server_cfg) catch |err| {
+                std.debug.print("[mcp:{s}] connect failed: {s}\n", .{ entry.value.name, @errorName(err) });
+            };
+        }
+        for (user_cfg.skills.items) |entry| {
+            if (entry.origin.layer != layer) continue;
+            switch (entry.value) {
+                .path => |path| {
+                    const resolved = if (std.fs.path.isAbsolute(path))
+                        try self.gpa.dupe(u8, path)
+                    else
+                        try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ entry.origin.dir, path });
+                    defer self.gpa.free(resolved);
+                    const before = self.skills.items.len;
+                    if (std.mem.endsWith(u8, resolved, ".md")) {
+                        self.loadPluginSkillFile(resolved, std.fs.path.basename(std.fs.path.dirname(resolved) orelse resolved), entry.origin.name, false) catch {};
+                    } else {
+                        const direct = try std.fmt.allocPrint(self.gpa, "{s}/SKILL.md", .{resolved});
+                        defer self.gpa.free(direct);
+                        self.loadPluginSkillFile(direct, std.fs.path.basename(resolved), entry.origin.name, false) catch {};
+                        if (self.skills.items.len == before) self.scanPluginSkillsDir(resolved, entry.origin.name, false) catch {};
+                    }
+                },
+                .file => |file| {
+                    const resolved = if (std.fs.path.isAbsolute(file.path))
+                        try self.gpa.dupe(u8, file.path)
+                    else
+                        try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ entry.origin.dir, file.path });
+                    defer self.gpa.free(resolved);
+                    self.loadPluginSkillFile(resolved, file.name orelse std.fs.path.basename(file.path), entry.origin.name, false) catch {};
+                },
+                .inline_skill => |skill| {
+                    try self.skills.append(self.gpa, .{
+                        .plugin_name = try self.gpa.dupe(u8, entry.origin.name),
+                        .name = try self.gpa.dupe(u8, skill.name),
+                        .description = try self.gpa.dupe(u8, skill.description),
+                        .path = try std.fmt.allocPrint(self.gpa, "config://{s}/skills/{s}", .{ entry.origin.name, skill.name }),
+                        .body = try self.gpa.dupe(u8, skill.body),
+                    });
+                },
+            }
+        }
     }
 
     fn scanPluginsDir(
@@ -751,7 +848,7 @@ pub const PluginManager = struct {
         const ver_str = getStr(root, "version") orelse "0.1.0";
         const desc_str = getStr(root, "description") orelse "";
 
-        // Support `disabled_plugins: ["peers", ...]` in config.json
+        // Plugin manifests may still contribute disabled plugin names.
         if (root.get("disabled_plugins")) |dp_v| {
             if (dp_v == .array) {
                 for (dp_v.array.items) |el| {
@@ -1719,6 +1816,147 @@ test "PluginManager parses plugin manifest hooks and peer profiles" {
     try std.testing.expectEqualStrings("security-guard", pm.plugins.items[0].name);
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
     try std.testing.expect(pm.findPeerProfile("reviewer") != null);
+}
+
+test "PluginManager loads typed config features without parsing config files" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var cfg: config.UserConfig = .{};
+    defer cfg.deinit(gpa);
+    try config.parseConfigJson(gpa,
+        \\{"disabled_plugins":["peers"],"hooks":[{"event":"pre_turn","command":"true"}],"peer_profiles":[{"name":"reviewer","system_prompt":"Review"}]}
+    , &cfg);
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    try pm.registerBuiltins();
+    try pm.loadDisabledConfig(&cfg);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    pm.applyDisabledConfig();
+    try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
+    try std.testing.expect(pm.findPeerProfile("reviewer") != null);
+    try std.testing.expect(!pm.isPluginEnabled("peers"));
+
+    try pm.reload(&hr, &mm, &cfg, null);
+    try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), pm.peer_profiles.items.len);
+    try std.testing.expect(!pm.isPluginEnabled("peers"));
+}
+
+test "PluginManager keeps project manifest peers ahead of global config" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(home);
+    try tmp.dir.createDirPath(io, ".badger");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".badger/config.json",
+        .data = "{\"peer_profiles\":[{\"name\":\"reviewer\",\"system_prompt\":\"global\"}]}",
+    });
+    var cfg = config.loadGlobalUserConfig(gpa, io, home);
+    defer cfg.deinit(gpa);
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    try pm.registerBuiltins();
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    try pm.parseManifestJson(
+        "{\"name\":\"project-plugin\",\"peer_profiles\":[{\"name\":\"reviewer\",\"system_prompt\":\"project\"}]}",
+        "project/plugin.json",
+        "project-plugin",
+        &hr,
+        &mm,
+        true,
+    );
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global);
+    const reviewer = pm.findPeerProfile("reviewer").?;
+    try std.testing.expectEqualStrings("project", reviewer.system_prompt);
+}
+
+test "PluginManager routes MCP prompts to project manifests before global config" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(root);
+    const script_path = try std.fmt.allocPrint(gpa, "{s}/mcp_server.py", .{root});
+    defer gpa.free(script_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mcp_server.py", .data =
+        \\import json, sys
+        \\prefix = sys.argv[1]
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        result = {"capabilities": {"prompts": {}}, "serverInfo": {"name": prefix}}
+        \\    elif method == "prompts/list":
+        \\        result = {"prompts": [{"name": "review"}]}
+        \\    elif method == "prompts/get":
+        \\        result = {"messages": [{"role": "user", "content": {"type": "text", "text": prefix}}]}
+        \\    else:
+        \\        result = {}
+        \\    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+    });
+
+    var cfg: config.UserConfig = .{};
+    defer cfg.deinit(gpa);
+    var args = try gpa.alloc([]u8, 2);
+    args[0] = try gpa.dupe(u8, script_path);
+    args[1] = try gpa.dupe(u8, "global");
+    try cfg.mcp_servers.append(gpa, .{
+        .origin = .{
+            .layer = .global,
+            .name = try gpa.dupe(u8, "global-config"),
+            .dir = try gpa.dupe(u8, root),
+        },
+        .value = .{
+            .name = try gpa.dupe(u8, "docs"),
+            .transport = .{ .stdio = .{
+                .command = try gpa.dupe(u8, "python3"),
+                .args = args,
+            } },
+        },
+    });
+
+    var pm = PluginManager.init(gpa, io);
+    defer pm.deinit();
+    var hr = hooks.HookRegistry.init(gpa, io);
+    defer hr.deinit();
+    var mm = mcp.McpManager.init(gpa, io);
+    defer mm.deinit();
+
+    try pm.registerBuiltins();
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    const manifest = try std.fmt.allocPrint(
+        gpa,
+        "{{\"name\":\"project-plugin\",\"mcp_servers\":[{{\"name\":\"docs\",\"command\":\"python3\",\"args\":[\"{s}\",\"project\"]}}]}}",
+        .{script_path},
+    );
+    defer gpa.free(manifest);
+    try pm.parseManifestJson(manifest, "project/plugin.json", "project-plugin", &hr, &mm, true);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global);
+
+    try std.testing.expectEqual(@as(usize, 2), mm.servers.items.len);
+    try std.testing.expectEqualStrings("project-plugin", mm.findServerByName("docs").?.config.source.?);
+    const prompt = try mm.getPromptByServerName("docs", "review", "{}");
+    defer gpa.free(prompt);
+    try std.testing.expectEqualStrings("project", prompt);
 }
 
 test "PluginManager registers built-ins and respects disable toggle" {
