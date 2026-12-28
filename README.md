@@ -12,8 +12,25 @@ zig build -Doptimize=ReleaseFast
 On macOS and Linux, you can opt in to a separate, per-user install. Keep Git
 and a compatible Zig compiler on `PATH`. Git needs access to the private
 [`thetombrider/badger`](https://github.com/thetombrider/badger) repository over HTTPS.
-If you use GitHub CLI for Git credentials, run `gh auth login` and then
-[`gh auth setup-git`](https://cli.github.com/manual/gh_auth_setup-git) first.
+Configure a Git credential helper with access to the repository. For GitHub
+CLI, run `gh auth login` and then
+[`gh auth setup-git`](https://cli.github.com/manual/gh_auth_setup-git).
+The updater clears `GIT_*` variables and disables Git terminal prompts.
+Environment-only Git credentials, such as `GIT_ASKPASS`, are not supported.
+
+Badger requires the canonical HTTPS URL and does not support SSH rewrites.
+If a Git `insteadOf` rule rewrites all GitHub URLs to SSH, add an HTTPS
+exception for Badger. Git uses the longest matching prefix, so the broader
+rule still applies to other repositories.
+
+```sh
+url=https://github.com/thetombrider/badger.git
+git config --global --add "url.$url.insteadOf" "$url"
+git ls-remote --get-url "$url"
+```
+
+The last command must print the canonical HTTPS URL. If a rule already matches
+that exact URL, narrow or remove that specific rule.
 
 ```sh
 ./zig-out/bin/badger update --install
@@ -34,11 +51,20 @@ if `main` no longer contains the installed commit. The updater checks the new
 binary before it replaces the old one. A failed update leaves the old binary
 in place. Start a new Badger process to use the new binary.
 
+After an interruption, a later update removes staging directories once their
+update processes exit. Badger leaves unmarked directories from older versions
+alone because it cannot tell whether an older build still uses them.
+
 Badger does not update a normal checkout build or a package-managed binary.
 For a checkout, pull or check out a trusted revision and run `zig build` again.
 For a package-managed install, use your package manager. If a managed build
 fails after a Zig toolchain change, install the Zig version required by the
 new checkout's `build.zig.zon`, then retry.
+
+To run the offline updater integration test on macOS or Linux, run `zig build`
+and then `python3 tests/update.py zig-out/bin/badger`. The test uses Git, Python
+3, a temporary home, and two local ReleaseFast builds. It does not contact
+GitHub or use your installed Badger.
 
 ## Performance
 

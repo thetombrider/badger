@@ -3,10 +3,12 @@
 
 import fcntl
 import os
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -23,6 +25,19 @@ def fixture_tool(path, source):
     path.chmod(0o700)
 
 
+def wait_for(predicate):
+    deadline = time.monotonic() + 15
+    while not predicate():
+        assert time.monotonic() < deadline, "Timed out waiting for fixture"
+        time.sleep(0.02)
+
+
+if sys.platform == "linux":
+    # Reap the orphaned build ourselves, even in containers where PID 1 does not.
+    import ctypes
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+
+
 with tempfile.TemporaryDirectory(prefix="badger-update-test-") as tmp:
     tmp = Path(tmp)
     repo = tmp / "repository"
@@ -35,6 +50,20 @@ with tempfile.TemporaryDirectory(prefix="badger-update-test-") as tmp:
         shutil.copytree(ROOT / name, repo / name)
     for name in ("build.zig", "build.zig.zon"):
         shutil.copyfile(ROOT / name, repo / name)
+
+    # Pause only the fixture binaries, at the exact pre-lock race window.
+    update = repo / "src" / "update.zig"
+    code = update.read_text()
+    lock_line = "    const lock = lockInstall(io, bin)"
+    assert code.count(lock_line) == 1
+    update.write_text(code.replace(lock_line, '''\
+    if (env.get("TEST_PAUSE_BEFORE_LOCK") != null) {
+        try Io.File.stdout().writeStreamingAll(io, "ready\\n");
+        var buf: [1]u8 = undefined;
+        var input = Io.File.stdin().reader(io, &buf);
+        _ = try input.interface.takeByte();
+    }
+''' + lock_line))
 
     # Intercept only the network clone. Use real Git for all object, checkout,
     # and ancestry operations against the local fixture, never GitHub.
@@ -51,8 +80,20 @@ if 'clone' in args:
 os.execv({GIT!r}, [{GIT!r}, *args])
 """)
     fixture_tool(tools / "zig", f"""\
-import os, sys
+import os, sys, time
 from pathlib import Path
+if os.environ.get('TEST_HOLD_BUILD'):
+    stage = Path.cwd().parent
+    control = Path(os.environ['TEST_HOLD_BUILD'])
+    ready = control / 'building.tmp'
+    ready.write_text(str(os.getpid()) + '\\n' + str(stage))
+    ready.rename(control / 'building')
+    for _ in range(1500):
+        if (control / 'release').exists():
+            assert (stage / 'source').is_dir()
+            sys.exit(0)
+        time.sleep(0.02)
+    sys.exit(1)
 if os.environ.get('TEST_FAIL_BUILD'):
     sys.exit(1)
 if os.environ.get('TEST_BAD_ARTIFACT'):
@@ -106,6 +147,20 @@ os.execv({ZIG!r}, [{ZIG!r}, *sys.argv[1:]])
     call(installed, "update", contains="already up to date", TEST_FAIL_BUILD="1")
     before = installed.read_bytes()
 
+    os.chmod(installed.parent, 0o770)
+    try:
+        call(installed, "update", contains="group- or world-writable", status=1)
+        assert installed.read_bytes() == before
+    finally:
+        os.chmod(installed.parent, 0o700)
+
+    git("config", "--global", "url.git@github.com:.insteadOf", "https://github.com/")
+    call(installed, "update", contains="SSH rewrites are unsupported", status=1)
+    assert installed.read_bytes() == before
+    git("config", "--global", "--add", f"url.{URL}.insteadOf", URL)
+    call(installed, "update", contains="already up to date", TEST_FAIL_BUILD="1")
+    assert git("ls-remote", "--get-url", "https://github.com/example/other.git") == "git@github.com:example/other.git"
+
     git("commit", "--quiet", "--allow-empty", "-m", "Update fixture")
     second = git("rev-parse", "HEAD")
     call(installed, "update", contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
@@ -113,13 +168,78 @@ os.execv({ZIG!r}, [{ZIG!r}, *sys.argv[1:]])
     call(installed, "update", contains="did not pass verification", status=1, TEST_BAD_ARTIFACT="1")
     assert installed.read_bytes() == before
     assert not list(installed.parent.glob(".update-*"))
-    call(installed, "update", contains=f"({second})")
-    call(installed, "--version", contains=f"(commit {second})")
-    assert installed.read_bytes() != before
+    # Kill the updater, not its build. A retry must leave the live stage alone.
+    with subprocess.Popen(
+        [str(installed), "update"], cwd=tmp, env=env | {"TEST_HOLD_BUILD": str(tmp)},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as proc:
+        try:
+            wait_for((tmp / "building").exists)
+            pid, stage = (tmp / "building").read_text().splitlines()
+            pid, stage = int(pid), Path(stage)
+            proc.kill()
+            proc.wait(timeout=5)
+            call(installed, "update", contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
+            assert (stage / "source").is_dir()
+            assert installed.read_bytes() == before
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            (tmp / "release").touch()
 
-    git("reset", "--hard", first)
+    if sys.platform == "linux":
+        wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid)
+
+    def build_exited():
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    wait_for(build_exited)
+    unrelated = installed.parent / ".update-not-a-stage"
+    unmarked = installed.parent / (".update-" + "a" * 32)
+    linked = installed.parent / (".update-" + "b" * 32)
+    linked_marker = installed.parent / (".update-" + "c" * 32)
+    file = installed.parent / (".update-" + "d" * 32)
+    for path in (unrelated, unmarked, linked_marker):
+        path.mkdir()
+    (unrelated / ".badger-stage").touch()
+    linked.symlink_to(unrelated, target_is_directory=True)
+    (linked_marker / ".badger-stage").symlink_to(unrelated / ".badger-stage")
+    file.touch()
+    (stage / "outside").symlink_to(unrelated, target_is_directory=True)
+    call(installed, "update", contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
+    assert not stage.exists()
+    assert (unrelated / ".badger-stage").is_file()
+    assert unmarked.is_dir() and linked.is_symlink() and file.is_file()
+    assert (linked_marker / ".badger-stage").is_symlink()
+    preserved = {unrelated, unmarked, linked, linked_marker, file}
+    assert set(installed.parent.glob(".update-*")) == preserved
+
+    # Start A on the old image. B replaces the executable before A takes the lock.
+    with subprocess.Popen(
+        [str(installed), "update"], cwd=tmp, env=env | {"TEST_PAUSE_BEFORE_LOCK": "1"},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as stale:
+        try:
+            assert select.select([stale.stdout], [], [], 15)[0]
+            assert stale.stdout.readline() == b"ready\n"
+            call(installed, "update", contains=f"({second})")
+            call(installed, "--version", contains=f"(commit {second})")
+            after = installed.read_bytes()
+            assert after != before
+            git("reset", "--hard", first)
+            _, stderr = stale.communicate(input=b"x", timeout=15)
+            assert stale.returncode == 1 and b"installed binary changed" in stderr, stderr
+            assert installed.read_bytes() == after
+        finally:
+            if stale.poll() is None:
+                stale.kill()
+
     call(installed, "update", contains="does not contain the installed commit", status=1)
-    call(installed, "--version", contains=f"(commit {second})")
-    assert not list(installed.parent.glob(".update-*"))
+    assert installed.read_bytes() == after
+    assert set(installed.parent.glob(".update-*")) == preserved
 
 print("Offline update integration test passed")
