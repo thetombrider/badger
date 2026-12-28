@@ -54,6 +54,7 @@ pub fn build(b: *std.Build) void {
     };
     const options = b.addOptions();
     options.addOption([]const u8, "version", manifest.version);
+    options.addOption(?[]const u8, "update_revision", b.option([]const u8, "update-revision", "Internal: source commit for a managed install"));
     mod.addOptions("build_options", options);
 
     // Here we define an executable. An executable needs to have a root module

@@ -1,6 +1,45 @@
 # badger
 Native Zig coding agent with multi-process sibling peers, hybrid room, MCP, hooks, and plugins
 
+## Install and update Badger
+
+Build a checkout with Zig 0.17.1. The binary is `zig-out/bin/badger`.
+
+```sh
+zig build -Doptimize=ReleaseFast
+```
+
+On macOS and Linux, you can opt in to a separate, per-user install. Keep Git
+and a compatible Zig compiler on `PATH`. Git needs access to the private
+[`thetombrider/badger`](https://github.com/thetombrider/badger) repository over HTTPS.
+If you use GitHub CLI for Git credentials, run `gh auth login` and then
+[`gh auth setup-git`](https://cli.github.com/manual/gh_auth_setup-git) first.
+
+```sh
+./zig-out/bin/badger update --install
+"$HOME/.badger/bin/badger" update
+```
+
+`--install` creates `~/.badger/bin/badger` only if that path is unused. It does
+not change your shell config. To use `badger update` without the full path, put
+`~/.badger/bin` ahead of other Badger installs on `PATH`. The updater does not
+follow symlinks for `.badger` or `bin`, and neither directory can be writable by
+your group or by other users.
+
+The managed install follows `main`, not a stable release channel. Each update
+fetches a commit over HTTPS, checks Git object integrity, and builds it locally.
+This trusts the repository and its maintainers. It does not verify commit signatures.
+Badger skips the build if the commit is already installed. It refuses to update
+if `main` no longer contains the installed commit. The updater checks the new
+binary before it replaces the old one. A failed update leaves the old binary
+in place. Start a new Badger process to use the new binary.
+
+Badger does not update a normal checkout build or a package-managed binary.
+For a checkout, pull or check out a trusted revision and run `zig build` again.
+For a package-managed install, use your package manager. If a managed build
+fails after a Zig toolchain change, install the Zig version required by the
+new checkout's `build.zig.zon`, then retry.
+
 ## Performance
 
 Measured on an Apple M1 Mac (8 GiB RAM, macOS 27.3), using a native Zig 0.17.1
