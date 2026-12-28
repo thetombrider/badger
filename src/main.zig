@@ -11,6 +11,7 @@ const Mode = enum {
     peer,
     sessions,
     skills,
+    plugin,
     spawn,
     send,
     ls,
@@ -27,6 +28,7 @@ const ParsedArgs = struct {
     mode: Mode = .interactive,
     prompt: ?[]const u8 = null,
     second_arg: ?[]const u8 = null,
+    plugin_args: []const []const u8 = &.{},
     provider_preset: ?badger.types.ProviderPreset = null,
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
@@ -89,6 +91,11 @@ fn parseArgs(args: []const []const u8) !ParsedArgs {
         if (std.mem.eql(u8, arg, "skills") and out.mode == .interactive and out.prompt == null) {
             out.mode = .skills;
             continue;
+        }
+        if (std.mem.eql(u8, arg, "plugin") and out.mode == .interactive and out.prompt == null) {
+            out.mode = .plugin;
+            out.plugin_args = args[i + 1 ..];
+            return out;
         }
         if (std.mem.eql(u8, arg, "spawn") and out.mode == .interactive and out.prompt == null) {
             out.mode = .spawn;
@@ -292,6 +299,9 @@ fn printHelp(io: Io) void {
         \\  badger wait <peer|all> [--until done]  Block until peer(s) become idle/done (--timeout-ms)
         \\  badger stop [peer|all] [--clean]       Stop peer(s) / swarm (--clean removes git worktrees)
         \\  badger skills [--json]                 List discovered SKILL.md Agent Skills
+        \\  badger plugin add <source>             Install a plugin from a directory, owner/repo[/subdir][#ref], or git URL
+        \\  badger plugin remove <name>            Remove an installed plugin
+        \\  badger plugin list [--json]            List installed plugins (see `badger plugin --help`)
         \\  badger sessions [--json]               List saved sessions in this workspace
         \\  badger login [provider] [--headless]   Authenticate via OAuth PKCE (OpenRouter) & save to keychain
         \\  badger logout [provider]               Remove saved credential from keychain / ~/.badger/auth.json
@@ -460,6 +470,25 @@ pub fn main(init: std.process.Init) !void {
                     Io.File.stdout().writeStreamingAll(io, line) catch {};
                 }
             }
+            return;
+        },
+        .plugin => {
+            var out_buf: [1024]u8 = undefined;
+            var err_buf: [1024]u8 = undefined;
+            var out = Io.File.stdout().writerStreaming(io, &out_buf);
+            var err = Io.File.stderr().writerStreaming(io, &err_buf);
+            const code = try badger.plugin_install.run(&.{
+                .arena = arena,
+                .io = io,
+                .out = &out.interface,
+                .err = &err.interface,
+                .home = env.get("HOME"),
+                .tmp_dir = env.get("TMPDIR") orelse "/tmp",
+                .interactive = (Io.File.stdin().isTty(io) catch false) and (Io.File.stderr().isTty(io) catch false),
+            }, parsed.plugin_args, parsed.json_output);
+            try err.interface.flush();
+            try out.interface.flush();
+            if (code != 0) std.process.exit(code);
             return;
         },
         .send, .ls, .read, .wait, .stop => {
@@ -917,4 +946,9 @@ test "parseArgs handles ask, peer, provider, model, and json flags" {
     try std.testing.expectEqualStrings("/tmp/b", p2.bus_dir.?);
     try std.testing.expectEqualStrings("reviewer", p2.peer_name.?);
     try std.testing.expectEqualStrings("check", p2.task.?);
+
+    const p3 = try parseArgs(&.{ "badger", "--json", "plugin", "add", "o/r", "--project" });
+    try std.testing.expectEqual(Mode.plugin, p3.mode);
+    try std.testing.expect(p3.json_output);
+    try std.testing.expectEqual(@as(usize, 3), p3.plugin_args.len);
 }

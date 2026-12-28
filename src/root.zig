@@ -9,6 +9,7 @@ pub const approvals = @import("approvals.zig");
 pub const mcp = @import("mcp.zig");
 pub const ui = @import("ui.zig");
 pub const plugins = @import("plugins.zig");
+pub const plugin_install = @import("plugin_install.zig");
 pub const session = @import("session.zig");
 pub const hub = @import("hub.zig");
 pub const agent = @import("agent.zig");
@@ -27,6 +28,7 @@ test {
     _ = mcp;
     _ = ui;
     _ = plugins;
+    _ = plugin_install;
     _ = session;
     _ = hub;
     _ = agent;
