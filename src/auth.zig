@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const fs_atomic = @import("fs_atomic.zig");
 
 pub const StoreBackend = enum {
     keychain,
@@ -317,13 +318,7 @@ fn writeAuthMapFile(
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
-    var file = try Io.Dir.cwd().createFile(io, auth_path, .{
-        .truncate = true,
-        .permissions = .fromMode(0o600),
-    });
-    defer file.close(io);
-    file.setPermissions(io, .fromMode(0o600)) catch {};
-    try file.writeStreamingAll(io, aw.written());
+    try fs_atomic.writeFileAtomic(gpa, io, auth_path, aw.written(), .{ .mode = 0o600, .sync = true });
 }
 
 // ============================================================================

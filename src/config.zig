@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const types = @import("types.zig");
+const fs_atomic = @import("fs_atomic.zig");
 
 const config_file_limit = 512 * 1024;
 
@@ -184,8 +185,6 @@ fn mergeDeploymentApis(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged(
     }
 }
 
-var atomic_tmp_seq: std.atomic.Value(u64) = .init(0);
-
 fn getOrInsertProviderEntry(
     gpa: std.mem.Allocator,
     map: *std.StringHashMapUnmanaged(ProviderSavedConfig),
@@ -312,21 +311,7 @@ fn writeUnmanagedConfigFields(gpa: std.mem.Allocator, io: Io, path: []const u8, 
 }
 
 fn writeConfigFileAtomic(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, content: []const u8) !void {
-    const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
-    const ts = Io.Clock.real.now(io).nanoseconds;
-    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}.{d}", .{ cfg_path, ts, seq });
-    defer gpa.free(tmp_path);
-    errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-    {
-        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{
-            .truncate = true,
-            .permissions = .fromMode(0o600),
-        });
-        defer file.close(io);
-        file.setPermissions(io, .fromMode(0o600)) catch {};
-        try file.writeStreamingAll(io, content);
-    }
-    try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), cfg_path, io);
+    try fs_atomic.writeFileAtomic(gpa, io, cfg_path, content, .{ .mode = 0o600 });
 }
 
 /// Persists non-secret active runtime settings (provider, base_url, model, api_version, approvals)
@@ -535,8 +520,8 @@ pub const PwdApprovalUpdate = struct {
 };
 
 /// Applies a targeted read-modify-write update to `cwd`'s entry in `~/.badger/approvals.json`.
-/// Preserves entries for all other directories, merges existing commands for `cwd` (so parallel
-/// sessions do not clobber each other), and only writes `approval_mode` when explicitly set.
+/// Preserves other directories' entries in the snapshot and merges existing commands for `cwd`.
+/// Writes `approval_mode` only when explicitly set. Concurrent updates can replace one another.
 pub fn updatePwdApprovals(
     gpa: std.mem.Allocator,
     io: Io,
@@ -664,14 +649,7 @@ pub fn updatePwdApprovals(
     try jw.endObject();
     try aw.writer.writeByte('\n');
 
-    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
-    defer gpa.free(tmp_path);
-    {
-        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
-        defer file.close(io);
-        try file.writeStreamingAll(io, aw.written());
-    }
-    try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
+    try fs_atomic.writeFileAtomic(gpa, io, path, aw.written(), .{});
 }
 
 /// Auto-loads `~/.badger/AGENTS.md`, `AGENTS.md`, and `BADGER.md` into a combined prompt appendix.
