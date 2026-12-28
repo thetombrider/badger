@@ -22,6 +22,7 @@ const DarwinRegionPathInfo = extern struct {
     rest: [1160]u8,
 };
 extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *DarwinRegionPathInfo, size: c_int) c_int;
+extern "c" fn getpgrp() std.posix.pid_t;
 const git_options: []const []const u8 = &.{
     "git",
     "-c",
@@ -82,14 +83,17 @@ pub fn run(arena: Allocator, io: Io, env: *const Env, install: bool, built_revis
         .permissions = .fromMode(0o600),
     });
     defer lease.close(io);
-    defer if (stageIdle(io, lease)) {
+    var runner: StageRunner = .{};
+    defer if (runner.can_remove_stage) {
         bin.deleteTree(io, &stage_name) catch {};
     };
+    // Record the shared process group before any child can use the stage. The
+    // locked lease excludes reapers during setup; after parent death the group
+    // still guards the stage, including during spawn and after child exec.
+    const pgid = try processGroup();
+    var group_buf: [32]u8 = undefined;
+    try lease.writePositionalAll(io, try std.fmt.bufPrint(&group_buf, "{d}\n", .{pgid}), 0);
     const stage_path = try std.fs.path.join(arena, &.{ bin_path, &stage_name });
-    const runner: StageRunner = .{
-        .lease = lease,
-        .lease_path = try std.fs.path.join(arena, &.{ stage_path, stage_lease }),
-    };
     const source = try std.fs.path.join(arena, &.{ stage_path, "source" });
     const prefix = try std.fs.path.join(arena, &.{ stage_path, "out" });
 
@@ -236,15 +240,32 @@ fn reapStages(arena: Allocator, io: Io, bin: Io.Dir) !void {
     }
 }
 
+fn processGroup() !std.posix.pid_t {
+    const pgid = switch (builtin.os.tag) {
+        .macos => getpgrp(),
+        .linux => linux: {
+            const rc = std.os.linux.getpgid(0);
+            if (std.os.linux.errno(rc) != .SUCCESS) return error.UnknownProcessGroup;
+            break :linux @as(std.posix.pid_t, @intCast(rc));
+        },
+        else => unreachable,
+    };
+    if (pgid <= 0) return error.UnknownProcessGroup;
+    return pgid;
+}
+
 fn stageIdle(io: Io, lease: Io.File) bool {
     var buf: [256]u8 = undefined;
     const len = lease.readPositionalAll(io, &buf, 0) catch return false;
     if (len == 0) return true; // No child has started.
     if (len == buf.len or buf[len - 1] != '\n') return false;
+    // Older updaters recorded one group per child instead of one for the job.
     var groups = std.mem.splitScalar(u8, buf[0 .. len - 1], '\n');
     while (groups.next()) |line| {
+        if (line.len == 0) return false;
+        for (line) |c| if (!std.ascii.isDigit(c)) return false;
         const pgid = std.fmt.parseInt(std.posix.pid_t, line, 10) catch return false;
-        if (pgid <= 1) return false;
+        if (pgid <= 1) return false; // -1 is not a process-group target for kill.
         // Signal 0 only probes the process group. PID reuse or an inconclusive
         // probe keeps the stage rather than risking deletion of a live build.
         std.posix.kill(-pgid, @fromBackingInt(0)) catch |err| {
@@ -316,57 +337,35 @@ fn gitEnvironment(arena: Allocator, env: *const Env, ceiling: []const u8) !Env {
 }
 
 const StageRunner = struct {
-    lease: Io.File,
-    lease_path: []const u8,
+    can_remove_stage: bool = true,
 
-    fn git(self: StageRunner, arena: Allocator, io: Io, env: *const Env, cwd: []const u8, args: []const []const u8, failure: anyerror) ![]const u8 {
+    fn git(self: *StageRunner, arena: Allocator, io: Io, env: *const Env, cwd: []const u8, args: []const []const u8, failure: anyerror) ![]const u8 {
         const argv = try std.mem.concat(arena, []const u8, &.{ git_options, args });
         return self.command(arena, io, env, cwd, argv, failure);
     }
 
-    fn command(self: StageRunner, arena: Allocator, io: Io, env: ?*const Env, cwd: []const u8, argv: []const []const u8, failure: anyerror) ![]const u8 {
-        return self.capture(arena, io, env, cwd, argv, failure) catch |err| {
-            if (err != failure) stderr(arena, io, "Could not run {s}: {s}\n", .{ std.fs.path.basename(argv[0]), @errorName(err) });
-            return failure;
-        };
-    }
-
-    fn capture(self: StageRunner, arena: Allocator, io: Io, env: ?*const Env, cwd: []const u8, argv: []const []const u8, failure: anyerror) ![]const u8 {
-        // The launcher inherits the locked lease until it records its process
-        // group. This covers parent death during spawn, before a group is known.
-        // The group then covers descendants even if they close inherited FDs.
-        const launcher: []const []const u8 = &.{
-            "/bin/sh",      "-c",
-            \\printf '%s\n' "$$" >> "$1" || exit 1
-            \\shift
-            \\exec "$@" </dev/null
-            ,
-            "badger-stage", self.lease_path,
-        };
-        var child = try std.process.spawn(io, .{
-            .argv = try std.mem.concat(arena, []const u8, &.{ launcher, argv }),
+    fn command(self: *StageRunner, arena: Allocator, io: Io, env: ?*const Env, cwd: []const u8, argv: []const []const u8, failure: anyerror) ![]const u8 {
+        // Inherit Badger's process group for terminal signals and job control.
+        // On abnormal termination we cannot rule out surviving workers. Leave
+        // their stage for a later updater to reap once the group is gone.
+        self.can_remove_stage = false;
+        const result = std.process.run(arena, io, .{
+            .argv = argv,
             .cwd = .{ .path = cwd },
             .environ_map = env,
-            .pgid = 0,
-            .stdin = .{ .file = self.lease },
-            .stdout = .pipe,
-            .stderr = .pipe,
-        });
-        defer child.kill(io);
-        var buffer: Io.File.MultiReader.Buffer(2) = undefined;
-        var reader: Io.File.MultiReader = undefined;
-        reader.init(arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-        defer reader.deinit();
-        while (reader.fill(64, .none)) |_| {
-            for (0..2) |i| if (reader.reader(i).buffered().len > 256 * 1024) return error.StreamTooLong;
-        } else |err| if (err != error.EndOfStream) return err;
-        try reader.checkAnyError();
-        const term = try child.wait(io);
-        if (term != .exited or term.exited != 0) {
-            Io.File.stderr().writeStreamingAll(io, reader.reader(1).buffered()) catch {};
+            .stdout_limit = .limited(256 * 1024),
+            .stderr_limit = .limited(256 * 1024),
+        }) catch |err| {
+            stderr(arena, io, "Could not run {s}: {s}\n", .{ std.fs.path.basename(argv[0]), @errorName(err) });
+            return failure;
+        };
+        // The command exited normally and both output streams reached EOF.
+        self.can_remove_stage = result.term == .exited;
+        if (!self.can_remove_stage or result.term.exited != 0) {
+            Io.File.stderr().writeStreamingAll(io, result.stderr) catch {};
             return failure;
         }
-        return reader.toOwnedSlice(0);
+        return result.stdout;
     }
 };
 
@@ -396,6 +395,25 @@ pub fn reportError(arena: Allocator, io: Io, err: anyerror) void {
         else => @errorName(err),
     };
     stderr(arena, io, "Badger update: {s}\n", .{message});
+}
+
+test "stage lease requires valid records and absent process groups" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lease = try tmp.dir.createFile(io, stage_lease, .{ .read = true, .lock = .exclusive });
+    defer lease.close(io);
+    try std.testing.expect(stageIdle(io, lease));
+
+    const pgid = try processGroup();
+    var record: [32]u8 = undefined;
+    const active = try std.fmt.bufPrint(&record, "{d}\n", .{pgid});
+    for ([_][]const u8{ active, "1\n", "123", "\n", "0x100\n", "-2\n" }) |text| {
+        try lease.setLength(io, 0);
+        try lease.writePositionalAll(io, text, 0);
+        try std.testing.expect(!stageIdle(io, lease));
+    }
 }
 
 test "publish does not replace an unexpected destination" {

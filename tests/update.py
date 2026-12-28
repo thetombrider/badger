@@ -5,6 +5,7 @@ import fcntl
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BADGER = Path(sys.argv[1]).resolve(strict=True)
+INTERRUPTIONS_ONLY = sys.argv[2:] == ["--interruptions-only"]
 URL = "https://github.com/thetombrider/badger.git"
 GIT = shutil.which("git")
 ZIG = shutil.which("zig")
@@ -86,11 +88,15 @@ if os.environ.get('TEST_HOLD_BUILD'):
     stage = Path.cwd().parent
     control = Path(os.environ['TEST_HOLD_BUILD'])
     ready = control / 'building.tmp'
-    ready.write_text(str(os.getpid()) + '\\n' + str(stage))
+    ready.write_text(f'{{os.getpid()}}\\n{{os.getpgrp()}}\\n{{stage}}')
+    # Do not keep Badger's capture pipes open for the lifetime of the build.
+    os.close(1)
+    os.close(2)
     ready.rename(control / 'building')
     for _ in range(1500):
         if (control / 'release').exists():
             assert (stage / 'source').is_dir()
+            (control / 'released').touch()
             sys.exit(0)
         time.sleep(0.02)
     sys.exit(1)
@@ -128,6 +134,91 @@ os.execv({ZIG!r}, [{ZIG!r}, *sys.argv[1:]])
         )
         assert p.returncode == status and contains in p.stdout + p.stderr, p
         return p.stdout
+
+    def group_gone(pgid):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def wait_for_build_exit(pid, pgid):
+        if sys.platform == "linux":
+            wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid)
+        wait_for(lambda: group_gone(pgid))
+
+    def interrupt_build(args, name, sig):
+        control = tmp / name
+        control.mkdir()
+        with subprocess.Popen(
+            args, cwd=tmp,
+            env=env | {"TEST_HOLD_BUILD": str(control)}, start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as proc:
+            try:
+                wait_for((control / "building").exists)
+                pid, pgid, stage = (control / "building").read_text().splitlines()
+                pid, pgid, stage = int(pid), int(pgid), Path(stage)
+                if sig == signal.SIGINT:
+                    # Deliver the signal a terminal sends to its foreground job.
+                    os.killpg(proc.pid, sig)
+                    assert proc.wait(timeout=5) == -sig
+                    assert pgid == proc.pid, "Ctrl-C did not reach the build's process group"
+                    wait_for_build_exit(pid, pgid)
+                else:
+                    # A process-only SIGKILL cannot be forwarded. A retry must
+                    # leave the build's stage alone, even after the lock is free.
+                    proc.kill()
+                    assert proc.wait(timeout=5) == -sig
+                    call(*args, contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
+                    assert (stage / "source").is_dir()
+                    (control / "release").touch()
+                    wait_for_build_exit(pid, pgid)
+                    assert (control / "released").is_file()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                (control / "release").touch()
+        assert stage.is_dir()
+        return stage
+
+    def check_staging_cleanup(args):
+        cancelled = interrupt_build(args, "cancelled", signal.SIGINT)
+        stage = interrupt_build(args, "orphaned", signal.SIGKILL)
+        assert not cancelled.exists()
+
+        unrelated = installed.parent / ".update-not-a-stage"
+        unmarked = installed.parent / (".update-" + "a" * 32)
+        linked = installed.parent / (".update-" + "b" * 32)
+        linked_marker = installed.parent / (".update-" + "c" * 32)
+        file = installed.parent / (".update-" + "d" * 32)
+        locked_stage = installed.parent / (".update-" + "e" * 32)
+        for path in (unrelated, unmarked, linked_marker, locked_stage):
+            path.mkdir()
+        (unrelated / ".badger-stage").touch()
+        linked.symlink_to(unrelated, target_is_directory=True)
+        (linked_marker / ".badger-stage").symlink_to(unrelated / ".badger-stage")
+        file.touch()
+        (stage / "outside").symlink_to(unrelated, target_is_directory=True)
+        # An empty marker proves no spawn only if the lease can be locked.
+        with (locked_stage / ".badger-stage").open("wb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            call(*args, contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
+            assert (locked_stage / ".badger-stage").is_file()
+        call(*args, contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
+        assert not stage.exists() and not locked_stage.exists()
+        assert (unrelated / ".badger-stage").is_file()
+        assert unmarked.is_dir() and linked.is_symlink() and file.is_file()
+        assert (linked_marker / ".badger-stage").is_symlink()
+        preserved = {unrelated, unmarked, linked, linked_marker, file}
+        assert set(installed.parent.glob(".update-*")) == preserved
+        return preserved
+
+    if INTERRUPTIONS_ONLY:
+        check_staging_cleanup([str(BADGER), "update", "--install"])
+        assert not installed.exists()
+        print("Offline update interruption tests passed")
+        sys.exit(0)
 
     call(BADGER, "update", "--help", contains="badger update")
     call(BADGER, "update", contains="not a managed install", status=1)
@@ -168,55 +259,8 @@ os.execv({ZIG!r}, [{ZIG!r}, *sys.argv[1:]])
     call(installed, "update", contains="did not pass verification", status=1, TEST_BAD_ARTIFACT="1")
     assert installed.read_bytes() == before
     assert not list(installed.parent.glob(".update-*"))
-    # Kill the updater, not its build. A retry must leave the live stage alone.
-    with subprocess.Popen(
-        [str(installed), "update"], cwd=tmp, env=env | {"TEST_HOLD_BUILD": str(tmp)},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ) as proc:
-        try:
-            wait_for((tmp / "building").exists)
-            pid, stage = (tmp / "building").read_text().splitlines()
-            pid, stage = int(pid), Path(stage)
-            proc.kill()
-            proc.wait(timeout=5)
-            call(installed, "update", contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
-            assert (stage / "source").is_dir()
-            assert installed.read_bytes() == before
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            (tmp / "release").touch()
-
-    if sys.platform == "linux":
-        wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid)
-
-    def build_exited():
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
-            return True
-        return False
-
-    wait_for(build_exited)
-    unrelated = installed.parent / ".update-not-a-stage"
-    unmarked = installed.parent / (".update-" + "a" * 32)
-    linked = installed.parent / (".update-" + "b" * 32)
-    linked_marker = installed.parent / (".update-" + "c" * 32)
-    file = installed.parent / (".update-" + "d" * 32)
-    for path in (unrelated, unmarked, linked_marker):
-        path.mkdir()
-    (unrelated / ".badger-stage").touch()
-    linked.symlink_to(unrelated, target_is_directory=True)
-    (linked_marker / ".badger-stage").symlink_to(unrelated / ".badger-stage")
-    file.touch()
-    (stage / "outside").symlink_to(unrelated, target_is_directory=True)
-    call(installed, "update", contains="Could not fetch", status=1, TEST_FAIL_FETCH="1")
-    assert not stage.exists()
-    assert (unrelated / ".badger-stage").is_file()
-    assert unmarked.is_dir() and linked.is_symlink() and file.is_file()
-    assert (linked_marker / ".badger-stage").is_symlink()
-    preserved = {unrelated, unmarked, linked, linked_marker, file}
-    assert set(installed.parent.glob(".update-*")) == preserved
+    preserved = check_staging_cleanup([str(installed), "update"])
+    assert installed.read_bytes() == before
 
     # Start A on the old image. B replaces the executable before A takes the lock.
     with subprocess.Popen(

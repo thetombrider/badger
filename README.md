@@ -51,9 +51,14 @@ if `main` no longer contains the installed commit. The updater checks the new
 binary before it replaces the old one. A failed update leaves the old binary
 in place. Start a new Badger process to use the new binary.
 
-After an interruption, a later update removes staging directories once their
-update processes exit. Badger leaves unmarked directories from older versions
-alone because it cannot tell whether an older build still uses them.
+Press Ctrl-C to cancel an update in your terminal. Git and Zig share Badger's
+foreground job, so they receive Ctrl-C too.
+
+After an interruption, a later update cleans up a marked staging directory
+only if it can lock the directory's lease and confirm that no recorded process
+group remains. Other processes in the same group can delay cleanup. If cleanup
+stops after it removes the marker, Badger leaves the unmarked directory alone.
+Badger also leaves unmarked directories from older versions alone.
 
 Badger does not update a normal checkout build or a package-managed binary.
 For a checkout, pull or check out a trusted revision and run `zig build` again.
@@ -64,7 +69,8 @@ new checkout's `build.zig.zon`, then retry.
 To run the offline updater integration test on macOS or Linux, run `zig build`
 and then `python3 tests/update.py zig-out/bin/badger`. The test uses Git, Python
 3, a temporary home, and two local ReleaseFast builds. It does not contact
-GitHub or use your installed Badger.
+GitHub or use your installed Badger. Add `--interruptions-only` to test Ctrl-C,
+SIGKILL, and staging cleanup without running the ReleaseFast builds.
 
 ## Performance
 
