@@ -3,6 +3,16 @@ const Io = std.Io;
 const posix = std.posix;
 
 const shell_hook_timeout: Io.Duration = .fromSeconds(15);
+const interrupt_poll_ms = 20;
+const interrupt_reap_grace: Io.Duration = .fromMilliseconds(50);
+
+// SIGINT disposition is process-wide. Only one shell collector may own it.
+var shell_hook_lock: Io.Mutex = .init;
+var shell_hook_interrupted: std.atomic.Value(bool) = .init(false);
+
+fn onShellHookInterrupt(_: posix.SIG) callconv(.c) void {
+    shell_hook_interrupted.store(true, .monotonic);
+}
 
 pub const Event = enum {
     session_start,
@@ -307,6 +317,24 @@ fn collectShellHook(
     stdout_buf: *std.ArrayList(u8),
     timeout: Io.Duration,
 ) !bool {
+    try shell_hook_lock.lock(io);
+    defer shell_hook_lock.unlock(io);
+    shell_hook_interrupted.store(false, .monotonic);
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(.INT, null, &previous);
+    const catch_interrupt = previous.handler.handler != posix.SIG.IGN;
+    // Install before spawn so an interrupt during spawn cannot orphan the group.
+    if (catch_interrupt) posix.sigaction(.INT, &.{
+        .handler = .{ .handler = onShellHookInterrupt },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+    defer if (catch_interrupt) {
+        posix.sigaction(.INT, &previous, null);
+        // Honor the original disposition only after closing pipes and stopping the group.
+        if (shell_hook_interrupted.load(.monotonic)) posix.raise(.INT) catch {};
+    };
+
     const deadline = Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = timeout, .clock = .awake });
     const child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", command },
@@ -317,18 +345,10 @@ fn collectShellHook(
     });
     var stdin_pipe = child.stdin;
     var stdout_pipe = child.stdout;
+    const pid = child.id.?;
+    errdefer stopShellHook(io, pid);
     defer closeHookPipe(io, &stdin_pipe);
     defer closeHookPipe(io, &stdout_pipe);
-
-    const pid = child.id.?;
-    errdefer {
-        // Kill the group before reaping its leader. Descendants may still hold the pipes.
-        // SIGTERM alone can be ignored by a hook.
-        posix.kill(-pid, .KILL) catch {
-            posix.kill(pid, .KILL) catch {};
-        };
-        _ = waitHookExit(pid, 0) catch null;
-    }
 
     const stdin_fd = stdin_pipe.?.handle;
     const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
@@ -341,10 +361,12 @@ fn collectShellHook(
     var pending = stdin_json;
     var read_buf: [4096]u8 = undefined;
     while (true) {
+        if (shell_hook_interrupted.load(.monotonic)) return error.HookInterrupted;
         if (pending.len == 0) closeHookPipe(io, &stdin_pipe);
         const remaining = Io.Clock.Timestamp.now(io, .awake).durationTo(deadline).raw;
         if (remaining.nanoseconds <= 0) return error.HookTimedOut;
-        var poll_ms: i32 = @intCast(@min(@max(1, remaining.toMilliseconds()), std.math.maxInt(i32)));
+        // SIGINT may land on another thread, in which case poll won't return EINTR.
+        var poll_ms: i32 = @intCast(@min(@max(1, remaining.toMilliseconds()), interrupt_poll_ms));
 
         if (stdin_pipe == null and stdout_pipe == null) {
             // EOF does not imply exit. Keep the same deadline while waiting for the shell.
@@ -383,6 +405,38 @@ fn collectShellHook(
             }
         }
     }
+}
+
+fn stopShellHook(io: Io, pid: posix.pid_t) void {
+    // Signal the group while we still own the leader PID. SIGTERM can be ignored.
+    posix.kill(-pid, .KILL) catch {
+        posix.kill(pid, .KILL) catch {};
+    };
+
+    if (shell_hook_interrupted.load(.monotonic)) {
+        // Reap before re-raising SIGINT when possible. A child stuck in the kernel
+        // must not prevent Badger from honoring Ctrl-C.
+        const start = Io.Clock.Timestamp.now(io, .awake);
+        while (start.untilNow(io).raw.nanoseconds < interrupt_reap_grace.nanoseconds) {
+            if ((waitHookExit(pid, posix.W.NOHANG) catch return) != null) return;
+            Io.sleep(io, .fromMilliseconds(1), .awake) catch break;
+        }
+    }
+    if (reapHookAsync(pid)) |thread| thread.detach();
+}
+
+fn reapHookAsync(pid: posix.pid_t) ?std.Thread {
+    if ((waitHookExit(pid, posix.W.NOHANG) catch return null) != null) return null;
+    // SIGKILL does not wake uninterruptible I/O. Transfer sole ownership of the
+    // wait to a thread that needs neither the registry nor its allocator or Io.
+    return std.Thread.spawn(.{}, reapHook, .{pid}) catch |err| {
+        std.log.warn("could not start shell hook reaper: {s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+fn reapHook(pid: posix.pid_t) void {
+    _ = waitHookExit(pid, 0) catch {};
 }
 
 fn waitHookExit(pid: posix.pid_t, options: u32) !?bool {
@@ -519,6 +573,23 @@ test "HookRegistry times out promptly during stdin, stdout, and exit waits" {
         try std.testing.expectError(error.HookTimedOut, reg.runShellHook(case[0], case[1], .fromMilliseconds(100)));
         try std.testing.expect(start.untilNow(io).raw.toMilliseconds() < 2000);
     }
+}
+
+test "shell hook timeout reaps a slow-to-exit child off the calling thread" {
+    const io = std.testing.io;
+    // Leave this isolated child alive on purpose to model a hook that has been
+    // sent SIGKILL but cannot exit yet. It ends on its own even if the test fails.
+    const child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "3" } });
+    const pid = child.id.?;
+    const start = Io.Clock.Timestamp.now(io, .awake);
+    const reaper = reapHookAsync(pid);
+    const cleanup_ms = start.untilNow(io).raw.toMilliseconds();
+    var status: c_int = undefined;
+    if (reaper) |thread| thread.join() else _ = posix.system.waitpid(pid, &status, 0);
+
+    try std.testing.expect(cleanup_ms < 2000);
+    try std.testing.expect(reaper != null);
+    try std.testing.expectEqual(posix.E.CHILD, posix.errno(posix.system.waitpid(pid, &status, posix.W.NOHANG)));
 }
 
 test "HookRegistry shell action=ask propagates ask_requested to native pre_tool hook" {
