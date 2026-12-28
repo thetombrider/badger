@@ -1691,7 +1691,9 @@ fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     if (std.mem.eql(u8, head, "/reload")) {
         const home = if (cli.env) |e| e.get("HOME") else null;
-        cli.hub.plugin_mgr.reload(cli.hub.hook_reg, cli.hub.mcp_mgr, home) catch |err| {
+        var user_cfg = config.loadUserConfig(cli.gpa, cli.io, home);
+        defer user_cfg.deinit(cli.gpa);
+        cli.hub.plugin_mgr.reload(cli.hub.hook_reg, cli.hub.mcp_mgr, &user_cfg, home) catch |err| {
             cli.printStdout("  {s}Reload failed: {s}{s}\n\n", .{ md.FG_RED, @errorName(err), md.RESET });
             return true;
         };
