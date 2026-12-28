@@ -6,49 +6,81 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install Zig
+      - name: Validate tag
         shell: bash
         run: |
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             printf 'Release tags must have the form vX.Y.Z.\n' >&2
             exit 1
           fi
-          version=$(awk -F '"' '/^    \.minimum_zig_version = / { print $2 }' build.zig.zon)
-          test "$version" = 0.17.1 # Update the checksum when bumping Zig.
-          archive="zig-x86_64-linux-$version.tar.xz"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --output "$RUNNER_TEMP/$archive" "https://ziglang.org/download/$version/$archive"
-          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/$archive" | sha256sum --check
-          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/${archive%.tar.xz}" >> "$GITHUB_PATH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-zig
       - name: Run tests
         run: |
           zig build test
           python3 tests/install.py
-      - name: Build and verify release assets
+
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        asset:
+          - badger-linux-x86_64
+          - badger-linux-aarch64
+          - badger-macos-x86_64
+          - badger-macos-aarch64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-zig
+      - name: Build release asset
+        run: sh scripts/build-release.sh dist '${{ matrix.asset }}'
+      - name: Verify binary version
+        if: matrix.asset == 'badger-linux-x86_64'
         shell: bash
         run: |
-          sh scripts/build-release.sh dist
           version=$(dist/badger-linux-x86_64 --version)
           if [[ "$version" != "badger ${GITHUB_REF_NAME#v}" ]]; then
             printf 'Tag %s does not match binary version: %s\n' "$GITHUB_REF_NAME" "$version" >&2
             exit 1
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            dist/${{ matrix.asset }}
+            dist/${{ matrix.asset }}.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: badger-*
+          merge-multiple: true
+          path: dist
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum --check badger-*.sha256
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/badger-*
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes dist/badger-*
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

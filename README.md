@@ -112,7 +112,8 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The release workflow runs the tests and builds the four platform binaries. It uploads the binaries and their SHA-256 checksums to a draft release.
+The release workflow runs the tests and builds the four platform binaries in parallel.
+If every job passes, the workflow uploads the binaries and their SHA-256 checksums to a draft release.
 After all uploads succeed, the workflow publishes the release and marks it as latest. The installer then downloads that release.
 
 ## Performance

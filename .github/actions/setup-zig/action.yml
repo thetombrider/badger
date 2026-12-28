@@ -1,0 +1,16 @@
+name: Set up Zig
+description: Install the Zig version pinned for Badger release builds.
+runs:
+  using: composite
+  steps:
+    - name: Install Zig
+      shell: bash
+      run: |
+        version=$(awk -F '"' '/^    \.minimum_zig_version = / { print $2 }' build.zig.zon)
+        test "$version" = 0.17.1 # Update the checksum when bumping Zig.
+        archive="zig-x86_64-linux-$version.tar.xz"
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+          --output "$RUNNER_TEMP/$archive" "https://ziglang.org/download/$version/$archive"
+        echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/$archive" | sha256sum --check
+        tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/${archive%.tar.xz}" >> "$GITHUB_PATH"
