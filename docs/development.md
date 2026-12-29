@@ -22,6 +22,8 @@ python3 tests/update.py zig-out/bin/badger
 
 Add `--interruptions-only` to test cancellation and staging cleanup without running the ReleaseFast builds.
 
+See the [smoke matrix](smoke-matrix.md) for the single-agent and swarm test commands, results, and coverage gaps.
+
 ## Track `main` with a managed source install
 
 Use this option to build from `main` instead of installing a stable release binary. It needs Git and the Zig version in `build.zig.zon` on your `PATH`. The public repository does not require GitHub credentials.
