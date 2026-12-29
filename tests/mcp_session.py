@@ -208,6 +208,18 @@ def check(binary, root, base_url):
         terminal.command("/resume mcp-session-fixture", "Resumed session: mcp-session-fixture")
         assert_persistent_only(terminal, "/resume")
 
+        # Replace the config file with a directory so saving fails even as root.
+        global_config.unlink()
+        global_config.mkdir()
+        try:
+            terminal.command(f"/mcp add --global temporary {base_url}/mcp", "session-only (save failed)")
+            terminal.command("/mcp list", TEMP_TOOL)
+            terminal.command("/new", "New session:")
+            assert_persistent_only(terminal, "a failed config save followed by /new")
+        finally:
+            global_config.rmdir()
+            global_config.write_bytes(snapshot[1])
+
     with interactive(binary, root, base_url, "mcp-fresh-fixture") as terminal:
         assert_persistent_only(terminal, "a fresh process")
     assert [path.read_bytes() for path in configs] == snapshot, "Session switches changed config"

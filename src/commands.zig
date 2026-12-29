@@ -996,6 +996,7 @@ fn connectMcpServer(
             saved_label = p;
         } else |err| {
             cli.printStderr("  {s}Connected '{s}' but failed to save to {s}: {s}{s}\n", .{ md.FG_RED, name, p, @errorName(err), md.RESET });
+            if (cli.mcp_mgr.findServerByName(name)) |server| server.config.session_only = true;
             saved_label = "session-only (save failed)";
         }
     }
