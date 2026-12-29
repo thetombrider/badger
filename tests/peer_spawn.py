@@ -77,9 +77,22 @@ class MockModel(BaseHTTPRequestHandler):
                 return
             delta = {"content": SOLO_REPLY}
         elif last["role"] == "user" and last["content"] == RESUME_PROMPT:
-            history = [(msg["role"], msg.get("content")) for msg in request["messages"][:-1]]
-            if ("user", SOLO_PROMPT) not in history or ("assistant", SOLO_REPLY) not in history:
+            history = [msg for msg in request["messages"][:-1] if msg["role"] != "system"]
+            if [msg["role"] for msg in history] != ["user", "assistant", "tool", "assistant"]:
                 self.send_error(400, "Missing previous turn in resumed conversation")
+                return
+            user, assistant_call, result, assistant_reply = history
+            calls = assistant_call.get("tool_calls", [])
+            if not (
+                user.get("content") == SOLO_PROMPT
+                and len(calls) == 1
+                and calls[0]["id"] == result.get("tool_call_id") == "mock-read"
+                and calls[0]["function"]["name"] == "read_file"
+                and json.loads(calls[0]["function"]["arguments"]) == {"path": "fixture.txt"}
+                and FIXTURE_TEXT in result.get("content", "")
+                and assistant_reply.get("content") == SOLO_REPLY
+            ):
+                self.send_error(400, "Incorrect saved prompt, tool call, tool result, or reply")
                 return
             delta = {"content": RESUME_REPLY}
         else:
