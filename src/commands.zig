@@ -95,6 +95,7 @@ fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.
     end.deinit(cli.gpa);
     hub.setPeerStatus(agent.name, provider.model, .done);
     cli.launcher.shutdownChildren(hub);
+    cli.mcp_mgr.removeSessionOnlyServers();
     hub.deinit();
     next.owns_bus = true;
     hub.* = next;
@@ -934,8 +935,21 @@ fn connectMcpServer(
     auth_header: ?[]const u8,
     scope: McpScope,
 ) !void {
+    // A temporary add must not displace a connection that should outlive it.
+    if (scope == .session) {
+        if (cli.mcp_mgr.findServerByName(name)) |existing| {
+            if (!existing.config.session_only) {
+                cli.printStdout("  A persistent MCP server with that name is already connected. Choose a different name.\n\n", .{});
+                return;
+            }
+        }
+    }
     const srv_cfg: mcp.ServerConfig = blk: {
-        var cfg: mcp.ServerConfig = .{ .name = try cli.gpa.dupe(u8, name), .transport = transport };
+        var cfg: mcp.ServerConfig = .{
+            .name = try cli.gpa.dupe(u8, name),
+            .transport = transport,
+            .session_only = scope == .session,
+        };
         errdefer cfg.deinit(cli.gpa);
         if (transport == .http) {
             cfg.url = try cli.gpa.dupe(u8, target);
