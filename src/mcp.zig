@@ -12,6 +12,7 @@ pub const ServerConfig = struct {
     name: []u8,
     source: ?[]u8 = null,
     transport: ServerTransport,
+    session_only: bool = false,
     // stdio
     command: ?[]u8 = null,
     args: [][]u8 = &.{},
@@ -750,6 +751,14 @@ pub const McpManager = struct {
         const removed_srv = self.servers.orderedRemove(idx);
         removed_srv.deinit();
         self.gpa.destroy(removed_srv);
+    }
+
+    pub fn removeSessionOnlyServers(self: *McpManager) void {
+        var idx = self.servers.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.servers.items[idx].config.session_only) self.removeServerAt(idx);
+        }
     }
 
     pub fn removeServersBySource(self: *McpManager, source: []const u8) void {

@@ -4,11 +4,13 @@ Use Zig 0.17.1 to build and test Badger. See the [README](../README.md#build-fro
 
 ## Run the tests
 
-Run the Zig tests and the installer test from the repository root:
+Run the Zig tests, installer test, and MCP session test from the repository root:
 
 ```sh
 zig build test
 python3 tests/install.py
+zig build
+python3 tests/mcp_session.py zig-out/bin/badger
 ```
 
 On macOS or Linux, use the offline updater test to exercise managed source installs. It uses Git, a temporary home, and two local ReleaseFast builds. It does not contact GitHub or use your installed Badger.
