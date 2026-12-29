@@ -31,6 +31,11 @@ jobs:
           zig build test
           python3 tests/install.py
 
+      - name: Test HTTP MCP handshakes
+        run: |
+          zig build
+          python3 -B tests/mcp_http.py zig-out/bin/badger
+
   build:
     runs-on: ubuntu-24.04
     strategy:

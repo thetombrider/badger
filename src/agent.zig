@@ -377,12 +377,12 @@ pub const Agent = struct {
                     .is_error = true,
                 };
             };
-            if (mcp_result) |mcp_text| {
-                errdefer self.gpa.free(mcp_text);
+            if (mcp_result) |result| {
+                errdefer self.gpa.free(result.output);
                 break :blk .{
-                    .summary = try std.fmt.allocPrint(self.gpa, "{s} (mcp ok)", .{tc.name}),
-                    .output = mcp_text,
-                    .is_error = false,
+                    .summary = try std.fmt.allocPrint(self.gpa, "{s} (mcp {s})", .{ tc.name, if (result.is_error) "error" else "ok" }),
+                    .output = result.output,
+                    .is_error = result.is_error,
                 };
             }
             break :blk .{

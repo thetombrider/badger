@@ -3,7 +3,7 @@
 
 import argparse
 import errno
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -26,11 +26,16 @@ HANDSHAKE = ["initialize", "notifications/initialized", "tools/list"]
 
 class McpHttpTests(unittest.TestCase):
     def check_connection(self, *, failure=None, status=200, error=None, body=None,
-                         capabilities=CAPABILITIES, manual=False, sse=False,
-                         notify_status=202, expected_methods=HANDSHAKE, tool_error=None):
+                         capabilities=CAPABILITIES, manual=False, session=False, sse=False,
+                         notify_status=202, expected_methods=HANDSHAKE, tool_error=None,
+                         warning=None, redirect=False, challenge=False):
         methods = []
         auth_matches = []
         model_messages = []
+        list_started = threading.Event()
+        sse_finished = threading.Event()
+        sse_open_when_list_started = []
+        redirect_requests = []
 
         class Fixture(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -53,6 +58,10 @@ class McpHttpTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(reply)
 
+            def do_GET(self):
+                redirect_requests.append(self.headers.get('Authorization') is not None)
+                self.send_error(404)
+
             def do_POST(self):
                 rpc = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if self.path == '/v1/chat/completions' and tool_error:
@@ -60,10 +69,13 @@ class McpHttpTests(unittest.TestCase):
                     return
                 method = rpc["method"]
                 if self.path != "/mcp":
+                    redirect_requests.append(self.headers.get('Authorization') is not None)
                     self.send_error(404)
                     return
                 methods.append(method)
                 auth_matches.append(self.headers.get("Authorization") == (AUTH if manual else None))
+                if method.endswith('/list'):
+                    list_started.set()
                 result = {
                     "initialize": {"protocolVersion": "2025-03-26", "capabilities": capabilities,
                                    "serverInfo": {"name": "fixture", "version": "1"}},
@@ -94,11 +106,16 @@ class McpHttpTests(unittest.TestCase):
                                                        "result": {}}).encode() + b'\r\n\r\n'
                              + b'data: ' + reply.replace(b', "id"', b',\r\ndata: "id"', 1) + b'\r\n\r\n')
                 self.send_response(code)
-                if code != 204:
+                keep_stream_open = sse and method == 'initialize'
+                if code != 204 and not keep_stream_open:
                     self.send_header("Content-Length", str(len(reply)))
+                if session and method == 'initialize' and 200 <= code < 300:
+                    self.send_header('Mcp-Session-Id', 'fixture-session-only')
+                if redirect and method == failure:
+                    self.send_header('Location', '/redirect-target')
                 if reply:
                     self.send_header("Content-Type", mime)
-                if code == 401:
+                if code == 401 or (challenge and method == failure):
                     self.send_header("WWW-Authenticate", "Basic realm=\"fixture\"")
                     self.send_header("WWW-Authenticate", "Bearer resource_metadata=\"http://127.0.0.1/fixture-challenge\"")
                 self.end_headers()
@@ -107,8 +124,11 @@ class McpHttpTests(unittest.TestCase):
                         self.wfile.write(reply)
                     except (BrokenPipeError, ConnectionResetError):
                         pass  # Clients may close after reading an HTTP failure status.
+                if keep_stream_open:
+                    sse_open_when_list_started.append(list_started.wait(2))
+                    sse_finished.set()
 
-        with tempfile.TemporaryDirectory(prefix="badger-mcp-http-") as tmp, HTTPServer(("127.0.0.1", 0), Fixture) as server:
+        with tempfile.TemporaryDirectory(prefix="badger-mcp-http-") as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             root = Path(tmp)
             home, work = root / "home", root / "work"
             home.mkdir()
@@ -160,7 +180,10 @@ class McpHttpTests(unittest.TestCase):
                     os.write(fd, (value + '\r').encode())
                     expect(prompt)
                 os.write(fd, b'j\r')  # Project scope exercises persistence.
-                verdict = expect(re.compile(rb"(?:Failed to connect|Connected) MCP server 'fixture'[^\r\n]+"))
+                output = expect(re.compile(rb"(?s)\A.*?(?P<verdict>(?:Failed to connect|Connected) MCP server 'fixture'[^\r\n]+)"))
+                verdict = output.splitlines()[-1].strip()
+                if warning:
+                    self.assertIn(warning, output)
                 expect(FRAME_END)
                 os.write(fd, b'/mcp list\r')
                 listing = expect(re.compile(rb"(?:\(no MCP servers connected\)|MCP Servers \(1\):)"))
@@ -175,20 +198,28 @@ class McpHttpTests(unittest.TestCase):
                     self.assertEqual(listing, 'MCP Servers (1):')
                     self.assertEqual(json.loads(config.read_text())['mcp_servers'][0].get('authorization'),
                                      AUTH if manual else None)
-                    if 'resources' in capabilities:
+                    if 'resources' in capabilities and failure != 'resources/list':
                         expect('fixture://notes')
-                    if 'prompts' in capabilities:
+                    if 'prompts' in capabilities and failure != 'prompts/list':
                         expect('/mcp:fixture:summarize')
                 if tool_error:
                     expect(FRAME_END)
                     os.write(fd, b'Call the fixture tool.\r')
-                    expect('Fixture turn completed')
+                    full_turn = expect(re.compile(rb"(?s)\A.*?Fixture turn completed"))
+                    self.assertIn('mcp error', full_turn)
                     result = model_messages[1]
                     self.assertEqual(result['role'], 'tool')
                     self.assertEqual(result['tool_call_id'], 'mock-ping')
                     self.assertIn(f'MCP tool call failed: {tool_error}', result['content'])
+                    for secret in ('fixture-only', 'fixture-private-data', 'fixture-session-only'):
+                        self.assertNotIn(secret, result['content'])
+                        self.assertNotIn(secret, full_turn)
                 self.assertEqual(methods, expected_methods)
                 self.assertTrue(all(auth_matches))
+                self.assertEqual(redirect_requests, [])
+                if sse:
+                    self.assertTrue(sse_finished.wait(2))
+                    self.assertEqual(sse_open_when_list_started, [True])
             finally:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -221,12 +252,41 @@ class McpHttpTests(unittest.TestCase):
             ('initialize', {'result': {}}, 'InvalidMcpInitializeResult', 1),
             ('tools/list', {'result': {}}, 'InvalidMcpListResult', 3),
             ('tools/list', {'error': {'code': -32603, 'message': 'Unavailable'}}, 'McpRpcError', 3),
-            ('resources/list', {'result': {}}, 'InvalidMcpListResult', 4),
         ]:
             with self.subTest(method=method, body=body):
                 self.check_connection(failure=method, body=body, error=error,
                                       capabilities={'tools': {}, 'resources': {}},
                                       expected_methods=(HANDSHAKE + ['resources/list'])[:count])
+
+    def test_optional_list_failure_does_not_block_connection(self):
+        for method, status, body, reason in [
+            ('resources/list', 200, {'result': {}}, 'InvalidMcpListResult'),
+            ('resources/list', 403, None, 'McpHttpRequestFailed (HTTP 403)'),
+            ('prompts/list', 200, {'error': {'code': -32601, 'message': 'Method not found'}}, 'McpRpcError'),
+        ]:
+            with self.subTest(method=method, status=status):
+                self.check_connection(failure=method, status=status, body=body, warning=f'{method} unavailable: {reason}',
+                                      capabilities={'tools': {}, 'resources': {}, 'prompts': {}},
+                                      expected_methods=HANDSHAKE + ['resources/list', 'prompts/list'])
+
+    def test_optional_list_auth_challenge_still_blocks_connection(self):
+        for capability, status in [('resources', 401), ('prompts', 401), ('resources', 403)]:
+            method = f'{capability}/list'
+            with self.subTest(method=method, status=status):
+                self.check_connection(failure=method, status=status, challenge=True,
+                                      capabilities={'tools': {}, capability: {}},
+                                      error=f'McpAuthorizationRequired (HTTP {status})', expected_methods=HANDSHAKE + [method])
+
+    def test_authenticated_redirect_is_rejected(self):
+        for method, status, manual, session, count in [
+            ('initialize', 303, True, False, 1),
+            ('initialize', 307, True, False, 1),
+            ('tools/list', 303, False, True, 3),
+        ]:
+            with self.subTest(method=method, status=status, session=session):
+                self.check_connection(failure=method, status=status, redirect=True, manual=manual, session=session,
+                                      error=f'McpHttpRequestFailed (HTTP {status})',
+                                      expected_methods=HANDSHAKE[:count])
 
     def test_manual_auth_and_empty_tools(self):
         self.check_connection(manual=True)
@@ -244,11 +304,14 @@ class McpHttpTests(unittest.TestCase):
     def test_failed_tool_call_keeps_a_matching_result_in_history(self):
         for status, body, error in [
             (401, b'{"error":"unauthorized"}', 'McpAuthorizationRequired'),
-            (200, {'error': {'code': -32603, 'message': 'Unavailable'}}, 'McpRpcError'),
+            (200, {'error': {'code': -32603,
+                             'message': f'Unavailable for {AUTH}; token fixture-only; session fixture-session-only',
+                             'data': {'trace': 'fixture-private-data'}}},
+             'JSON-RPC -32603: Unavailable for [redacted]; token [redacted]; session [redacted]'),
         ]:
             with self.subTest(status=status):
                 self.check_connection(failure='tools/call', status=status, body=body, tool_error=error,
-                                      expected_methods=HANDSHAKE + ['tools/call'])
+                                      manual=True, session=True, expected_methods=HANDSHAKE + ['tools/call'])
 
 
 if __name__ == '__main__':

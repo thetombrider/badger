@@ -1885,7 +1885,7 @@ test "PluginManager routes MCP prompts to project manifests before global config
         \\    if mid is None:
         \\        continue
         \\    if method == "initialize":
-        \\        result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"prompts": {}}, "serverInfo": {"name": prefix, "version": "1"}}
+        \\        result = {"capabilities": {"prompts": {}}, "serverInfo": {"name": prefix}}
         \\    elif method == "prompts/list":
         \\        result = {"prompts": [{"name": "review"}]}
         \\    elif method == "prompts/get":
