@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Peer spawn and shared-room regression: python3 tests/peer_spawn.py ./zig-out/bin/badger"""
+"""Single-agent resume and peer spawn smoke: python3 tests/peer_spawn.py ./zig-out/bin/badger"""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +24,19 @@ PEER_TASK = "Return the fixed peer response."
 PEER_REPLY = "peer-complete"
 ASK_PROMPT = "Start the worktree peer."
 ASK_REPLY = "spawn-request-complete"
+SOLO_PROMPT = "Read the fixture file."
+SOLO_REPLY = "fixture-read-complete"
+RESUME_PROMPT = "Continue the previous turn."
+RESUME_REPLY = "fixture-history-restored"
+FIXTURE_TEXT = "badger-smoke-file-content"
 TIMEOUT = 10
+
+
+def tool_call(call_id, name, arguments):
+    return {"tool_calls": [{
+        "index": 0, "id": call_id, "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }]}
 
 
 class MockModel(BaseHTTPRequestHandler):
@@ -40,12 +52,9 @@ class MockModel(BaseHTTPRequestHandler):
 
         reason = "stop"
         if last["role"] == "user" and last["content"] == ASK_PROMPT:
-            delta = {"tool_calls": [{
-                "index": 0, "id": "mock-spawn", "type": "function",
-                "function": {"name": "spawn_agent", "arguments": json.dumps({
-                    "name": PEER, "task": PEER_TASK, "worktree": True,
-                })},
-            }]}
+            delta = tool_call("mock-spawn", "spawn_agent", {
+                "name": PEER, "task": PEER_TASK, "worktree": True,
+            })
             reason = "tool_calls"
         elif last["role"] == "tool" and last.get("tool_call_id") == "mock-spawn":
             # Finishing ask shuts down its children. Keep the parent turn open
@@ -59,6 +68,33 @@ class MockModel(BaseHTTPRequestHandler):
             # regressions. Do not record the credential itself.
             self.server.peer_requests.put((self.path, self.headers.get("api-key") == FAKE_KEY))
             delta = {"content": PEER_REPLY}
+        elif last["role"] == "user" and last["content"] == SOLO_PROMPT:
+            delta = tool_call("mock-read", "read_file", {"path": "fixture.txt"})
+            reason = "tool_calls"
+        elif last["role"] == "tool" and last.get("tool_call_id") == "mock-read":
+            if FIXTURE_TEXT not in last["content"]:
+                self.send_error(400, "Missing fixture file content in the tool result")
+                return
+            delta = {"content": SOLO_REPLY}
+        elif last["role"] == "user" and last["content"] == RESUME_PROMPT:
+            history = [msg for msg in request["messages"][:-1] if msg["role"] != "system"]
+            if [msg["role"] for msg in history] != ["user", "assistant", "tool", "assistant"]:
+                self.send_error(400, "Missing previous turn in resumed conversation")
+                return
+            user, assistant_call, result, assistant_reply = history
+            calls = assistant_call.get("tool_calls", [])
+            if not (
+                user.get("content") == SOLO_PROMPT
+                and len(calls) == 1
+                and calls[0]["id"] == result.get("tool_call_id") == "mock-read"
+                and calls[0]["function"]["name"] == "read_file"
+                and json.loads(calls[0]["function"]["arguments"]) == {"path": "fixture.txt"}
+                and FIXTURE_TEXT in result.get("content", "")
+                and assistant_reply.get("content") == SOLO_REPLY
+            ):
+                self.send_error(400, "Incorrect saved prompt, tool call, tool result, or reply")
+                return
+            delta = {"content": RESUME_REPLY}
         else:
             self.send_error(400, "Unexpected prompt or tool result")
             return
@@ -176,6 +212,29 @@ class PeerSpawnTests(unittest.TestCase):
                 self.assertFalse((self.repo / bus).parent.joinpath("room.jsonl").exists())
                 if "worktree" in peer:
                     self.assertFalse((Path(peer["worktree"]) / ".badger" / "sessions" / SESSION / "room.jsonl").exists())
+
+    def test_single_agent_reads_file_and_resumes(self):
+        self.env["AZURE_OPENAI_API_KEY"] = FAKE_KEY
+        (self.repo / "fixture.txt").write_text(FIXTURE_TEXT + "\n")
+        session = "solo-resume"
+        first = self.run_command(self.binary, "ask", SOLO_PROMPT, "--session", session,
+                                 "--stream-json", *self.provider)
+        events = list(map(json.loads, first.splitlines()))
+        self.assertEqual([event["type"] for event in events], ["tool", "delta", "done"], events)
+        tool, delta, done = events
+        self.assertEqual(tool["tool"], "read_file")
+        self.assertEqual(tool["agent"], "main")
+        self.assertFalse(tool["is_error"])
+        self.assertEqual(delta["text"], SOLO_REPLY)
+        self.assertEqual(done["response"], SOLO_REPLY)
+        self.assertEqual(done["session_id"], session)
+        sessions = json.loads(self.run_command(self.binary, "sessions", "--json"))
+        self.assertEqual([entry["id"] for entry in sessions], [session])
+
+        resumed = json.loads(self.run_command(self.binary, "ask", RESUME_PROMPT,
+                                              "--resume", session, "--json", *self.provider))
+        self.assertEqual(resumed["response"], RESUME_REPLY)
+        self.assertEqual(resumed["session_id"], session)
 
     def test_cli_spawn(self):
         # No env fallback: a CLI-supplied fake key must still reach the worker.

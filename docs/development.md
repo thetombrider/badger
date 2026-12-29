@@ -10,7 +10,7 @@ Run the Zig tests, installer test, and MCP session test from the repository root
 zig build test
 python3 tests/install.py
 zig build
-python3 tests/mcp_session.py zig-out/bin/badger
+python3 -B tests/mcp_session.py zig-out/bin/badger
 ```
 
 On macOS or Linux, use the offline updater test to exercise managed source installs. It uses Git, a temporary home, and two local ReleaseFast builds. It does not contact GitHub or use your installed Badger.
@@ -21,6 +21,8 @@ python3 tests/update.py zig-out/bin/badger
 ```
 
 Add `--interruptions-only` to test cancellation and staging cleanup without running the ReleaseFast builds.
+
+See the [smoke matrix](smoke-matrix.md) for the single-agent and swarm test commands, results, and coverage gaps.
 
 ## Track `main` with a managed source install
 
