@@ -367,7 +367,18 @@ pub const Agent = struct {
             if (try self.deps.plugins.tryCallTool(tc.name, tc.arguments, context)) |plugin_out| {
                 break :blk plugin_out;
             }
-            if (try self.deps.mcp.tryCallTool(tc.name, tc.arguments)) |mcp_text| {
+            const mcp_result = self.deps.mcp.tryCallTool(tc.name, tc.arguments) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const summary = try std.fmt.allocPrint(self.gpa, "{s} (mcp error)", .{tc.name});
+                errdefer self.gpa.free(summary);
+                break :blk .{
+                    .summary = summary,
+                    .output = try std.fmt.allocPrint(self.gpa, "MCP tool call failed: {s}", .{@errorName(err)}),
+                    .is_error = true,
+                };
+            };
+            if (mcp_result) |mcp_text| {
+                errdefer self.gpa.free(mcp_text);
                 break :blk .{
                     .summary = try std.fmt.allocPrint(self.gpa, "{s} (mcp ok)", .{tc.name}),
                     .output = mcp_text,

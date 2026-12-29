@@ -1882,8 +1882,10 @@ test "PluginManager routes MCP prompts to project manifests before global config
         \\    msg = json.loads(line)
         \\    mid = msg.get("id")
         \\    method = msg.get("method")
+        \\    if mid is None:
+        \\        continue
         \\    if method == "initialize":
-        \\        result = {"capabilities": {"prompts": {}}, "serverInfo": {"name": prefix}}
+        \\        result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"prompts": {}}, "serverInfo": {"name": prefix, "version": "1"}}
         \\    elif method == "prompts/list":
         \\        result = {"prompts": [{"name": "review"}]}
         \\    elif method == "prompts/get":
