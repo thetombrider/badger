@@ -22,6 +22,17 @@ python3 tests/update.py zig-out/bin/badger
 
 Add `--interruptions-only` to test cancellation and staging cleanup without running the ReleaseFast builds.
 
+### Test HTTP MCP connections
+
+Run the HTTP MCP test from the repository root on macOS or Linux. The test uses loopback servers and temporary config. It does not use real credentials.
+
+```sh
+zig build
+python3 -B tests/mcp_http.py zig-out/bin/badger
+```
+
+The release workflow also runs this test.
+
 ## Track `main` with a managed source install
 
 Use this option to build from `main` instead of installing a stable release binary. It needs Git and the Zig version in `build.zig.zon` on your `PATH`. The public repository does not require GitHub credentials.

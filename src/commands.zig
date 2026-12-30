@@ -974,8 +974,17 @@ fn connectMcpServer(
     };
 
     _ = cli.mcp_mgr.removeServerByName(name);
-    cli.mcp_mgr.addAndConnect(srv_cfg) catch |err| {
-        cli.printStdout("  {s}Failed to connect MCP server '{s}': {s}{s}\n\n", .{ md.FG_RED, name, @errorName(err), md.RESET });
+    var http_failure: ?mcp.HttpFailure = null;
+    defer if (http_failure) |*failure| failure.deinit(cli.gpa);
+    cli.mcp_mgr.addAndConnectWithHttpFailure(srv_cfg, &http_failure) catch |err| {
+        if (http_failure) |failure| {
+            const hint = if (err == error.McpAuthorizationRequired) ". Provide a valid Authorization header and retry" else "";
+            cli.printStdout("  {s}Failed to connect MCP server '{s}': {s} (HTTP {d}){s}{s}\n\n", .{
+                md.FG_RED, name, @errorName(err), @backingInt(failure.status), hint, md.RESET,
+            });
+        } else {
+            cli.printStdout("  {s}Failed to connect MCP server '{s}': {s}{s}\n\n", .{ md.FG_RED, name, @errorName(err), md.RESET });
+        }
         return;
     };
 

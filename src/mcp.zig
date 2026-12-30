@@ -90,6 +90,31 @@ pub const DiscoveredPrompt = struct {
     }
 };
 
+/// Owned HTTP failure metadata. Header values are for authorization discovery, not display.
+pub const HttpFailure = struct {
+    status: std.http.Status,
+    www_authenticate: std.ArrayList([]const u8) = .empty,
+
+    pub fn deinit(self: *HttpFailure, gpa: std.mem.Allocator) void {
+        for (self.www_authenticate.items) |value| gpa.free(value);
+        self.www_authenticate.deinit(gpa);
+    }
+};
+
+const RpcResult = std.json.Parsed(std.json.Value);
+const requested_protocol_version = "2025-03-26";
+const supported_protocol_versions = [_][]const u8{ requested_protocol_version, "2025-06-18", "2025-11-25", "2024-11-05" };
+pub const ToolResult = struct {
+    output: []u8,
+    is_error: bool = false,
+};
+
+const ServerCapabilities = struct {
+    tools: bool,
+    resources: bool,
+    prompts: bool,
+};
+
 pub const McpServer = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -97,6 +122,9 @@ pub const McpServer = struct {
     next_id: u64 = 1,
     child: ?std.process.Child = null,
     session_id: ?[]u8 = null,
+    protocol_version: ?[]const u8 = null,
+    // Set only during the connection handshake when a caller wants HTTP diagnostics.
+    connect_http_failure: ?*?HttpFailure = null,
     mutex: Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, config: ServerConfig) McpServer {
@@ -116,7 +144,7 @@ pub const McpServer = struct {
         self.config.deinit(self.gpa);
     }
 
-    pub fn connect(self: *McpServer) !void {
+    fn connect(self: *McpServer) !ServerCapabilities {
         if (self.config.transport == .stdio) {
             const cmd = self.config.command orelse return error.MissingMcpCommand;
             var argv = try self.gpa.alloc([]const u8, 1 + self.config.args.len);
@@ -132,27 +160,44 @@ pub const McpServer = struct {
             });
         }
 
-        // Send MCP initialize request
-        const init_params = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"badger\",\"version\":\"" ++ version ++ "\"}}";
+        const init_params = "{\"protocolVersion\":\"" ++ requested_protocol_version ++ "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"badger\",\"version\":\"" ++ version ++ "\"}}";
         const init_resp = try self.rpcRequest("initialize", init_params);
-        self.gpa.free(init_resp);
+        defer init_resp.deinit();
 
-        // Send notifications/initialized (best-effort)
-        self.rpcNotify("notifications/initialized", "{}") catch {};
+        const result = init_resp.value.object;
+        // Require HTTP negotiation metadata. Older local stdio integrations can omit it.
+        if (self.config.transport == .http) {
+            const negotiated = getObjStr(init_resp.value, "protocolVersion") orelse return error.InvalidMcpInitializeResult;
+            self.protocol_version = for (supported_protocol_versions) |supported| {
+                if (std.mem.eql(u8, negotiated, supported)) break supported;
+            } else return error.UnsupportedMcpProtocolVersion;
+            const server_info = result.get("serverInfo") orelse return error.InvalidMcpInitializeResult;
+            if (getObjStr(server_info, "name") == null or getObjStr(server_info, "version") == null)
+                return error.InvalidMcpInitializeResult;
+        }
+        const capabilities = result.get("capabilities") orelse return error.InvalidMcpInitializeResult;
+        if (capabilities != .object) return error.InvalidMcpInitializeResult;
+        const supported: ServerCapabilities = .{
+            .tools = try hasCapability(capabilities.object, "tools"),
+            .resources = try hasCapability(capabilities.object, "resources"),
+            .prompts = try hasCapability(capabilities.object, "prompts"),
+        };
+
+        try self.rpcNotify("notifications/initialized", "{}");
+        return supported;
+    }
+
+    fn hasCapability(capabilities: std.json.ObjectMap, name: []const u8) !bool {
+        const value = capabilities.get(name) orelse return false;
+        if (value != .object) return error.InvalidMcpInitializeResult;
+        return true;
     }
 
     pub fn listTools(self: *McpServer, server_index: usize, out: *std.ArrayList(DiscoveredTool)) !void {
-        const resp_json = try self.rpcRequest("tools/list", "{}");
-        defer self.gpa.free(resp_json);
-
-        var parsed = try std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{});
-        defer parsed.deinit();
-        if (parsed.value != .object) return;
-
-        const result_val = parsed.value.object.get("result") orelse return;
-        if (result_val != .object) return;
-        const tools_val = result_val.object.get("tools") orelse return;
-        if (tools_val != .array) return;
+        const response = try self.rpcRequest("tools/list", "{}");
+        defer response.deinit();
+        const tools_val = response.value.object.get("tools") orelse return error.InvalidMcpListResult;
+        if (tools_val != .array) return error.InvalidMcpListResult;
 
         for (tools_val.array.items) |item| {
             if (item != .object) continue;
@@ -191,7 +236,7 @@ pub const McpServer = struct {
         }
     }
 
-    pub fn callTool(self: *McpServer, remote_name: []const u8, arguments_json: []const u8) ![]u8 {
+    fn callTool(self: *McpServer, remote_name: []const u8, arguments_json: []const u8) !ToolResult {
         var aw: Io.Writer.Allocating = .init(self.gpa);
         defer aw.deinit();
         var jw: std.json.Stringify = .{ .writer = &aw.writer };
@@ -204,21 +249,14 @@ pub const McpServer = struct {
         jw.endWriteRaw();
         try jw.endObject();
 
-        const resp_json = try self.rpcRequest("tools/call", aw.written());
-        defer self.gpa.free(resp_json);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch {
-            return self.gpa.dupe(u8, resp_json);
-        };
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return self.gpa.dupe(u8, resp_json);
-
-        if (parsed.value.object.get("error")) |err_v| {
-            return std.json.Stringify.valueAlloc(self.gpa, err_v, .{});
+        const response = try self.rpcResponse("tools/call", aw.written());
+        defer response.deinit();
+        if (response.value.object.get("error")) |rpc_error| {
+            return .{ .output = try self.formatToolRpcError(rpc_error), .is_error = true };
         }
-
-        const result_v = parsed.value.object.get("result") orelse return self.gpa.dupe(u8, resp_json);
+        const result_v = response.value.object.get("result").?;
+        const error_flag = result_v.object.get("isError");
+        const is_error = if (error_flag) |flag| flag == .bool and flag.bool else false;
         if (result_v == .object) {
             if (result_v.object.get("content")) |content_v| {
                 if (content_v == .array) {
@@ -233,14 +271,47 @@ pub const McpServer = struct {
                             }
                         }
                     }
-                    if (out.items.len > 0) return out.toOwnedSlice(self.gpa);
+                    if (out.items.len > 0) return .{ .output = try out.toOwnedSlice(self.gpa), .is_error = is_error };
                 }
             }
         }
-        return std.json.Stringify.valueAlloc(self.gpa, result_v, .{});
+        return .{ .output = try std.json.Stringify.valueAlloc(self.gpa, result_v, .{}), .is_error = is_error };
+    }
+
+    fn formatToolRpcError(self: *McpServer, rpc_error: std.json.Value) ![]u8 {
+        const code = rpc_error.object.get("code").?.integer;
+        var message = try @import("output.zig").sanitizeTerminalText(self.gpa, getObjStr(rpc_error, "message").?);
+        defer self.gpa.free(message);
+
+        // Never forward error.data. Also redact known secrets if the server echoes them.
+        if (self.config.auth_header) |header| {
+            const auth = std.mem.trim(u8, header, " \t");
+            try self.redactToolMessage(&message, auth);
+            if (std.mem.indexOfAny(u8, auth, " \t")) |end| {
+                try self.redactToolMessage(&message, std.mem.trimStart(u8, auth[end..], " \t"));
+            }
+        }
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.session_id) |sid| try self.redactToolMessage(&message, sid);
+        }
+        return std.fmt.allocPrint(self.gpa, "MCP tool call failed: JSON-RPC {d}: {s}", .{ code, message });
+    }
+
+    fn redactToolMessage(self: *McpServer, message: *[]u8, secret: []const u8) !void {
+        if (secret.len == 0 or std.mem.indexOf(u8, message.*, secret) == null) return;
+        const redacted = try std.mem.replaceOwned(u8, self.gpa, message.*, secret, "[redacted]");
+        self.gpa.free(message.*);
+        message.* = redacted;
     }
 
     pub fn listResources(self: *McpServer, server_index: usize, out: *std.ArrayList(DiscoveredResource)) !void {
+        const initial_len = out.items.len;
+        errdefer while (out.items.len > initial_len) {
+            var resource = out.pop().?;
+            resource.deinit(self.gpa);
+        };
         var cursor: ?[]u8 = null;
         defer if (cursor) |c| self.gpa.free(c);
 
@@ -258,18 +329,11 @@ pub const McpServer = struct {
             } else try self.gpa.dupe(u8, "{}");
             defer self.gpa.free(params_json);
 
-            const resp_json = try self.rpcRequest("resources/list", params_json);
-            defer self.gpa.free(resp_json);
-
-            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch return;
-            defer parsed.deinit();
-
-            if (parsed.value != .object) return;
-            if (parsed.value.object.get("error") != null) return;
-            const result_v = parsed.value.object.get("result") orelse return;
-            if (result_v != .object) return;
-            const res_v = result_v.object.get("resources") orelse return;
-            if (res_v != .array) return;
+            const response = try self.rpcRequest("resources/list", params_json);
+            defer response.deinit();
+            const result_v = response.value;
+            const res_v = result_v.object.get("resources") orelse return error.InvalidMcpListResult;
+            if (res_v != .array) return error.InvalidMcpListResult;
 
             for (res_v.array.items) |r| {
                 if (r != .object) continue;
@@ -323,19 +387,9 @@ pub const McpServer = struct {
         try jw.write(uri);
         try jw.endObject();
 
-        const resp_json = try self.rpcRequest("resources/read", aw.written());
-        defer self.gpa.free(resp_json);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch {
-            return self.gpa.dupe(u8, resp_json);
-        };
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return error.McpRequestFailed;
-        if (parsed.value.object.get("error") != null) {
-            return error.McpRequestFailed;
-        }
-        const result_v = parsed.value.object.get("result") orelse return error.McpRequestFailed;
+        const response = try self.rpcRequest("resources/read", aw.written());
+        defer response.deinit();
+        const result_v = response.value;
         if (result_v == .object) {
             if (result_v.object.get("contents")) |contents_v| {
                 if (contents_v == .array) {
@@ -371,6 +425,11 @@ pub const McpServer = struct {
     }
 
     pub fn listPrompts(self: *McpServer, server_index: usize, out: *std.ArrayList(DiscoveredPrompt)) !void {
+        const initial_len = out.items.len;
+        errdefer while (out.items.len > initial_len) {
+            var prompt = out.pop().?;
+            prompt.deinit(self.gpa);
+        };
         var cursor: ?[]u8 = null;
         defer if (cursor) |c| self.gpa.free(c);
 
@@ -388,18 +447,11 @@ pub const McpServer = struct {
             } else try self.gpa.dupe(u8, "{}");
             defer self.gpa.free(params_json);
 
-            const resp_json = try self.rpcRequest("prompts/list", params_json);
-            defer self.gpa.free(resp_json);
-
-            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch return;
-            defer parsed.deinit();
-
-            if (parsed.value != .object) return;
-            if (parsed.value.object.get("error") != null) return;
-            const result_v = parsed.value.object.get("result") orelse return;
-            if (result_v != .object) return;
-            const prompts_v = result_v.object.get("prompts") orelse return;
-            if (prompts_v != .array) return;
+            const response = try self.rpcRequest("prompts/list", params_json);
+            defer response.deinit();
+            const result_v = response.value;
+            const prompts_v = result_v.object.get("prompts") orelse return error.InvalidMcpListResult;
+            if (prompts_v != .array) return error.InvalidMcpListResult;
 
             for (prompts_v.array.items) |p| {
                 if (p != .object) continue;
@@ -440,6 +492,10 @@ pub const McpServer = struct {
                 const pdesc = try self.gpa.dupe(u8, desc_str);
                 errdefer self.gpa.free(pdesc);
                 const owned_args = try arg_list.toOwnedSlice(self.gpa);
+                errdefer {
+                    for (owned_args) |*arg| arg.deinit(self.gpa);
+                    self.gpa.free(owned_args);
+                }
 
                 try out.append(self.gpa, .{
                     .server_index = server_index,
@@ -479,19 +535,9 @@ pub const McpServer = struct {
         }
         try jw.endObject();
 
-        const resp_json = try self.rpcRequest("prompts/get", aw.written());
-        defer self.gpa.free(resp_json);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_json, .{}) catch {
-            return self.gpa.dupe(u8, resp_json);
-        };
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return error.McpRequestFailed;
-        if (parsed.value.object.get("error") != null) {
-            return error.McpRequestFailed;
-        }
-        const result_v = parsed.value.object.get("result") orelse return error.McpRequestFailed;
+        const response = try self.rpcRequest("prompts/get", aw.written());
+        defer response.deinit();
+        const result_v = response.value;
         if (result_v == .object) {
             if (result_v.object.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
@@ -545,14 +591,18 @@ pub const McpServer = struct {
                 const stdin_f = c.stdin orelse return error.McpNotConnected;
                 try stdin_f.writeStreamingAll(self.io, body);
             },
-            .http => {
-                const resp = self.sendHttpJsonRpc(body) catch return;
-                self.gpa.free(resp);
-            },
+            .http => _ = try self.sendHttpJsonRpc(body, null),
         }
     }
 
-    fn rpcRequest(self: *McpServer, method: []const u8, params_raw: []const u8) ![]u8 {
+    fn rpcRequest(self: *McpServer, method: []const u8, params_raw: []const u8) !RpcResult {
+        var response = try self.rpcResponse(method, params_raw);
+        errdefer response.deinit();
+        response.value = response.value.object.get("result") orelse return error.McpRpcError;
+        return response;
+    }
+
+    fn rpcResponse(self: *McpServer, method: []const u8, params_raw: []const u8) !RpcResult {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -566,13 +616,30 @@ pub const McpServer = struct {
         );
         defer self.gpa.free(body);
 
-        return switch (self.config.transport) {
-            .stdio => self.sendStdioJsonRpc(body, id),
-            .http => self.sendHttpJsonRpc(body),
+        const response = switch (self.config.transport) {
+            .stdio => try self.sendStdioJsonRpc(body, id),
+            .http => (try self.sendHttpJsonRpc(body, id)).?,
         };
+        errdefer response.deinit();
+
+        if (!std.mem.eql(u8, getObjStr(response.value, "jsonrpc") orelse "", "2.0"))
+            return error.InvalidMcpRpcResponse;
+        const result = response.value.object.get("result");
+        if (response.value.object.get("error")) |rpc_error| {
+            if (result != null or rpc_error != .object) return error.InvalidMcpRpcResponse;
+            const code = rpc_error.object.get("code") orelse return error.InvalidMcpRpcResponse;
+            if (code != .integer or getObjStr(rpc_error, "message") == null) return error.InvalidMcpRpcResponse;
+        } else if (result == null or result.? != .object) return error.InvalidMcpRpcResponse;
+        return response;
     }
 
-    fn sendStdioJsonRpc(self: *McpServer, body: []const u8, expected_id: u64) ![]u8 {
+    fn matchesRpcResponse(value: std.json.Value, expected_id: u64) bool {
+        if (value != .object or value.object.contains("method")) return false;
+        const id = value.object.get("id") orelse return false;
+        return id == .integer and id.integer >= 0 and @as(u64, @intCast(id.integer)) == expected_id;
+    }
+
+    fn sendStdioJsonRpc(self: *McpServer, body: []const u8, expected_id: u64) !RpcResult {
         const c = self.child orelse return error.McpNotConnected;
         const stdin_f = c.stdin orelse return error.McpNotConnected;
         const stdout_f = c.stdout orelse return error.McpNotConnected;
@@ -598,21 +665,55 @@ pub const McpServer = struct {
             }
             if (line.items.len == 0) continue;
 
-            // Check if this JSON-RPC response matches expected_id (skip server notifications)
-            var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, line.items, .{}) catch continue;
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                if (parsed.value.object.get("id")) |id_v| {
-                    if (id_v == .integer and id_v.integer == @as(i64, @intCast(expected_id))) {
-                        return line.toOwnedSlice(self.gpa);
-                    }
-                }
-            }
+            const parsed = self.parseRpc(line.items) catch |err| switch (err) {
+                error.InvalidMcpRpcResponse => continue,
+                else => return err,
+            };
+            if (matchesRpcResponse(parsed.value, expected_id)) return parsed;
+            parsed.deinit();
         }
         return error.McpTimeout;
     }
 
-    fn sendHttpJsonRpc(self: *McpServer, body: []const u8) ![]u8 {
+    fn parseRpc(self: *McpServer, data: []const u8) !RpcResult {
+        return std.json.parseFromSlice(std.json.Value, self.gpa, data, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMcpRpcResponse,
+        };
+    }
+
+    fn readSseResponse(self: *McpServer, reader: *Io.Reader, expected_id: u64) !RpcResult {
+        var line_buf: Io.Writer.Allocating = .init(self.gpa);
+        defer line_buf.deinit();
+        var event: Io.Writer.Allocating = .init(self.gpa);
+        defer event.deinit();
+
+        while (true) {
+            line_buf.clearRetainingCapacity();
+            _ = reader.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
+                error.EndOfStream => return error.InvalidMcpRpcResponse,
+                else => return err,
+            };
+            reader.toss(1);
+            const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
+            if (line.len == 0) {
+                if (event.written().len == 0) continue;
+                defer event.clearRetainingCapacity();
+                const parsed = self.parseRpc(event.written()) catch |err| switch (err) {
+                    error.InvalidMcpRpcResponse => continue,
+                    else => return err,
+                };
+                if (matchesRpcResponse(parsed.value, expected_id)) return parsed;
+                parsed.deinit();
+            } else if (std.mem.startsWith(u8, line, "data:")) {
+                const data = line["data:".len..];
+                try event.writer.writeAll(if (std.mem.startsWith(u8, data, " ")) data[1..] else data);
+                try event.writer.writeByte('\n');
+            }
+        }
+    }
+
+    fn sendHttpJsonRpc(self: *McpServer, body: []const u8, expected_id: ?u64) !?RpcResult {
         const url = self.config.url orelse return error.MissingMcpUrl;
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
         defer client.deinit();
@@ -628,13 +729,26 @@ pub const McpServer = struct {
         if (self.session_id) |sid| {
             try headers.append(self.gpa, .{ .name = "mcp-session-id", .value = sid });
         }
+        if (self.protocol_version) |protocol_version| {
+            try headers.append(self.gpa, .{ .name = "mcp-protocol-version", .value = protocol_version });
+        }
 
+        const has_credentials = self.config.auth_header != null or
+            self.session_id != null or
+            uri.user != null or
+            uri.password != null;
         var req = try client.request(.POST, uri, .{
             .headers = .{
+                .authorization = if (self.config.auth_header != null) .omit else .default,
                 .content_type = .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
             },
             .extra_headers = headers.items,
+            // Return redirects as status errors instead of replaying credentials at another URL.
+            .redirect_behavior = if (has_credentials)
+                .unhandled
+            else
+                .init(3),
             .keep_alive = false,
         });
         defer req.deinit();
@@ -648,40 +762,58 @@ pub const McpServer = struct {
         var redirect_buf: [4096]u8 = undefined;
         var response = try req.receiveHead(&redirect_buf);
 
-        // Capture Mcp-Session-Id & content-type BEFORE calling readerDecompressing
-        const is_sse = if (response.head.content_type) |ct|
-            std.mem.indexOf(u8, ct, "text/event-stream") != null
-        else
-            false;
+        const status = response.head.status;
+        if (status.class() != .success) {
+            // Start (but do not drain) the body so request teardown closes the connection.
+            defer _ = response.reader(&.{});
+            var failure: HttpFailure = .{ .status = status };
+            errdefer failure.deinit(self.gpa);
+            var challenged = status == .unauthorized;
+            var it = response.head.iterateHeaders();
+            while (it.next()) |header| {
+                if (!std.ascii.eqlIgnoreCase(header.name, "www-authenticate")) continue;
+                challenged = true;
+                if (self.connect_http_failure != null) {
+                    const value = try self.gpa.dupe(u8, header.value);
+                    errdefer self.gpa.free(value);
+                    try failure.www_authenticate.append(self.gpa, value);
+                }
+            }
+            if (self.connect_http_failure) |out| {
+                if (out.*) |*prev| prev.deinit(self.gpa);
+                out.* = failure;
+                failure.www_authenticate = .empty;
+            }
+            if (challenged) return error.McpAuthorizationRequired;
+            return error.McpHttpRequestFailed;
+        }
+
+        // Response header slices are invalidated when the body reader is created.
+        const content_type = response.head.content_type orelse "";
+        const media_type = content_type[0 .. std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len];
+        const is_sse = std.ascii.eqlIgnoreCase(std.mem.trim(u8, media_type, " \t"), "text/event-stream");
         var it = response.head.iterateHeaders();
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
+                const sid = try self.gpa.dupe(u8, h.value);
                 if (self.session_id) |old| self.gpa.free(old);
-                self.session_id = try self.gpa.dupe(u8, h.value);
+                self.session_id = sid;
             }
         }
 
         var transfer_buf: [4096]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        const reader = response.readerDecompressing(&transfer_buf, &decompress, &.{});
+        const reader = response.reader(&transfer_buf);
+        // A successful notification need not have a body (normally HTTP 202).
+        const id = expected_id orelse return null;
+        if (status == .no_content) return error.InvalidMcpRpcResponse;
+        if (is_sse) return try self.readSseResponse(reader, id);
 
-        var aw: Io.Writer.Allocating = .init(self.gpa);
-        defer aw.deinit();
-        _ = reader.streamRemaining(&aw.writer) catch {};
-
-        const raw = aw.written();
-        // If server responded with text/event-stream, extract the first `data:` payload
-        if (is_sse) {
-            var lines = std.mem.splitScalar(u8, raw, '\n');
-            while (lines.next()) |l| {
-                const trimmed = std.mem.trim(u8, l, " \t\r");
-                if (std.mem.startsWith(u8, trimmed, "data:")) {
-                    const data = std.mem.trim(u8, trimmed["data:".len..], " \t");
-                    if (data.len > 0) return self.gpa.dupe(u8, data);
-                }
-            }
-        }
-        return aw.toOwnedSlice();
+        const raw = try reader.allocRemaining(self.gpa, .unlimited);
+        defer self.gpa.free(raw);
+        const parsed = try self.parseRpc(raw);
+        errdefer parsed.deinit();
+        if (!matchesRpcResponse(parsed.value, id)) return error.InvalidMcpRpcResponse;
+        return parsed;
     }
 };
 
@@ -797,6 +929,13 @@ pub const McpManager = struct {
 
     /// Takes ownership of config, including on connection failure.
     pub fn addAndConnect(self: *McpManager, config: ServerConfig) !void {
+        return self.addAndConnectWithHttpFailure(config, null);
+    }
+
+    /// Like addAndConnect. If supplied, http_failure must point to null on entry.
+    /// The caller owns any HTTP failure metadata set before returning an error.
+    pub fn addAndConnectWithHttpFailure(self: *McpManager, config: ServerConfig, http_failure: ?*?HttpFailure) !void {
+        if (http_failure) |out| std.debug.assert(out.* == null);
         const srv = self.gpa.create(McpServer) catch |err| {
             var owned = config;
             owned.deinit(self.gpa);
@@ -807,7 +946,9 @@ pub const McpManager = struct {
             srv.deinit();
             self.gpa.destroy(srv);
         }
-        try srv.connect();
+        srv.connect_http_failure = http_failure;
+        defer srv.connect_http_failure = null;
+        const capabilities = try srv.connect();
         const idx = self.servers.items.len;
         const prev_tools_len = self.tools.items.len;
         const prev_res_len = self.resources.items.len;
@@ -828,9 +969,27 @@ pub const McpManager = struct {
                 rem.deinit(self.gpa);
             }
         }
-        try srv.listTools(idx, &self.tools);
-        srv.listResources(idx, &self.resources) catch {};
-        srv.listPrompts(idx, &self.prompts) catch {};
+        if (capabilities.tools) try srv.listTools(idx, &self.tools);
+        if (capabilities.resources) srv.listResources(idx, &self.resources) catch |err|
+            try self.warnOptionalDiscoveryFailure("resources/list", err, http_failure);
+        if (capabilities.prompts) srv.listPrompts(idx, &self.prompts) catch |err|
+            try self.warnOptionalDiscoveryFailure("prompts/list", err, http_failure);
+    }
+
+    fn warnOptionalDiscoveryFailure(self: *McpManager, method: []const u8, err: anyerror, http_failure: ?*?HttpFailure) !void {
+        switch (err) {
+            error.OutOfMemory, error.Canceled, error.McpAuthorizationRequired => return err,
+            else => {},
+        }
+        if (http_failure) |out| {
+            if (out.*) |*details| {
+                std.debug.print("[mcp] {s} unavailable: {s} (HTTP {d})\n", .{ method, @errorName(err), @backingInt(details.status) });
+                details.deinit(self.gpa);
+                out.* = null;
+                return;
+            }
+        }
+        std.debug.print("[mcp] {s} unavailable: {s}\n", .{ method, @errorName(err) });
     }
 
     pub fn appendToolDefs(self: *const McpManager, out: *std.ArrayList(types.ToolDef)) !void {
@@ -846,9 +1005,9 @@ pub const McpManager = struct {
         }
     }
 
-    pub fn tryCallTool(self: *McpManager, exposed_name: []const u8, arguments_json: []const u8) !?[]u8 {
+    pub fn tryCallTool(self: *McpManager, exposed_name: []const u8, arguments_json: []const u8) !?ToolResult {
         if (try self.tryCallMetaTool(exposed_name, arguments_json)) |meta_out| {
-            return meta_out;
+            return .{ .output = meta_out };
         }
         for (self.tools.items) |t| {
             if (std.mem.eql(u8, t.exposed_name, exposed_name)) {
@@ -1023,6 +1182,54 @@ const MCP_META_TOOL_DEFS = [_]types.ToolDef{
     },
 };
 
+test "failed HTTP connection returns owned authentication challenges" {
+    const Fixture = struct {
+        fn serve(listener: *Io.net.Server, io: Io) !void {
+            const stream = try listener.accept(io);
+            defer stream.close(io);
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var input = stream.reader(io, &read_buf);
+            var output = stream.writer(io, &write_buf);
+            var http = std.http.Server.init(&input.interface, &output.interface);
+            var request = try http.receiveHead();
+            try request.respond("", .{
+                .status = .unauthorized,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "WWW-Authenticate", .value = "Basic realm=\"fixture\"" },
+                    .{ .name = "www-authenticate", .value = "Bearer resource_metadata=\"http://127.0.0.1/metadata\"" },
+                },
+            });
+        }
+    };
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try bind.listen(io, .{});
+    defer listener.deinit(io);
+    var fixture = try io.concurrent(Fixture.serve, .{ &listener, io });
+    defer fixture.cancel(io) catch {};
+
+    var manager = McpManager.init(gpa, io);
+    defer manager.deinit();
+    var failure: ?HttpFailure = null;
+    defer if (failure) |*details| details.deinit(gpa);
+    try std.testing.expectError(error.McpAuthorizationRequired, manager.addAndConnectWithHttpFailure(.{
+        .name = try gpa.dupe(u8, "fixture"),
+        .transport = .http,
+        .url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/mcp", .{listener.socket.address.getPort()}),
+    }, &failure));
+    try fixture.await(io);
+
+    try std.testing.expectEqual(@as(usize, 0), manager.servers.items.len);
+    const details = failure orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(std.http.Status.unauthorized, details.status);
+    try std.testing.expectEqual(@as(usize, 2), details.www_authenticate.items.len);
+    try std.testing.expectEqualStrings("Basic realm=\"fixture\"", details.www_authenticate.items[0]);
+    try std.testing.expectEqualStrings("Bearer resource_metadata=\"http://127.0.0.1/metadata\"", details.www_authenticate.items[1]);
+}
+
 test "McpManager end-to-end stdio tools, resources, and prompts" {
     const gpa = std.testing.allocator;
     var threaded: Io.Threaded = .init(gpa, .{});
@@ -1085,25 +1292,27 @@ test "McpManager end-to-end stdio tools, resources, and prompts" {
     try std.testing.expectEqual(@as(usize, 1), mm.prompts.items.len);
 
     // Tool call
-    const pong = (try mm.tryCallTool("mcp__demo__ping", "{}")).?;
+    const tool_result = (try mm.tryCallTool("mcp__demo__ping", "{}")).?;
+    const pong = tool_result.output;
+    try std.testing.expect(!tool_result.is_error);
     defer gpa.free(pong);
     try std.testing.expectEqualStrings("pong", pong);
 
     // Meta tools: list & read resources
-    const res_list = (try mm.tryCallTool("mcp_list_resources", "{}")).?;
+    const res_list = (try mm.tryCallTool("mcp_list_resources", "{}")).?.output;
     defer gpa.free(res_list);
     try std.testing.expect(std.mem.indexOf(u8, res_list, "demo://notes/welcome") != null);
 
-    const res_body = (try mm.tryCallTool("mcp_read_resource", "{\"server\":\"demo\",\"uri\":\"demo://notes/welcome\"}")).?;
+    const res_body = (try mm.tryCallTool("mcp_read_resource", "{\"server\":\"demo\",\"uri\":\"demo://notes/welcome\"}")).?.output;
     defer gpa.free(res_body);
     try std.testing.expectEqualStrings("Hello from demo://notes/welcome", res_body);
 
     // Meta tools: list & get prompts
-    const pr_list = (try mm.tryCallTool("mcp_list_prompts", "{}")).?;
+    const pr_list = (try mm.tryCallTool("mcp_list_prompts", "{}")).?.output;
     defer gpa.free(pr_list);
     try std.testing.expect(std.mem.indexOf(u8, pr_list, "/mcp:demo:summarize") != null);
 
-    const pr_body = (try mm.tryCallTool("mcp_get_prompt", "{\"server\":\"demo\",\"name\":\"summarize\",\"arguments\":{\"topic\":\"zig\"}}")).?;
+    const pr_body = (try mm.tryCallTool("mcp_get_prompt", "{\"server\":\"demo\",\"name\":\"summarize\",\"arguments\":{\"topic\":\"zig\"}}")).?.output;
     defer gpa.free(pr_body);
     try std.testing.expectEqualStrings("Please summarize: zig", pr_body);
 
