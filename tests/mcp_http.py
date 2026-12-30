@@ -28,7 +28,7 @@ class McpHttpTests(unittest.TestCase):
     def check_connection(self, *, failure=None, status=200, error=None, body=None,
                          capabilities=CAPABILITIES, manual=False, session=False, sse=False,
                          notify_status=202, expected_methods=HANDSHAKE, tool_error=None,
-                         warning=None, redirect=False, challenge=False):
+                         warning=None, redirect=False, challenge=False, basic_only=False):
         methods = []
         auth_matches = []
         model_messages = []
@@ -59,6 +59,9 @@ class McpHttpTests(unittest.TestCase):
                 self.wfile.write(reply)
 
             def do_GET(self):
+                if self.path == '/fixture-challenge' or (basic_only and self.path.startswith('/.well-known/oauth-protected-resource')):
+                    self.send_error(404)
+                    return
                 redirect_requests.append(self.headers.get('Authorization') is not None)
                 self.send_error(404)
 
@@ -117,7 +120,8 @@ class McpHttpTests(unittest.TestCase):
                     self.send_header("Content-Type", mime)
                 if code == 401 or (challenge and method == failure):
                     self.send_header("WWW-Authenticate", "Basic realm=\"fixture\"")
-                    self.send_header("WWW-Authenticate", "Bearer resource_metadata=\"http://127.0.0.1/fixture-challenge\"")
+                    if not basic_only:
+                        self.send_header("WWW-Authenticate", f'Bearer resource_metadata="{base}/fixture-challenge"')
                 self.end_headers()
                 if reply:
                     try:
@@ -193,6 +197,10 @@ class McpHttpTests(unittest.TestCase):
                     self.assertNotIn('fixture-challenge', verdict)
                     self.assertEqual(listing, '(no MCP servers connected)')
                     self.assertFalse(config.exists())
+                    if basic_only:
+                        self.assertNotIn('Opening your browser', output)
+                        self.assertIn('provide a valid Authorization header', verdict)
+                        self.assertFalse((home / '.badger/mcp-credentials').exists())
                 else:
                     self.assertTrue(verdict.startswith('Connected MCP server'), verdict)
                     self.assertEqual(listing, 'MCP Servers (1):')
@@ -235,6 +243,10 @@ class McpHttpTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.check_connection(failure="initialize", status=401, body=body,
                                       error="McpAuthorizationRequired (HTTP 401)", expected_methods=HANDSHAKE[:1])
+
+    def test_non_oauth_401_offers_manual_auth_without_browser(self):
+        self.check_connection(failure='initialize', status=401, basic_only=True,
+                              error='McpOAuthMetadataUnavailable', expected_methods=HANDSHAKE[:1])
 
     def test_http_failure_does_not_connect_or_save(self):
         for method, status, count in [("initialize", 403, 1), ("initialize", 500, 1),

@@ -58,7 +58,7 @@ pub const PeerProfileConfig = struct {
 
 pub const McpServerConfig = struct {
     pub const Transport = union(enum) {
-        http: struct { url: []u8, authorization: ?[]u8 },
+        http: struct { url: []u8, authorization: ?[]u8, oauth: ?ConfigLayer = null },
         stdio: struct { command: []u8, args: []([]u8) },
     };
 
@@ -311,6 +311,7 @@ fn mergeConfigObject(
         const transport: McpServerConfig.Transport = if (stringField(item.object, "url")) |url| .{ .http = .{
             .url = try gpa.dupe(u8, url),
             .authorization = try duplicateOpt(gpa, stringField(item.object, "authorization")),
+            .oauth = if (stringField(item.object, "oauth")) |v| std.meta.stringToEnum(ConfigLayer, v) else null,
         } } else if (stringField(item.object, "command")) |command| blk: {
             const source_args = arrayField(item.object, "args");
             var string_count: usize = 0;
@@ -616,6 +617,9 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
                     if (http.authorization) |auth| {
                         try jw.objectField("authorization");
                         try jw.write(auth);
+                    } else if (http.oauth) |scope| {
+                        try jw.objectField("oauth");
+                        try jw.write(@tagName(scope));
                     }
                 },
                 .stdio => |stdio| {
@@ -1342,6 +1346,7 @@ pub fn upsertMcpServerInConfig(
     auth_header: ?[]const u8,
     command: ?[]const u8,
     args: []const []const u8,
+    oauth_scope: ?ConfigLayer,
 ) !void {
     if (std.fs.path.dirname(config_path)) |dir| {
         if (dir.len > 0) Io.Dir.cwd().createDirPath(io, dir) catch {};
@@ -1384,6 +1389,8 @@ pub fn upsertMcpServerInConfig(
         try entry.put(arena, "url", .{ .string = u });
         if (auth_header) |ah| {
             try entry.put(arena, "authorization", .{ .string = ah });
+        } else if (oauth_scope) |scope| {
+            try entry.put(arena, "oauth", .{ .string = @tagName(scope) });
         }
     } else if (command) |cmd| {
         try entry.put(arena, "command", .{ .string = cmd });
@@ -1400,47 +1407,71 @@ pub fn upsertMcpServerInConfig(
     try writeConfigFileAtomic(gpa, io, config_path, out_json);
 }
 
+pub const RemovedMcpConfig = struct {
+    removed: bool = false,
+    oauth_urls: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *RemovedMcpConfig, gpa: std.mem.Allocator) void {
+        for (self.oauth_urls.items) |url| gpa.free(url);
+        self.oauth_urls.deinit(gpa);
+    }
+};
+
+/// Report credential URLs from the exact entries removed, and only after the
+/// config write succeeds. The caller owns all returned URLs.
 pub fn removeMcpServerFromConfig(
     gpa: std.mem.Allocator,
     io: Io,
     config_path: []const u8,
     name: []const u8,
-) !bool {
-    const existing = readFileAlloc(gpa, io, config_path, config_file_limit) catch return false;
+    scope: ConfigLayer,
+) !RemovedMcpConfig {
+    const existing = readFileAlloc(gpa, io, config_path, config_file_limit) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
     defer gpa.free(existing);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, existing, .{}) catch return false;
-    if (parsed != .object) return false;
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, existing, .{});
+    if (parsed != .object) return error.InvalidConfig;
     var root_obj = parsed.object;
 
-    const sv = root_obj.get("mcp_servers") orelse return false;
-    if (sv != .array) return false;
+    const sv = root_obj.get("mcp_servers") orelse return .{};
+    if (sv != .array) return error.InvalidConfig;
 
-    var removed = false;
+    var result: RemovedMcpConfig = .{};
+    errdefer result.deinit(gpa);
     var next_arr = std.json.Array.init(arena);
     for (sv.array.items) |item| {
-        if (item == .object) {
-            if (item.object.get("name")) |nv| {
-                if (nv == .string and std.mem.eql(u8, nv.string, name)) {
-                    removed = true;
-                    continue;
+        if (item == .object and std.mem.eql(u8, stringField(item.object, "name") orelse "", name)) remove_entry: {
+            const marker = if (stringField(item.object, "oauth")) |v| std.meta.stringToEnum(ConfigLayer, v) else null;
+            // At HOME, the project and global config share a file. Do not
+            // remove an OAuth entry from the other scope even in that case.
+            if (marker != null and marker != scope) break :remove_entry;
+            if (marker == scope and stringField(item.object, "authorization") == null) {
+                if (stringField(item.object, "url")) |url| {
+                    const owned = try gpa.dupe(u8, url);
+                    errdefer gpa.free(owned);
+                    try result.oauth_urls.append(gpa, owned);
                 }
             }
+            result.removed = true;
+            continue;
         }
         try next_arr.append(item);
     }
-    if (!removed) return false;
+    if (!result.removed) return result;
 
     try root_obj.put(arena, "mcp_servers", .{ .array = next_arr });
     const out_json = try std.json.Stringify.valueAlloc(gpa, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
     defer gpa.free(out_json);
 
     try writeConfigFileAtomic(gpa, io, config_path, out_json);
-    return true;
+    return result;
 }
 
 test "parseConfigJson parses provider, model, base_url, approvals" {
@@ -1796,8 +1827,8 @@ test "saving provider settings keeps deployment and MCP configuration" {
 
     const path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{fake_home});
     defer gpa.free(path);
-    try upsertMcpServerInConfig(gpa, io, path, "local", null, null, "mcp-demo", &.{"arg with spaces"});
-    try upsertMcpServerInConfig(gpa, io, path, "remote", "https://example.test/mcp", "Bearer test-token", null, &.{});
+    try upsertMcpServerInConfig(gpa, io, path, "local", null, null, "mcp-demo", &.{"arg with spaces"}, null);
+    try upsertMcpServerInConfig(gpa, io, path, "remote", "https://example.test/mcp", "Bearer test-token", null, &.{}, null);
 
     try saveProviderConfig(gpa, io, fake_home, .azure_foundry, .{
         .base_url = "https://my-foundry.openai.azure.com",

@@ -13,7 +13,10 @@ const approvals = @import("approvals.zig");
 const config = @import("config.zig");
 const auth = @import("auth.zig");
 const mcp = @import("mcp.zig");
+const mcp_oauth = @import("mcp_oauth.zig");
+const oauth_store = @import("mcp_oauth_store.zig");
 const composer = @import("tty/composer.zig");
+const CancelInput = @import("tty/input.zig").CancelInput;
 const output = @import("output.zig");
 const termCols = composer.termCols;
 const wrapTextUtf8 = composer.wrapTextUtf8;
@@ -944,6 +947,159 @@ fn connectMcpServer(
             }
         }
     }
+    const home = if (cli.env) |env| env.get("HOME") else null;
+    const path = if (scope != .session) try mcpConfigPath(cli, scope) else null;
+    defer if (path) |p| cli.gpa.free(p);
+    const oauth_candidate = transport == .http and auth_header == null;
+    const account_key = if (oauth_candidate and scope != .session and home != null)
+        oauth_store.account(cli.gpa, cli.io, if (scope == .global) .global else .project, if (scope == .global) home.? else ".", name, target) catch null
+    else
+        null;
+    const cached = if (account_key) |key| oauth_store.load(cli.gpa, cli.io, home, key) else null;
+    defer if (cached) |token| cli.gpa.free(token);
+    const session_token = if (oauth_candidate and scope == .session) sessionMcpToken(cli, name, target) else null;
+
+    var http_failure: ?mcp.HttpFailure = null;
+    defer clearMcpFailure(cli.gpa, &http_failure);
+    var minted: ?[]u8 = null;
+    defer if (minted) |token| cli.gpa.free(token);
+    connectMcpAttempt(cli, name, transport, target, args, auth_header, cached orelse session_token, scope, &http_failure) catch |err| auth: {
+        // Do not run OAuth for a challenge from a redirected endpoint.
+        const unauthorized = if (http_failure) |failure|
+            err == error.McpAuthorizationRequired and failure.status == .unauthorized and !failure.redirected
+        else
+            false;
+        const interactive = cli.is_tty and !cli.json_mode and !cli.stream_json;
+        if (!unauthorized or !interactive or !oauth_candidate) {
+            printMcpFailure(cli, name, err, http_failure);
+            return;
+        }
+        minted = authorizeMcpInteractively(cli, target, http_failure.?.www_authenticate.items) catch |oauth_err| {
+            if (oauth_err == error.McpOAuthCanceled) {
+                cli.printStdout("  Authorization canceled for MCP server '{s}'. Run /mcp add again to retry.\n\n", .{name});
+                return;
+            }
+            cli.printStdout("  {s}Failed to connect MCP server '{s}': McpAuthorizationRequired (HTTP 401): {s}. Retry in an interactive session or provide a valid Authorization header.{s}\n\n", .{
+                md.FG_RED, name, @errorName(oauth_err), md.RESET,
+            });
+            return;
+        };
+        clearMcpFailure(cli.gpa, &http_failure);
+        connectMcpAttempt(cli, name, transport, target, args, null, minted, scope, &http_failure) catch |retry_err| {
+            printMcpFailure(cli, name, retry_err, http_failure);
+            return;
+        };
+        break :auth;
+    };
+    cli.mcp_mgr.keepNewestServerByName(name);
+    const server = cli.mcp_mgr.findServerByName(name).?;
+    var saved_label: []const u8 = "session-only";
+    if (path) |p| save: {
+        if (minted) |token| {
+            const key = account_key orelse {
+                cli.printStderr("  Could not identify a private MCP credential store. The connection is session-only.\n", .{});
+                server.config.session_only = true;
+                break :save;
+            };
+            oauth_store.save(cli.gpa, cli.io, home, key, token) catch |err| {
+                cli.printStderr("  Could not save the MCP credential ({s}). The connection is session-only.\n", .{@errorName(err)});
+                printMcpStorePermissionsHint(cli, err);
+                server.config.session_only = true;
+                break :save;
+            };
+        }
+        if (config.upsertMcpServerInConfig(
+            cli.gpa,
+            cli.io,
+            p,
+            name,
+            if (transport == .http) target else null,
+            if (transport == .http) auth_header else null,
+            if (transport == .stdio) target else null,
+            args,
+            if (!server.config.oauth_authenticated) null else if (scope == .global) .global else .project,
+        )) |_| {
+            saved_label = p;
+        } else |err| {
+            cli.printStderr("  {s}Connected '{s}' but failed to save to {s}: {s}{s}\n", .{ md.FG_RED, name, p, @errorName(err), md.RESET });
+            if (minted != null) if (account_key) |key| {
+                _ = oauth_store.remove(cli.io, home, key) catch |cleanup_err| blk: {
+                    reportMcpCleanupError(cli, &key, cleanup_err);
+                    break :blk false;
+                };
+            };
+            server.config.session_only = true;
+            saved_label = "session-only (save failed)";
+        }
+    }
+    cli.printStdout("  {s}Connected MCP server '{s}' ({s}, saved: {s}).{s}\n\n", .{
+        md.FG_DIM, name, @tagName(transport), saved_label, md.RESET,
+    });
+}
+
+fn sessionMcpToken(cli: *CliContext, name: []const u8, target: []const u8) ?[]const u8 {
+    const server = cli.mcp_mgr.findServerByName(name) orelse return null;
+    if (!server.config.session_only or !server.config.oauth_authenticated or
+        !std.mem.eql(u8, server.config.url orelse "", target)) return null;
+    const header = server.config.auth_header orelse return null;
+    return std.mem.cutPrefix(u8, header, "Bearer ");
+}
+
+fn clearMcpFailure(gpa: std.mem.Allocator, failure: *?mcp.HttpFailure) void {
+    if (failure.*) |*details| details.deinit(gpa);
+    failure.* = null;
+}
+
+fn printMcpFailure(cli: *CliContext, name: []const u8, err: anyerror, failure: ?mcp.HttpFailure) void {
+    if (failure) |details| {
+        const hint = if (err == error.McpAuthorizationRequired) ". Authorize in a terminal with /mcp add or provide a valid Authorization header" else "";
+        cli.printStdout("  {s}Failed to connect MCP server '{s}': {s} (HTTP {d}){s}{s}\n\n", .{
+            md.FG_RED, name, @errorName(err), @backingInt(details.status), hint, md.RESET,
+        });
+    } else {
+        cli.printStdout("  {s}Failed to connect MCP server '{s}': {s}{s}\n\n", .{ md.FG_RED, name, @errorName(err), md.RESET });
+    }
+}
+
+fn authorizeMcpInteractively(cli: *CliContext, target: []const u8, challenges: []const []const u8) ![]u8 {
+    const input = CancelInput.enter() catch return error.McpOAuthTerminalInputFailed;
+    defer input.restore();
+    return mcp_oauth.authorize(cli.gpa, cli.io, target, challenges, .{
+        .context = cli,
+        .open = openMcpConsentBrowser,
+    }, CancelInput.wait);
+}
+
+fn openMcpConsentBrowser(context: *anyopaque, url: []const u8) !void {
+    const cli: *CliContext = @ptrCast(@alignCast(context));
+    const program = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
+    cli.printStdout("  Opening your browser to authorize this MCP server. Press Esc or Ctrl+C to cancel.\n", .{});
+    if (std.process.run(cli.gpa, cli.io, .{
+        .argv = &.{ program, url },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    })) |result| {
+        defer cli.gpa.free(result.stdout);
+        defer cli.gpa.free(result.stderr);
+        if (result.term == .exited and result.term.exited == 0) return;
+    } else |err| {
+        if (err == error.Canceled) return err;
+    }
+    cli.printStdout("  If your browser did not open, visit this URL within two minutes:\n  {s}\n", .{url});
+}
+
+fn connectMcpAttempt(
+    cli: *CliContext,
+    name: []const u8,
+    transport: mcp.ServerTransport,
+    target: []const u8,
+    args: []const []const u8,
+    auth_header: ?[]const u8,
+    token: ?[]const u8,
+    scope: McpScope,
+    http_failure: *?mcp.HttpFailure,
+) !void {
     const srv_cfg: mcp.ServerConfig = blk: {
         var cfg: mcp.ServerConfig = .{
             .name = try cli.gpa.dupe(u8, name),
@@ -953,7 +1109,8 @@ fn connectMcpServer(
         errdefer cfg.deinit(cli.gpa);
         if (transport == .http) {
             cfg.url = try cli.gpa.dupe(u8, target);
-            cfg.auth_header = if (auth_header) |value| try cli.gpa.dupe(u8, value) else null;
+            cfg.auth_header = if (auth_header) |value| try cli.gpa.dupe(u8, value) else if (token) |value| try std.fmt.allocPrint(cli.gpa, "Bearer {s}", .{value}) else null;
+            cfg.oauth_authenticated = token != null;
         } else {
             cfg.command = try cli.gpa.dupe(u8, target);
             if (args.len > 0) {
@@ -973,60 +1130,52 @@ fn connectMcpServer(
         break :blk cfg;
     };
 
-    _ = cli.mcp_mgr.removeServerByName(name);
-    var http_failure: ?mcp.HttpFailure = null;
-    defer if (http_failure) |*failure| failure.deinit(cli.gpa);
-    cli.mcp_mgr.addAndConnectWithHttpFailure(srv_cfg, &http_failure) catch |err| {
-        if (http_failure) |failure| {
-            const hint = if (err == error.McpAuthorizationRequired) ". Provide a valid Authorization header and retry" else "";
-            cli.printStdout("  {s}Failed to connect MCP server '{s}': {s} (HTTP {d}){s}{s}\n\n", .{
-                md.FG_RED, name, @errorName(err), @backingInt(failure.status), hint, md.RESET,
-            });
-        } else {
-            cli.printStdout("  {s}Failed to connect MCP server '{s}': {s}{s}\n\n", .{ md.FG_RED, name, @errorName(err), md.RESET });
-        }
-        return;
-    };
+    return cli.mcp_mgr.addAndConnectWithHttpFailure(srv_cfg, http_failure);
+}
 
-    var saved_label: []const u8 = "session-only";
-    const path = if (scope != .session) try mcpConfigPath(cli, scope) else null;
-    defer if (path) |p| cli.gpa.free(p);
-    if (path) |p| {
-        if (config.upsertMcpServerInConfig(
-            cli.gpa,
-            cli.io,
-            p,
-            name,
-            if (transport == .http) target else null,
-            if (transport == .http) auth_header else null,
-            if (transport == .stdio) target else null,
-            args,
-        )) |_| {
-            saved_label = p;
-        } else |err| {
-            cli.printStderr("  {s}Connected '{s}' but failed to save to {s}: {s}{s}\n", .{ md.FG_RED, name, p, @errorName(err), md.RESET });
-            if (cli.mcp_mgr.findServerByName(name)) |server| server.config.session_only = true;
-            saved_label = "session-only (save failed)";
-        }
+fn printMcpStorePermissionsHint(cli: *CliContext, err: anyerror) void {
+    if (err == error.UnsafeMcpCredentialDirectory or err == error.SymLinkLoop) {
+        cli.printStderr("  Use real directories for ~/.badger and ~/.badger/mcp-credentials. Remove group and other write access from ~/.badger. Set mcp-credentials to mode 0700.\n", .{});
     }
-    cli.printStdout("  {s}Connected MCP server '{s}' ({s}, saved: {s}).{s}\n\n", .{
-        md.FG_DIM, name, @tagName(transport), saved_label, md.RESET,
-    });
+}
+
+fn reportMcpCleanupError(cli: *CliContext, key: *const oauth_store.Account, err: anyerror) void {
+    cli.printStderr("  Could not remove local OAuth credential ~/.badger/mcp-credentials/{s} ({s}). Check that file and remove it manually.\n", .{ key, @errorName(err) });
+    printMcpStorePermissionsHint(cli, err);
 }
 
 fn removeMcpServer(cli: *CliContext, name: []const u8, scope: McpScope) !void {
-    const disconnected = cli.mcp_mgr.removeServerByName(name);
-    var removed_from_cfg = false;
+    var saved: config.RemovedMcpConfig = .{};
+    defer saved.deinit(cli.gpa);
+    const home = if (cli.env) |env| env.get("HOME") else null;
     if (scope != .session) {
+        if (scope == .global and home == null) {
+            cli.printStderr("  Could not remove global MCP server: HOME is not set.\n", .{});
+            return;
+        }
         const path = try mcpConfigPath(cli, scope);
         defer cli.gpa.free(path);
-        removed_from_cfg = config.removeMcpServerFromConfig(cli.gpa, cli.io, path, name) catch false;
+        saved = config.removeMcpServerFromConfig(cli.gpa, cli.io, path, name, if (scope == .global) .global else .project) catch |err| {
+            cli.printStderr("  Could not update MCP config at {s} ({s}). The saved entry and credential were not removed.\n", .{ path, @errorName(err) });
+            return;
+        };
     }
-    if (disconnected or removed_from_cfg) {
-        cli.printStdout("  {s}Removed MCP server '{s}'.{s}\n\n", .{ md.FG_DIM, name, md.RESET });
-    } else {
-        cli.printStdout("  {s}MCP server '{s}' not found.{s}\n\n", .{ md.FG_RED, name, md.RESET });
+    const disconnected = cli.mcp_mgr.removeServerByName(name);
+    if (saved.removed) cli.printStdout("  Removed saved MCP server '{s}' from {s} config.\n", .{ name, @tagName(scope) }) else if (disconnected)
+        cli.printStdout("  Disconnected MCP server '{s}'. Saved config and credentials were not changed.\n", .{name})
+    else
+        cli.printStdout("  {s}MCP server '{s}' not found.{s}\n", .{ md.FG_RED, name, md.RESET });
+    for (saved.oauth_urls.items) |url| {
+        const key = oauth_store.account(cli.gpa, cli.io, if (scope == .global) .global else .project, if (scope == .global) home.? else ".", name, url) catch |err| {
+            cli.printStderr("  Could not identify the local MCP OAuth credential ({s}).\n", .{@errorName(err)});
+            continue;
+        };
+        if (oauth_store.remove(cli.io, home, key)) |removed| {
+            cli.printStdout("  {s}\n", .{if (removed) "Removed the local OAuth credential." else "No matching local OAuth credential was found."});
+        } else |err| reportMcpCleanupError(cli, &key, err);
     }
+    if (saved.oauth_urls.items.len > 0) cli.printStdout("  Badger does not revoke access with the OAuth provider. To revoke access, use the provider's account settings.\n", .{});
+    cli.printStdout("\n", .{});
 }
 
 fn printMcpServers(cli: *CliContext) void {

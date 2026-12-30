@@ -19,6 +19,7 @@ pub const ServerConfig = struct {
     // http
     url: ?[]u8 = null,
     auth_header: ?[]u8 = null,
+    oauth_authenticated: bool = false,
 
     pub fn deinit(self: *ServerConfig, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
@@ -93,6 +94,7 @@ pub const DiscoveredPrompt = struct {
 /// Owned HTTP failure metadata. Header values are for authorization discovery, not display.
 pub const HttpFailure = struct {
     status: std.http.Status,
+    redirected: bool = false,
     www_authenticate: std.ArrayList([]const u8) = .empty,
 
     pub fn deinit(self: *HttpFailure, gpa: std.mem.Allocator) void {
@@ -737,6 +739,7 @@ pub const McpServer = struct {
             self.session_id != null or
             uri.user != null or
             uri.password != null;
+        const redirects: std.http.Client.Request.RedirectBehavior = if (has_credentials) .unhandled else .init(3);
         var req = try client.request(.POST, uri, .{
             .headers = .{
                 .authorization = if (self.config.auth_header != null) .omit else .default,
@@ -745,10 +748,7 @@ pub const McpServer = struct {
             },
             .extra_headers = headers.items,
             // Return redirects as status errors instead of replaying credentials at another URL.
-            .redirect_behavior = if (has_credentials)
-                .unhandled
-            else
-                .init(3),
+            .redirect_behavior = redirects,
             .keep_alive = false,
         });
         defer req.deinit();
@@ -766,7 +766,7 @@ pub const McpServer = struct {
         if (status.class() != .success) {
             // Start (but do not drain) the body so request teardown closes the connection.
             defer _ = response.reader(&.{});
-            var failure: HttpFailure = .{ .status = status };
+            var failure: HttpFailure = .{ .status = status, .redirected = req.redirect_behavior != redirects };
             errdefer failure.deinit(self.gpa);
             var challenged = status == .unauthorized;
             var it = response.head.iterateHeaders();
@@ -917,6 +917,18 @@ pub const McpManager = struct {
             }
         }
         return removed;
+    }
+
+    /// Keep the previous connection until its replacement has completed discovery.
+    pub fn keepNewestServerByName(self: *McpManager, name: []const u8) void {
+        var idx = self.servers.items.len;
+        var found = false;
+        while (idx > 0) {
+            idx -= 1;
+            if (!std.mem.eql(u8, self.servers.items[idx].config.name, name)) continue;
+            if (found) self.removeServerAt(idx);
+            found = true;
+        }
     }
 
     pub fn deinit(self: *McpManager) void {

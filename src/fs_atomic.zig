@@ -14,7 +14,10 @@ pub const Options = struct {
 /// Publish a complete replacement with a same-directory rename. Concurrent
 /// writers are last-rename-wins; this does not coordinate read-modify-write updates.
 pub fn writeFileAtomic(gpa: std.mem.Allocator, io: Io, path: []const u8, data: []const u8, options: Options) !void {
-    const dir = Io.Dir.cwd();
+    return writeFileAtomicAt(gpa, io, .cwd(), path, data, options);
+}
+
+pub fn writeFileAtomicAt(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, data: []const u8, options: Options) !void {
     const pid = if (builtin.os.tag == .linux) std.os.linux.getpid() else std.c.getpid();
     const permissions: Io.File.Permissions = if (options.mode) |mode| .fromMode(mode) else .default_file;
 
