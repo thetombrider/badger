@@ -16,6 +16,7 @@ const mcp = @import("mcp.zig");
 const mcp_oauth = @import("mcp_oauth.zig");
 const oauth_store = @import("mcp_oauth_store.zig");
 const composer = @import("tty/composer.zig");
+const CancelInput = @import("tty/input.zig").CancelInput;
 const output = @import("output.zig");
 const termCols = composer.termCols;
 const wrapTextUtf8 = composer.wrapTextUtf8;
@@ -973,10 +974,11 @@ fn connectMcpServer(
             printMcpFailure(cli, name, err, http_failure);
             return;
         }
-        minted = mcp_oauth.authorize(cli.gpa, cli.io, target, http_failure.?.www_authenticate.items, .{
-            .context = cli,
-            .open = openMcpConsentBrowser,
-        }) catch |oauth_err| {
+        minted = authorizeMcpInteractively(cli, target, http_failure.?.www_authenticate.items) catch |oauth_err| {
+            if (oauth_err == error.McpOAuthCanceled) {
+                cli.printStdout("  Authorization canceled for MCP server '{s}'. Run /mcp add again to retry.\n\n", .{name});
+                return;
+            }
             cli.printStdout("  {s}Failed to connect MCP server '{s}': McpAuthorizationRequired (HTTP 401): {s}. Retry in an interactive session or provide a valid Authorization header.{s}\n\n", .{
                 md.FG_RED, name, @errorName(oauth_err), md.RESET,
             });
@@ -1001,6 +1003,7 @@ fn connectMcpServer(
             };
             oauth_store.save(cli.gpa, cli.io, home, key, token) catch |err| {
                 cli.printStderr("  Could not save the MCP credential ({s}). The connection is session-only.\n", .{@errorName(err)});
+                printMcpStorePermissionsHint(cli, err);
                 server.config.session_only = true;
                 break :save;
             };
@@ -1019,7 +1022,12 @@ fn connectMcpServer(
             saved_label = p;
         } else |err| {
             cli.printStderr("  {s}Connected '{s}' but failed to save to {s}: {s}{s}\n", .{ md.FG_RED, name, p, @errorName(err), md.RESET });
-            if (minted != null) if (account_key) |key| oauth_store.remove(cli.io, home, key);
+            if (minted != null) if (account_key) |key| {
+                _ = oauth_store.remove(cli.io, home, key) catch |cleanup_err| blk: {
+                    reportMcpCleanupError(cli, &key, cleanup_err);
+                    break :blk false;
+                };
+            };
             server.config.session_only = true;
             saved_label = "session-only (save failed)";
         }
@@ -1053,10 +1061,19 @@ fn printMcpFailure(cli: *CliContext, name: []const u8, err: anyerror, failure: ?
     }
 }
 
+fn authorizeMcpInteractively(cli: *CliContext, target: []const u8, challenges: []const []const u8) ![]u8 {
+    const input = CancelInput.enter() catch return error.McpOAuthTerminalInputFailed;
+    defer input.restore();
+    return mcp_oauth.authorize(cli.gpa, cli.io, target, challenges, .{
+        .context = cli,
+        .open = openMcpConsentBrowser,
+    }, CancelInput.wait);
+}
+
 fn openMcpConsentBrowser(context: *anyopaque, url: []const u8) !void {
     const cli: *CliContext = @ptrCast(@alignCast(context));
     const program = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
-    cli.printStdout("  Opening your browser to authorize this MCP server. Deny access in the browser to cancel.\n", .{});
+    cli.printStdout("  Opening your browser to authorize this MCP server. Press Esc or Ctrl+C to cancel.\n", .{});
     if (std.process.run(cli.gpa, cli.io, .{
         .argv = &.{ program, url },
         .stdout_limit = .limited(4096),
@@ -1116,19 +1133,49 @@ fn connectMcpAttempt(
     return cli.mcp_mgr.addAndConnectWithHttpFailure(srv_cfg, http_failure);
 }
 
+fn printMcpStorePermissionsHint(cli: *CliContext, err: anyerror) void {
+    if (err == error.UnsafeMcpCredentialDirectory or err == error.SymLinkLoop) {
+        cli.printStderr("  Use real directories for ~/.badger and ~/.badger/mcp-credentials. Remove group and other write access from ~/.badger. Set mcp-credentials to mode 0700.\n", .{});
+    }
+}
+
+fn reportMcpCleanupError(cli: *CliContext, key: *const oauth_store.Account, err: anyerror) void {
+    cli.printStderr("  Could not remove local OAuth credential ~/.badger/mcp-credentials/{s} ({s}). Check that file and remove it manually.\n", .{ key, @errorName(err) });
+    printMcpStorePermissionsHint(cli, err);
+}
+
 fn removeMcpServer(cli: *CliContext, name: []const u8, scope: McpScope) !void {
-    const disconnected = cli.mcp_mgr.removeServerByName(name);
-    var removed_from_cfg = false;
+    var saved: config.RemovedMcpConfig = .{};
+    defer saved.deinit(cli.gpa);
+    const home = if (cli.env) |env| env.get("HOME") else null;
     if (scope != .session) {
+        if (scope == .global and home == null) {
+            cli.printStderr("  Could not remove global MCP server: HOME is not set.\n", .{});
+            return;
+        }
         const path = try mcpConfigPath(cli, scope);
         defer cli.gpa.free(path);
-        removed_from_cfg = config.removeMcpServerFromConfig(cli.gpa, cli.io, path, name) catch false;
+        saved = config.removeMcpServerFromConfig(cli.gpa, cli.io, path, name, if (scope == .global) .global else .project) catch |err| {
+            cli.printStderr("  Could not update MCP config at {s} ({s}). The saved entry and credential were not removed.\n", .{ path, @errorName(err) });
+            return;
+        };
     }
-    if (disconnected or removed_from_cfg) {
-        cli.printStdout("  {s}Removed MCP server '{s}'.{s}\n\n", .{ md.FG_DIM, name, md.RESET });
-    } else {
-        cli.printStdout("  {s}MCP server '{s}' not found.{s}\n\n", .{ md.FG_RED, name, md.RESET });
+    const disconnected = cli.mcp_mgr.removeServerByName(name);
+    if (saved.removed) cli.printStdout("  Removed saved MCP server '{s}' from {s} config.\n", .{ name, @tagName(scope) }) else if (disconnected)
+        cli.printStdout("  Disconnected MCP server '{s}'. Saved config and credentials were not changed.\n", .{name})
+    else
+        cli.printStdout("  {s}MCP server '{s}' not found.{s}\n", .{ md.FG_RED, name, md.RESET });
+    for (saved.oauth_urls.items) |url| {
+        const key = oauth_store.account(cli.gpa, cli.io, if (scope == .global) .global else .project, if (scope == .global) home.? else ".", name, url) catch |err| {
+            cli.printStderr("  Could not identify the local MCP OAuth credential ({s}).\n", .{@errorName(err)});
+            continue;
+        };
+        if (oauth_store.remove(cli.io, home, key)) |removed| {
+            cli.printStdout("  {s}\n", .{if (removed) "Removed the local OAuth credential." else "No matching local OAuth credential was found."});
+        } else |err| reportMcpCleanupError(cli, &key, err);
     }
+    if (saved.oauth_urls.items.len > 0) cli.printStdout("  Badger does not revoke access with the OAuth provider. To revoke access, use the provider's account settings.\n", .{});
+    cli.printStdout("\n", .{});
 }
 
 fn printMcpServers(cli: *CliContext) void {

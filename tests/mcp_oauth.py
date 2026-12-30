@@ -14,6 +14,7 @@ import pty
 import re
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -33,7 +34,7 @@ CODE = 'code/+&=fixture'
 
 class McpOAuthTests(unittest.TestCase):
     @contextmanager
-    def fixture(self, mode='ok'):
+    def fixture(self, mode='ok', on_consent=None):
         calls = []
         callback_status = []
         reg = {}
@@ -77,6 +78,18 @@ class McpOAuthTests(unittest.TestCase):
                     try:
                         self.assert_consent(consent, redirect)
                         args = {'code': CODE, 'state': consent['state'], 'iss': issuer}
+                        if mode in ('waiting', 'waiting-idle'):
+                            if mode == 'waiting-idle':
+                                with socket.create_connection((urlsplit(redirect).hostname, urlsplit(redirect).port), timeout=3) as spare:
+                                    on_consent.set()
+                                    try:
+                                        self.assert_spare_closed(spare)
+                                    except ConnectionResetError:
+                                        pass  # The listener can close before it accepts the spare.
+                            else:
+                                on_consent.set()
+                            self.reply(200)
+                            return
                         if mode == 'denied':
                             del args['code']
                             args['error'] = 'access_denied'
@@ -86,12 +99,21 @@ class McpOAuthTests(unittest.TestCase):
                             callback_status.append(self.callback(redirect, args | {'iss': base}))
                             callback_status.append(self.callback(redirect, args, {'Host': 'not-loopback.example'}))
                             callback_status.append(self.callback(redirect, args | {'code': [CODE, 'second']}))
-                        callback_status.append(self.callback(redirect, args))
+                        if mode == 'idle-callback':
+                            # A browser can preconnect and send no request on that socket.
+                            with socket.create_connection((urlsplit(redirect).hostname, urlsplit(redirect).port), timeout=3) as spare:
+                                callback_status.append(self.callback(redirect, args))
+                                self.assert_spare_closed(spare)
+                        else:
+                            callback_status.append(self.callback(redirect, args))
                     except Exception as exc:
                         failures.append(repr(exc))
                     self.reply(200)
                 else:
                     self.reply(404)
+
+            def assert_spare_closed(self, spare):
+                test.assertEqual(spare.recv(1), b'')
 
             def assert_consent(self, args, redirect):
                 test.assertEqual(urlsplit(redirect).hostname, '127.0.0.1')
@@ -117,10 +139,10 @@ class McpOAuthTests(unittest.TestCase):
             def do_POST(self):
                 auth = self.headers.get('Authorization')
                 data = self.rfile.read(int(self.headers['Content-Length']))
-                if self.path == '/mcp':
+                if self.path in ('/mcp', '/public'):
                     rpc = json.loads(data)
                     calls.append((rpc['method'], self.path, auth))
-                    if auth != 'Bearer ' + TOKEN or mode == 'retry-fails':
+                    if self.path == '/mcp' and (auth != 'Bearer ' + TOKEN or mode == 'retry-fails'):
                         metadata = base + '/resource'
                         challenge = ('Bearer' if mode == 'well-known' else
                                      f'Basic realm="not,oauth", Bearer resource_metadata="{metadata}", scope="read write"')
@@ -220,7 +242,7 @@ class McpOAuthTests(unittest.TestCase):
             self.assertNotIn(CODE.encode(), output)
 
         def send(command):
-            os.write(fd, (command + '\r').encode())
+            os.write(fd, command if isinstance(command, bytes) else (command + '\r').encode())
 
         try:
             expect(FRAME_END)
@@ -230,8 +252,8 @@ class McpOAuthTests(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            os.waitpid(pid, 0)
             os.close(fd)
+            os.waitpid(pid, 0)
 
     def test_wizard_authorizes_and_reuses_project_credentials_only_in_that_project(self):
         with self.fixture() as (home, work, argv, env, resource, calls, statuses):
@@ -316,6 +338,89 @@ class McpOAuthTests(unittest.TestCase):
                     self.assertEqual(statuses, [400])
                 self.assertFalse(any(path == '/sink' for _, path, _ in calls))
 
+    def test_spare_callback_connection_does_not_block_consent(self):
+        with self.fixture('idle-callback') as (_, work, argv, env, resource, _, statuses):
+            with self.terminal(argv, env, work) as (send, expect):
+                send(f'/mcp add --no-save fixture {resource}')
+                expect("Connected MCP server 'fixture'")
+            self.assertEqual(statuses, [400, 400, 400, 400, 400, 200])
+
+    def test_terminal_cancel_preserves_existing_connection_and_config(self):
+        for cancel, mode in ((b'\x1b', 'waiting'), (b'\x03', 'waiting-idle')):
+            consent_ready = threading.Event()
+            with self.subTest(cancel=cancel), self.fixture(mode, consent_ready) as (home, work, argv, env, resource, calls, _):
+                config = work / '.badger/config.json'
+                with self.terminal(argv, env, work) as (send, expect):
+                    send(f'/mcp add fixture {resource.removesuffix("/mcp")}/public')
+                    expect("Connected MCP server 'fixture'")
+                    expect(FRAME_END)
+                    saved = config.read_bytes()
+                    send(f'/mcp add fixture {resource}')
+                    expect('Press Esc or Ctrl+C to cancel.')
+                    self.assertTrue(consent_ready.wait(3))
+                    send(cancel)
+                    expect("Authorization canceled for MCP server 'fixture'. Run /mcp add again to retry.")
+                    expect(FRAME_END)
+                    send('/mcp list')
+                    expect('MCP Servers (1):')
+                    self.assertEqual(config.read_bytes(), saved)
+                    self.assertFalse((home / '.badger/mcp-credentials').exists())
+                    self.assertFalse(any(path == '/token' for _, path, _ in calls))
+
+    def test_remove_deletes_only_the_saved_oauth_credential(self):
+        with self.fixture() as (home, work, argv, env, resource, _, _):
+            private = home / '.badger/mcp-credentials'
+            config = work / '.badger/config.json'
+            with self.terminal(argv, env, work) as (send, expect):
+                send(f'/mcp add fixture {resource}')
+                expect("Connected MCP server 'fixture'")
+                expect(FRAME_END)
+                credential, = private.iterdir()
+                decoys = []
+                other = work.parent / 'other'
+                other.mkdir()
+                for scope, root, name, url in [('global', home, 'fixture', resource),
+                                                ('project', other, 'fixture', resource),
+                                                ('project', work, 'fixture', resource + '/other'),
+                                                ('project', work, 'other', resource)]:
+                    key = sha256(b''.join(value.encode() + b'\x00' for value in (scope, str(root.resolve()), name, url))).hexdigest()
+                    decoy = private / key
+                    self.assertNotEqual(decoy, credential)
+                    decoy.write_text('unused-fixture-token')
+                    decoy.chmod(0o600)
+                    decoys.append(decoy)
+
+                saved = config.read_bytes()
+                send('/mcp remove --no-save fixture')
+                expect('Saved config and credentials were not changed.')
+                expect(FRAME_END)
+                self.assertEqual(config.read_bytes(), saved)
+                self.assertTrue(credential.exists())
+
+                send('/mcp remove fixture')
+                expect('Removed the local OAuth credential.')
+                expect('Badger does not revoke access with the OAuth provider.')
+            self.assertEqual(json.loads(config.read_text())['mcp_servers'], [])
+            self.assertEqual(set(private.iterdir()), set(decoys))
+
+    def test_remove_reports_cleanup_failure_without_claiming_credential_deletion(self):
+        with self.fixture() as (home, work, argv, env, resource, _, _):
+            private = home / '.badger/mcp-credentials'
+            config = work / '.badger/config.json'
+            with self.terminal(argv, env, work) as (send, expect):
+                send(f'/mcp add fixture {resource}')
+                expect("Connected MCP server 'fixture'")
+                expect(FRAME_END)
+                credential, = private.iterdir()
+                private.chmod(0o755)
+                send('/mcp remove fixture')
+                expect('Removed saved MCP server')
+                expect(f'Could not remove local OAuth credential ~/.badger/mcp-credentials/{credential.name}')
+                expect('Set mcp-credentials to mode 0700.')
+                expect('Badger does not revoke access with the OAuth provider.')
+            self.assertEqual(json.loads(config.read_text())['mcp_servers'], [])
+            self.assertTrue(credential.exists())
+
     def test_failed_config_save_does_not_keep_the_new_credential(self):
         with self.fixture() as (home, work, argv, env, resource, _, _):
             cfg = work / '.badger/config.json'
@@ -348,6 +453,15 @@ class McpOAuthTests(unittest.TestCase):
                 self.assertIn('MCP Servers (1):', run.stdout)
                 self.assertEqual(calls, [('initialize', '/mcp', 'Bearer ' + TOKEN),
                                          ('notifications/initialized', '/mcp', 'Bearer ' + TOKEN)])
+            with self.terminal(argv, env, home) as (send, expect):
+                send('/mcp remove fixture')  # At HOME, both scopes use the same config file.
+                expect('Saved config and credentials were not changed.')
+                expect(FRAME_END)
+                self.assertEqual(json.loads(cfg.read_text())['mcp_servers'][0]['oauth'], 'global')
+                send('/mcp remove --global fixture')
+                expect('Removed the local OAuth credential.')
+            self.assertEqual(json.loads(cfg.read_text())['mcp_servers'], [])
+            self.assertEqual(list((home / '.badger/mcp-credentials').iterdir()), [])
 
     def test_headless_add_does_not_attempt_oauth_discovery(self):
         with self.fixture() as (home, work, argv, env, resource, calls, _):

@@ -694,6 +694,35 @@ fn readWorkingEscape(fd: std.posix.fd_t) WorkingEscape {
     return .other;
 }
 
+/// A synchronous slash command owns stdin after the composer releases it.
+/// Like the working composer, treat Ctrl+C and a standalone Escape as input.
+pub const CancelInput = struct {
+    raw: RawMode,
+
+    pub fn enter() !CancelInput {
+        return .{ .raw = try RawMode.enter(Io.File.stdin().handle, .FLUSH, 0) };
+    }
+
+    pub fn restore(self: CancelInput) void {
+        self.raw.restore();
+    }
+
+    pub fn wait(io: Io) !void {
+        const fd = Io.File.stdin().handle;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (true) {
+            if (try std.posix.poll(&fds, 0) > 0) {
+                if (fds[0].revents & std.posix.POLL.IN == 0) return;
+                var byte: [1]u8 = undefined;
+                if (try std.posix.read(fd, &byte) == 1 and
+                    (byte[0] == 3 or (byte[0] == 27 and readWorkingEscape(fd) == .cancel))) return;
+            }
+            // Io.sleep is cancellable when consent completes before keyboard input.
+            try Io.sleep(io, .fromMilliseconds(25), .awake);
+        }
+    }
+};
+
 pub fn watchWorkingInput(context: Context, handoff: *modals.Handoff, stopped: *const bool) void {
     const prompt = context.prompt;
     const terminal = prompt.terminal;

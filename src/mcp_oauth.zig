@@ -14,19 +14,24 @@ pub const Browser = struct {
 
 /// Only a user-initiated interactive connection calls this function. All intermediate
 /// data (including codes and verifiers) die with the arena, not server configuration.
-pub fn authorize(gpa: Allocator, io: Io, resource: []const u8, challenges: []const []const u8, browser: Browser) ![]u8 {
+pub fn authorize(gpa: Allocator, io: Io, resource: []const u8, challenges: []const []const u8, browser: Browser, comptime waitForCancel: fn (Io) anyerror!void) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const Result = union(enum) { flow: anyerror![]const u8, timeout: Io.Cancelable!void };
-    var buffer: [2]Result = undefined;
+    const Result = union(enum) { flow: anyerror![]const u8, timeout: Io.Cancelable!void, terminal: anyerror!void };
+    var buffer: [3]Result = undefined;
     var race = Io.Select(Result).init(io, &buffer);
     defer race.cancelDiscard();
     try race.concurrent(.timeout, Io.sleep, .{ io, .fromSeconds(120), .awake });
+    try race.concurrent(.terminal, waitForCancel, .{io});
     try race.concurrent(.flow, runFlow, .{ a, io, resource, challenges, browser });
     return switch (try race.await()) {
         .flow => |token| try gpa.dupe(u8, try token),
         .timeout => error.McpOAuthTimedOut,
+        .terminal => |canceled| blk: {
+            canceled catch break :blk error.McpOAuthTerminalInputFailed;
+            break :blk error.McpOAuthCanceled;
+        },
     };
 }
 
@@ -290,32 +295,58 @@ fn trim(s: []const u8) []const u8 {
 }
 
 fn waitForCode(a: Allocator, io: Io, listener: *Io.net.Server, authority: []const u8, state: *const [22]u8, issuer: []const u8, iss_required: bool) ![]const u8 {
+    var ready = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     while (true) {
-        const stream = try listener.accept(io);
-        defer stream.close(io);
-        var in_buf: [8192]u8 = undefined;
-        var out_buf: [1024]u8 = undefined;
-        var input = stream.reader(io, &in_buf);
-        var output = stream.writer(io, &out_buf);
-        var server: std.http.Server = .init(&input.interface, &output.interface);
-        var request = server.receiveHead() catch |err| {
-            if (err == error.ReadFailed and (input.err orelse error.Unexpected) == error.Canceled) return error.Canceled;
+        // This loop is the listener's only consumer. Poll first so terminal
+        // cancellation never has to interrupt an idle accept syscall.
+        if (try std.posix.poll(&ready, 0) == 0) {
+            try Io.sleep(io, .fromMilliseconds(25), .awake);
             continue;
+        }
+        if (ready[0].revents & std.posix.POLL.IN == 0) return error.McpOAuthListenerFailed;
+        const stream = listener.accept(io) catch |err| switch (err) {
+            error.ConnectionAborted => continue,
+            else => return err,
         };
+        defer stream.close(io);
         var request_arena = std.heap.ArenaAllocator.init(a);
         defer request_arena.deinit();
-        const code = callbackCode(request_arena.allocator(), &request, authority, state, issuer, iss_required) catch |err| {
-            // Do not respond through std.http if it would process Expect or a request body.
-            if (request.head.expect == null and request.head.transfer_encoding == .none and (request.head.content_length orelse 0) == 0)
-                respond(&request, .bad_request, "Authorization was not completed. Return to Badger.");
-            if ((output.err orelse error.Unexpected) == error.Canceled) return error.Canceled;
-            if (err == error.McpOAuthConsentDenied or err == error.OutOfMemory) return err;
-            continue;
-        };
-        respond(&request, .ok, "Authorization response received. Return to Badger to check the connection.");
-        if ((output.err orelse error.Unexpected) == error.Canceled) return error.Canceled;
-        return try a.dupe(u8, code);
+        // Browsers can open spare connections. Give each socket a short deadline,
+        // independent of the overall time for the user to grant consent.
+        const Result = union(enum) { callback: anyerror!?[]const u8, timeout: Io.Cancelable!void };
+        var buffer: [2]Result = undefined;
+        var race = Io.Select(Result).init(io, &buffer);
+        defer race.cancelDiscard();
+        try race.concurrent(.timeout, Io.sleep, .{ io, .fromSeconds(1), .awake });
+        try race.concurrent(.callback, readCallback, .{ request_arena.allocator(), io, stream, authority, state, issuer, iss_required });
+        switch (try race.await()) {
+            .timeout => continue,
+            .callback => |result| if (try result) |code| return try a.dupe(u8, code),
+        }
     }
+}
+
+fn readCallback(a: Allocator, io: Io, stream: Io.net.Stream, authority: []const u8, state: *const [22]u8, issuer: []const u8, iss_required: bool) !?[]const u8 {
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var input = stream.reader(io, &in_buf);
+    var output = stream.writer(io, &out_buf);
+    var server: std.http.Server = .init(&input.interface, &output.interface);
+    var request = server.receiveHead() catch |err| {
+        if (err == error.ReadFailed and (input.err orelse error.Unexpected) == error.Canceled) return error.Canceled;
+        return null;
+    };
+    const code = callbackCode(a, &request, authority, state, issuer, iss_required) catch |err| {
+        // Do not respond through std.http if it would process Expect or a request body.
+        if (request.head.expect == null and request.head.transfer_encoding == .none and (request.head.content_length orelse 0) == 0)
+            respond(&request, .bad_request, "Authorization was not completed. Return to Badger.");
+        if ((output.err orelse error.Unexpected) == error.Canceled) return error.Canceled;
+        if (err == error.McpOAuthConsentDenied or err == error.OutOfMemory) return err;
+        return null;
+    };
+    respond(&request, .ok, "Authorization response received. Return to Badger to check the connection.");
+    if ((output.err orelse error.Unexpected) == error.Canceled) return error.Canceled;
+    return code;
 }
 
 fn respond(request: *std.http.Server.Request, status: std.http.Status, message: []const u8) void {

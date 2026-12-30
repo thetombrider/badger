@@ -16,13 +16,15 @@ New connections default to the current session. To reconnect at startup, save th
 
 Use `/mcp list`, `/mcp add ...`, or `/mcp remove ...` to bypass the menu.
 
-For OAuth, leave **Authorization** blank. If the server returns HTTP 401 and advertises a supported OAuth flow, Badger opens your browser. To cancel, deny access in your browser. Badger waits up to two minutes for authorization.
+For OAuth, leave **Authorization** blank. If the server returns HTTP 401 and advertises a supported OAuth flow, Badger opens your browser. To cancel, press Esc or Ctrl+C in Badger, or deny access in your browser. Badger waits up to two minutes for authorization.
 
 Automatic OAuth requires protected resource metadata and an authorization server that supports public dynamic client registration and PKCE with S256. Use HTTPS for remote servers. Plain HTTP works only on numeric loopback addresses. If automatic OAuth is not available, supply a manual Authorization header.
 
 Badger keeps session-only OAuth credentials in memory. For saved connections, Badger stores access tokens in private files under `~/.badger/mcp-credentials/`, not in `config.json`. These files are not encrypted. Project tokens apply only to the project that saved them.
 
-Saved tokens can reconnect at startup without a browser. If the server rejects a token, run `/mcp add` again in a terminal to reauthorize.
+Badger can reuse saved tokens at startup, but it never opens a browser at startup or in headless mode. To reauthorize, add the server again through `/mcp` or `/mcp add` in a terminal.
+
+`/mcp remove <name>` removes the saved project entry and its local OAuth credential. Use `--global` for the global entry. Use `--no-save` to disconnect without removing saved config or credentials. To revoke provider access, use the provider's account settings.
 
 Only start Badger in workspaces you trust. Local MCP servers run commands with your permissions. If you save a manual Authorization header to `config.json`, Badger stores that header in plaintext.
 

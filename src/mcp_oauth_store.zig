@@ -68,8 +68,16 @@ pub fn save(gpa: Allocator, io: Io, home: ?[]const u8, key: Account, token: []co
     try fs_atomic.writeFileAtomicAt(gpa, io, dir, &key, token, .{ .mode = 0o600, .sync = true });
 }
 
-pub fn remove(io: Io, home: ?[]const u8, key: Account) void {
-    var dir = openStore(io, home, false) catch return;
+/// Returns false only if there was no local credential to remove.
+pub fn remove(io: Io, home: ?[]const u8, key: Account) !bool {
+    var dir = openStore(io, home, false) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
     defer dir.close(io);
-    dir.deleteFile(io, &key) catch {};
+    dir.deleteFile(io, &key) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
 }
