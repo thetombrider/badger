@@ -5,6 +5,7 @@ const types = @import("types.zig");
 const tools = @import("tools.zig");
 const hooks = @import("hooks.zig");
 const mcp = @import("mcp.zig");
+const oauth_store = @import("mcp_oauth_store.zig");
 const ui = @import("ui.zig");
 const config = @import("config.zig");
 
@@ -645,12 +646,12 @@ pub const PluginManager = struct {
     ) !void {
         try self.registerBuiltins();
         try self.loadDisabledConfig(user_cfg);
-        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .project);
+        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .project, home_dir);
 
         // Keep project config/manifests ahead of global config/manifests so
         // first-match MCP and peer lookup retains project precedence.
         self.scanPluginsDir(".badger/plugins", hook_reg, mcp_mgr) catch {};
-        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .global);
+        try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .global, home_dir);
         if (home_dir) |home| {
             const global_plugins = std.fmt.allocPrint(self.gpa, "{s}/.badger/plugins", .{home}) catch return;
             defer self.gpa.free(global_plugins);
@@ -689,6 +690,7 @@ pub const PluginManager = struct {
         hook_reg: *hooks.HookRegistry,
         mcp_mgr: *mcp.McpManager,
         layer: config.ConfigLayer,
+        home: ?[]const u8,
     ) !void {
         for (user_cfg.hooks.items) |entry| {
             if (entry.origin.layer != layer) continue;
@@ -706,7 +708,14 @@ pub const PluginManager = struct {
         for (user_cfg.mcp_servers.items) |entry| {
             if (entry.origin.layer != layer) continue;
             const source = entry.origin.name;
-            const server_cfg: mcp.ServerConfig = switch (entry.value.transport) {
+            const oauth_scope = switch (entry.value.transport) {
+                .http => |http| if (http.authorization == null) http.oauth else null,
+                .stdio => null,
+            };
+            // At HOME, the global and project config paths refer to the same file.
+            // A project-scoped entry in that file must not activate outside HOME.
+            if (oauth_scope == .project and layer == .global) continue;
+            var server_cfg: mcp.ServerConfig = switch (entry.value.transport) {
                 .http => |http| .{
                     .name = try self.gpa.dupe(u8, entry.value.name),
                     .source = try self.gpa.dupe(u8, source),
@@ -734,8 +743,28 @@ pub const PluginManager = struct {
                     };
                 },
             };
+            if (oauth_scope) |selected| credentials: {
+                // Startup may be headless. Look up bound credentials, but never open a browser.
+                const root = std.fs.path.dirname(entry.origin.dir) orelse ".";
+                const scope: oauth_store.Scope = if (selected == .global) .global else .project;
+                const key = oauth_store.account(self.gpa, self.io, scope, root, server_cfg.name, server_cfg.url.?) catch break :credentials;
+                if (selected == .global and layer == .project) {
+                    const h = home orelse break :credentials;
+                    const global_key = oauth_store.account(self.gpa, self.io, .global, h, server_cfg.name, server_cfg.url.?) catch break :credentials;
+                    if (!std.mem.eql(u8, &key, &global_key)) break :credentials;
+                }
+                if (oauth_store.load(self.gpa, self.io, home, key)) |token| {
+                    defer self.gpa.free(token);
+                    server_cfg.auth_header = std.fmt.allocPrint(self.gpa, "Bearer {s}", .{token}) catch |err| {
+                        server_cfg.deinit(self.gpa);
+                        return err;
+                    };
+                    server_cfg.oauth_authenticated = true;
+                }
+            }
             mcp_mgr.addAndConnect(server_cfg) catch |err| {
                 std.debug.print("[mcp:{s}] connect failed: {s}\n", .{ entry.value.name, @errorName(err) });
+                if (err == error.McpAuthorizationRequired) std.debug.print("[mcp] Authorize in an interactive session with /mcp add, or configure a manual Authorization header.\n", .{});
             };
         }
         for (user_cfg.skills.items) |entry| {
@@ -1815,7 +1844,7 @@ test "PluginManager loads typed config features without parsing config files" {
 
     try pm.registerBuiltins();
     try pm.loadDisabledConfig(&cfg);
-    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project, null);
     pm.applyDisabledConfig();
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
     try std.testing.expect(pm.findPeerProfile("reviewer") != null);
@@ -1850,7 +1879,7 @@ test "PluginManager keeps project manifest peers ahead of global config" {
     defer mm.deinit();
 
     try pm.registerBuiltins();
-    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project, null);
     try pm.parseManifestJson(
         "{\"name\":\"project-plugin\",\"peer_profiles\":[{\"name\":\"reviewer\",\"system_prompt\":\"project\"}]}",
         "project/plugin.json",
@@ -1859,7 +1888,7 @@ test "PluginManager keeps project manifest peers ahead of global config" {
         &mm,
         true,
     );
-    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global, null);
     const reviewer = pm.findPeerProfile("reviewer").?;
     try std.testing.expectEqualStrings("project", reviewer.system_prompt);
 }
@@ -1923,7 +1952,7 @@ test "PluginManager routes MCP prompts to project manifests before global config
     defer mm.deinit();
 
     try pm.registerBuiltins();
-    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project, null);
     const manifest = try std.fmt.allocPrint(
         gpa,
         "{{\"name\":\"project-plugin\",\"mcp_servers\":[{{\"name\":\"docs\",\"command\":\"python3\",\"args\":[\"{s}\",\"project\"]}}]}}",
@@ -1931,7 +1960,7 @@ test "PluginManager routes MCP prompts to project manifests before global config
     );
     defer gpa.free(manifest);
     try pm.parseManifestJson(manifest, "project/plugin.json", "project-plugin", &hr, &mm, true);
-    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global);
+    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global, null);
 
     try std.testing.expectEqual(@as(usize, 2), mm.servers.items.len);
     try std.testing.expectEqualStrings("project-plugin", mm.findServerByName("docs").?.config.source.?);

@@ -24,14 +24,15 @@ Add `--interruptions-only` to test cancellation and staging cleanup without runn
 
 ### Test HTTP MCP connections
 
-Run the HTTP MCP test from the repository root on macOS or Linux. The test uses loopback servers and temporary config. It does not use real credentials.
+Run the HTTP MCP and OAuth tests from the repository root on macOS or Linux. The tests use loopback servers, temporary config, and fake credentials. The OAuth test uses a simulated browser.
 
 ```sh
 zig build
 python3 -B tests/mcp_http.py zig-out/bin/badger
+python3 -B tests/mcp_oauth.py zig-out/bin/badger
 ```
 
-The release workflow also runs this test.
+The release workflow also runs these tests.
 
 ## Track `main` with a managed source install
 

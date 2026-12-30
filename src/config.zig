@@ -58,7 +58,7 @@ pub const PeerProfileConfig = struct {
 
 pub const McpServerConfig = struct {
     pub const Transport = union(enum) {
-        http: struct { url: []u8, authorization: ?[]u8 },
+        http: struct { url: []u8, authorization: ?[]u8, oauth: ?ConfigLayer = null },
         stdio: struct { command: []u8, args: []([]u8) },
     };
 
@@ -311,6 +311,7 @@ fn mergeConfigObject(
         const transport: McpServerConfig.Transport = if (stringField(item.object, "url")) |url| .{ .http = .{
             .url = try gpa.dupe(u8, url),
             .authorization = try duplicateOpt(gpa, stringField(item.object, "authorization")),
+            .oauth = if (stringField(item.object, "oauth")) |v| std.meta.stringToEnum(ConfigLayer, v) else null,
         } } else if (stringField(item.object, "command")) |command| blk: {
             const source_args = arrayField(item.object, "args");
             var string_count: usize = 0;
@@ -616,6 +617,9 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
                     if (http.authorization) |auth| {
                         try jw.objectField("authorization");
                         try jw.write(auth);
+                    } else if (http.oauth) |scope| {
+                        try jw.objectField("oauth");
+                        try jw.write(@tagName(scope));
                     }
                 },
                 .stdio => |stdio| {
@@ -1342,6 +1346,7 @@ pub fn upsertMcpServerInConfig(
     auth_header: ?[]const u8,
     command: ?[]const u8,
     args: []const []const u8,
+    oauth_scope: ?ConfigLayer,
 ) !void {
     if (std.fs.path.dirname(config_path)) |dir| {
         if (dir.len > 0) Io.Dir.cwd().createDirPath(io, dir) catch {};
@@ -1384,6 +1389,8 @@ pub fn upsertMcpServerInConfig(
         try entry.put(arena, "url", .{ .string = u });
         if (auth_header) |ah| {
             try entry.put(arena, "authorization", .{ .string = ah });
+        } else if (oauth_scope) |scope| {
+            try entry.put(arena, "oauth", .{ .string = @tagName(scope) });
         }
     } else if (command) |cmd| {
         try entry.put(arena, "command", .{ .string = cmd });
@@ -1796,8 +1803,8 @@ test "saving provider settings keeps deployment and MCP configuration" {
 
     const path = try std.fmt.allocPrint(gpa, "{s}/.badger/config.json", .{fake_home});
     defer gpa.free(path);
-    try upsertMcpServerInConfig(gpa, io, path, "local", null, null, "mcp-demo", &.{"arg with spaces"});
-    try upsertMcpServerInConfig(gpa, io, path, "remote", "https://example.test/mcp", "Bearer test-token", null, &.{});
+    try upsertMcpServerInConfig(gpa, io, path, "local", null, null, "mcp-demo", &.{"arg with spaces"}, null);
+    try upsertMcpServerInConfig(gpa, io, path, "remote", "https://example.test/mcp", "Bearer test-token", null, &.{}, null);
 
     try saveProviderConfig(gpa, io, fake_home, .azure_foundry, .{
         .base_url = "https://my-foundry.openai.azure.com",

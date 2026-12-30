@@ -14,9 +14,17 @@ Type `/mcp` and choose **Add server**, **List connections**, or **Disconnect ser
 
 New connections default to the current session. To reconnect at startup, save the connection to project config (`.badger/config.json`) or global config (`~/.badger/config.json`). Plugins can also declare MCP servers.
 
-Only start Badger in workspaces you trust. Local MCP servers run commands with your permissions. If you save an HTTP Authorization value to `config.json`, Badger stores it in plaintext.
-
 Use `/mcp list`, `/mcp add ...`, or `/mcp remove ...` to bypass the menu.
+
+For OAuth, leave **Authorization** blank. If the server returns HTTP 401 and advertises a supported OAuth flow, Badger opens your browser. To cancel, deny access in your browser. Badger waits up to two minutes for authorization.
+
+Automatic OAuth requires protected resource metadata and an authorization server that supports public dynamic client registration and PKCE with S256. Use HTTPS for remote servers. Plain HTTP works only on numeric loopback addresses. If automatic OAuth is not available, supply a manual Authorization header.
+
+Badger keeps session-only OAuth credentials in memory. For saved connections, Badger stores access tokens in private files under `~/.badger/mcp-credentials/`, not in `config.json`. These files are not encrypted. Project tokens apply only to the project that saved them.
+
+Saved tokens can reconnect at startup without a browser. If the server rejects a token, run `/mcp add` again in a terminal to reauthorize.
+
+Only start Badger in workspaces you trust. Local MCP servers run commands with your permissions. If you save a manual Authorization header to `config.json`, Badger stores that header in plaintext.
 
 ## Discover Agent Skills
 

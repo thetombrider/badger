@@ -59,6 +59,9 @@ class McpHttpTests(unittest.TestCase):
                 self.wfile.write(reply)
 
             def do_GET(self):
+                if self.path == '/fixture-challenge':
+                    self.send_error(404)
+                    return
                 redirect_requests.append(self.headers.get('Authorization') is not None)
                 self.send_error(404)
 
@@ -117,7 +120,7 @@ class McpHttpTests(unittest.TestCase):
                     self.send_header("Content-Type", mime)
                 if code == 401 or (challenge and method == failure):
                     self.send_header("WWW-Authenticate", "Basic realm=\"fixture\"")
-                    self.send_header("WWW-Authenticate", "Bearer resource_metadata=\"http://127.0.0.1/fixture-challenge\"")
+                    self.send_header("WWW-Authenticate", f'Bearer resource_metadata="{base}/fixture-challenge"')
                 self.end_headers()
                 if reply:
                     try:
