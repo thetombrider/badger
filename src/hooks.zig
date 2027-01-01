@@ -20,8 +20,6 @@ pub const Event = enum {
     post_turn,
     pre_tool,
     post_tool,
-    peer_spawn,
-    peer_message,
     session_end,
 
     pub fn asString(self: Event) []const u8 {
@@ -31,8 +29,6 @@ pub const Event = enum {
             .post_turn => "post_turn",
             .pre_tool => "pre_tool",
             .post_tool => "post_tool",
-            .peer_spawn => "peer_spawn",
-            .peer_message => "peer_message",
             .session_end => "session_end",
         };
     }
@@ -43,8 +39,6 @@ pub const Event = enum {
         if (std.mem.eql(u8, s, "post_turn")) return .post_turn;
         if (std.mem.eql(u8, s, "pre_tool")) return .pre_tool;
         if (std.mem.eql(u8, s, "post_tool")) return .post_tool;
-        if (std.mem.eql(u8, s, "peer_spawn")) return .peer_spawn;
-        if (std.mem.eql(u8, s, "peer_message")) return .peer_message;
         if (std.mem.eql(u8, s, "session_end")) return .session_end;
         return null;
     }
@@ -66,7 +60,6 @@ pub const HookPayload = struct {
     tool_name: ?[]const u8 = null,
     tool_args: ?[]const u8 = null,
     tool_output: ?[]const u8 = null,
-    peer_name: ?[]const u8 = null,
     message: ?[]const u8 = null,
     ask_requested: bool = false,
     ask_reason: ?[]const u8 = null,
@@ -199,7 +192,7 @@ pub const HookRegistry = struct {
             for (self.shell_hooks.items) |hook| {
                 if (hook.event != payload.event) continue;
                 if (hook.matcher) |m| {
-                    const target = payload.tool_name orelse payload.peer_name orelse "";
+                    const target = payload.tool_name orelse "";
                     if (std.mem.indexOf(u8, target, m) == null) continue;
                 }
 
@@ -228,7 +221,7 @@ pub const HookRegistry = struct {
         for (self.plugin_hooks.items) |hook| {
             if (hook.event != payload.event) continue;
             if (hook.matcher) |m| {
-                const target = payload.tool_name orelse payload.peer_name orelse "";
+                const target = payload.tool_name orelse "";
                 if (std.mem.indexOf(u8, target, m) == null) continue;
             }
             var d = hook.callback(hook.ctx, self.gpa, payload);
@@ -480,10 +473,6 @@ fn encodePayloadJson(gpa: std.mem.Allocator, payload: HookPayload) ![]u8 {
     }
     if (payload.tool_output) |v| {
         try jw.objectField("tool_output");
-        try jw.write(v);
-    }
-    if (payload.peer_name) |v| {
-        try jw.objectField("peer_name");
         try jw.write(v);
     }
     if (payload.message) |v| {

@@ -1,8 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
 const agent_mod = @import("agent.zig");
-const ipc = @import("ipc_bus.zig");
-const PeerLauncher = @import("peer_launcher.zig").PeerLauncher;
 const PluginManager = @import("plugins.zig").PluginManager;
 const md = @import("markdown.zig");
 const output = @import("output.zig");
@@ -26,8 +24,7 @@ pub const CliContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
     agent: *agent_mod.Agent,
-    hub: *ipc.IpcBus,
-    launcher: *PeerLauncher,
+    cwd: []const u8,
     hook_reg: *hooks.HookRegistry,
     mcp_mgr: *mcp.McpManager,
     plugin_mgr: *PluginManager,
@@ -39,8 +36,6 @@ pub const CliContext = struct {
     base_system_prompt: ?[]const u8 = null,
     cancel_flag: std.atomic.Value(bool) = .init(false),
     is_tty: bool,
-    is_sibling_pane: bool = false,
-    peer_completed: bool = false,
     approvals_enabled: bool = true,
     approval_policy: approvals.ApprovalPolicy,
     stream_to_stdout: bool = true,
@@ -49,29 +44,24 @@ pub const CliContext = struct {
     terminal: composer.TerminalUi,
     renderer: md.StreamRenderer,
     // Streaming and modal state (guarded by terminal.out_mutex).
-    turn_active: bool = false,
     modal_state: modals.State = .{},
-    pending_events: std.ArrayList([]u8) = .empty,
     picker_active: bool = false,
 
     pub fn init(
         gpa: std.mem.Allocator,
         io: Io,
         agent: *agent_mod.Agent,
-        hub: *ipc.IpcBus,
-        launcher: *PeerLauncher,
+        cwd: []const u8,
         is_tty: bool,
         json_mode: bool,
     ) CliContext {
-        std.debug.assert(agent.deps.bus == hub and agent.deps.launcher == launcher);
         var renderer = md.StreamRenderer.init(gpa, is_tty and !json_mode);
         renderer.get_terminal_cols = stdoutCols;
         return .{
             .gpa = gpa,
             .io = io,
             .agent = agent,
-            .hub = hub,
-            .launcher = launcher,
+            .cwd = cwd,
             .hook_reg = agent.deps.hooks,
             .mcp_mgr = agent.deps.mcp,
             .plugin_mgr = agent.deps.plugins,
@@ -85,9 +75,6 @@ pub const CliContext = struct {
 
     pub fn deinit(self: *CliContext) void {
         self.terminal.deinit();
-        self.modal_state.deinit(self.gpa);
-        for (self.pending_events.items) |ev| self.gpa.free(ev);
-        self.pending_events.deinit(self.gpa);
         for (self.owned_cfg_strings.items) |s| self.gpa.free(s);
         self.owned_cfg_strings.deinit(self.gpa);
         for (self.workspace_files.items) |f| self.gpa.free(f);
@@ -104,24 +91,6 @@ pub const CliContext = struct {
         errdefer self.gpa.free(d);
         try self.owned_cfg_strings.append(self.gpa, d);
         return d;
-    }
-
-    pub fn startEventWatcher(self: *CliContext) !void {
-        try self.hub.startEventWatcher(self.agent.name, self, onBusEvent);
-    }
-
-    pub fn flushPendingEvents(self: *CliContext) void {
-        self.terminal.out_mutex.lockUncancelable(self.io);
-        defer self.terminal.out_mutex.unlock(self.io);
-        self.flushPendingEventsLocked();
-    }
-
-    fn flushPendingEventsLocked(self: *CliContext) void {
-        for (self.pending_events.items) |line| {
-            Io.File.stderr().writeStreamingAll(self.io, line) catch {};
-            self.gpa.free(line);
-        }
-        self.pending_events.clearRetainingCapacity();
     }
 
     pub fn writeStdout(self: *CliContext, bytes: []const u8) void {
@@ -216,15 +185,11 @@ fn onToolResult(
     defer cli.terminal.out_mutex.unlock(cli.io);
     const approval = cli.modal_state.tool_approval;
     cli.modal_state.tool_approval = null;
-    if (cli.is_tty and !is_error and approval == null and render_lines.len == 0 and
-        (std.mem.eql(u8, summary, "read_messages (0 unread)") or std.mem.eql(u8, summary, "list_agents"))) return;
-
     const repaint = suspendWorkingComposerLocked(cli);
     defer restoreWorkingComposerLocked(cli, repaint);
     cli.flushMarkdownLocked();
 
     const cols = if (cli.is_tty) stdoutCols() else 100;
-    const local = std.mem.eql(u8, agent_name, cli.agent.name);
 
     var aw: Io.Writer.Allocating = .init(cli.gpa);
     defer aw.deinit();
@@ -235,7 +200,6 @@ fn onToolResult(
         cli.is_tty,
         cols,
         agent_name,
-        local,
         tool_name,
         tool_args,
         summary,
@@ -255,7 +219,7 @@ test "terminal tool summary aligns explicit newlines and automatic wraps" {
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const width = 42;
-    try output.writeToolCallBlock(wrapTextUtf8, gpa, &out.writer, true, width, "main", true, "bash", "{}", "bash `python3 - <<'PY'\nimport os, pexpect, re, tempfile` (exit 0)", "", &.{}, true, false);
+    try output.writeToolCallBlock(wrapTextUtf8, gpa, &out.writer, true, width, "main", "bash", "{}", "bash `python3 - <<'PY'\nimport os, pexpect, re, tempfile` (exit 0)", "", &.{}, true, false);
     var lines = std.mem.splitScalar(u8, out.written(), '\n');
     const header = try sanitizeTerminalText(gpa, lines.next().?);
     defer gpa.free(header);
@@ -275,102 +239,8 @@ test "terminal tool summary aligns explicit newlines and automatic wraps" {
     try std.testing.expect(count >= 2);
 }
 
-fn showRoomMessage(viewer: []const u8, sender: []const u8, target: []const u8) bool {
-    return std.mem.eql(u8, viewer, "main") or
-        std.mem.eql(u8, target, "*") or
-        std.mem.eql(u8, viewer, sender) or
-        std.mem.eql(u8, viewer, target);
-}
-
-test "main sees the room while peers see their own messages and broadcasts" {
-    try std.testing.expect(showRoomMessage("main", "worker", "reviewer"));
-    try std.testing.expect(showRoomMessage("worker", "worker", "reviewer"));
-    try std.testing.expect(showRoomMessage("reviewer", "worker", "reviewer"));
-    try std.testing.expect(showRoomMessage("worker", "reviewer", "*"));
-    try std.testing.expect(!showRoomMessage("worker", "main", "reviewer"));
-    try std.testing.expect(!showRoomMessage("worker", "you", "main"));
-}
-
-fn onBusEvent(ctx_ptr: ?*anyopaque, ev: ipc.BusEvent) void {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx_ptr.?));
-    if (cli.json_mode) return;
-
-    const a_color = md.agentColor(ev.agent);
-    const t_color = if (std.mem.eql(u8, ev.target, "*")) md.FG_WARN else md.agentColor(ev.target);
-
-    var line_opt: ?[]u8 = null;
-    defer if (line_opt) |l| cli.gpa.free(l);
-
-    if (std.mem.eql(u8, ev.kind, "spawn")) {
-        if (std.mem.eql(u8, ev.agent, cli.agent.name)) return;
-        line_opt = if (cli.is_tty)
-            std.fmt.allocPrint(
-                cli.gpa,
-                "  {s}◇{s} {s}@{s}{s} {s}{s}{s}\n",
-                .{ md.FG_ACCENT, md.RESET, a_color, ev.agent, md.RESET, md.FG_DIM, ev.text, md.RESET },
-            ) catch return
-        else
-            std.fmt.allocPrint(cli.gpa, "  [peer] {s} {s}\n", .{ ev.agent, ev.text }) catch return;
-    } else if (std.mem.eql(u8, ev.kind, "msg")) {
-        if (!showRoomMessage(cli.agent.name, ev.agent, ev.target)) return;
-        var clean: std.ArrayList(u8) = .empty;
-        defer clean.deinit(cli.gpa);
-        for (ev.text) |c| {
-            if (clean.items.len >= 220) break;
-            if (c == '\r') continue;
-            if (c == '\n') {
-                clean.appendSlice(cli.gpa, "\n  ") catch break;
-            } else {
-                clean.append(cli.gpa, c) catch break;
-            }
-        }
-        const ellipsis = if (ev.text.len > 220) "…" else "";
-
-        line_opt = if (cli.is_tty)
-            std.fmt.allocPrint(
-                cli.gpa,
-                "\n  {s}{s}@{s}{s} {s}→{s} {s}@{s}{s}\n  {s}{s}{s}{s}\n\n",
-                .{ md.BOLD, a_color, ev.agent, md.RESET, md.FG_DIM, md.RESET, t_color, ev.target, md.RESET, md.FG_TEXT, clean.items, ellipsis, md.RESET },
-            ) catch return
-        else
-            std.fmt.allocPrint(cli.gpa, "  [room] @{s} -> @{s}: {s}{s}\n", .{ ev.agent, ev.target, clean.items, ellipsis }) catch return;
-    } else if (std.mem.eql(u8, ev.kind, "tool") and !cli.is_tty and !std.mem.eql(u8, ev.agent, cli.agent.name)) {
-        // In non-TTY/ask mode keep compact remote tool trace; in interactive TTY panes tool work stays private per pane (Ctrl+O shows all)
-        const dot = if (ev.is_error) "✗" else "●";
-        line_opt = std.fmt.allocPrint(cli.gpa, "  {s} [{s}] {s}\n", .{ dot, ev.agent, ev.text }) catch return;
-    }
-
-    const line = line_opt orelse return;
-
-    cli.terminal.out_mutex.lockUncancelable(cli.io);
-    defer cli.terminal.out_mutex.unlock(cli.io);
-
-    if (modalContext(cli).redrawApprovalForEventLocked(line)) return;
-
-    if (cli.picker_active or (cli.turn_active and (!cli.terminal.working_input or cli.modal_state.handoff.active))) {
-        // Do not overwrite a modal or interrupt a non-interactive turn.
-        if (cli.gpa.dupe(u8, line)) |dup| {
-            cli.pending_events.append(cli.gpa, dup) catch cli.gpa.free(dup);
-        } else |_| {}
-        return;
-    }
-
-    if (!cli.turn_active) cli.flushMarkdownLocked();
-    if (cli.terminal.prompt_active) {
-        CliContext.writeStdoutUnlocked(sync_update_begin, cli.io);
-        defer CliContext.writeStdoutUnlocked(sync_update_end, cli.io);
-        cli.terminal.clearInlinePromptLocked();
-        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-        renderInlinePromptLocked(cli, cli.terminal.prompt_text, cli.terminal.prompt_cursor);
-    } else {
-        Io.File.stderr().writeStreamingAll(cli.io, line) catch {};
-    }
-}
-
 pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
-    const start_traces = cli.hub.traces.items.len;
-    try cli.startEventWatcher();
-    defer cli.hub.stopEventWatcher();
+    const start_traces = cli.agent.tool_traces.entries.items.len;
     cli.renderer.reset();
 
     const reply = cli.agent.runTurn(prompt, .{
@@ -389,10 +259,6 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
     cli.flushMarkdownLocked();
     cli.terminal.out_mutex.unlock(cli.io);
 
-    cli.launcher.shutdownChildren(cli.hub);
-    // Join after the final scan so no watcher can append traces while we serialize them.
-    cli.hub.stopEventWatcher();
-
     if (cli.stream_json or cli.json_mode) {
         var aw: Io.Writer.Allocating = .init(cli.gpa);
         defer aw.deinit();
@@ -402,7 +268,7 @@ pub fn runAsk(cli: *CliContext, prompt: []const u8) !void {
             .model = cli.agent.provider_config.model,
             .session_id = cli.agent.session_id,
             .usage = cli.agent.usage,
-        }, if (cli.stream_json) .done else .{ .json = cli.hub.traces.items[start_traces..] });
+        }, if (cli.stream_json) .done else .{ .json = cli.agent.tool_traces.entries.items[start_traces..] });
         cli.writeStdout(aw.written());
     } else if (cli.renderer.has_output and !cli.is_tty) {
         cli.writeStdout("\n");
@@ -459,12 +325,6 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
     const home_dir = if (cli.env) |e| e.get("HOME") else null;
     refreshCliSkills(cli, home_dir);
 
-    try cli.startEventWatcher();
-    defer {
-        cli.hub.stopEventWatcher();
-        cli.launcher.shutdownChildren(cli.hub);
-    }
-
     // Minimal fx.sh-style full-width header directly in native scrollback
     if (cli.is_tty) {
         printHeader(cli);
@@ -472,7 +332,6 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
 
     if (initial_prompt) |p| {
         if (cli.is_tty) refreshGitBranch(cli);
-        cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
         try executeInteractiveTurn(cli, p);
     }
 
@@ -484,17 +343,11 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
 
     while (true) {
         if (cli.is_tty) refreshGitBranch(cli);
-        if (cli.is_sibling_pane and cli.peer_completed) {
-            cli.hub.markPeerReadyToRestart(cli.agent.name, cli.agent.provider_config.model);
-        } else {
-            cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .idle);
-        }
-
         const input_action: tty_input.InputAction = if (cli.terminal.popQueuedFront()) |line| queued: {
             composerPrompt(cli).clearInlinePromptAndPrintSubmitted(line);
             break :queued .{ .line = line };
         } else if (cli.is_tty)
-            try tty_input.readInlineInputTty(inputContext(cli), history.items)
+            try tty_input.readInlineInputTty(composerPrompt(cli), history.items)
         else
             try tty_input.readLineNonTty(cli.gpa, cli.io);
 
@@ -502,26 +355,6 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
             .eof => break,
             .toggle_detail => {
                 printRecentDetails(cli, 5);
-                continue;
-            },
-            .peer_messages => {
-                var incoming = try cli.hub.readMessages(cli.agent.name, 0);
-                defer {
-                    for (incoming.items) |*m| m.deinit(cli.gpa);
-                    incoming.deinit(cli.gpa);
-                }
-                if (incoming.items.len == 0) continue;
-
-                var aw: Io.Writer.Allocating = .init(cli.gpa);
-                defer aw.deinit();
-                try aw.writer.writeAll("New messages from sibling peers:\n");
-                for (incoming.items) |m| {
-                    try aw.writer.print("From {s}: {s}\n", .{ m.from, m.body });
-                }
-                try aw.writer.writeAll("\nRespond using `send_message` if a reply is needed.");
-
-                cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
-                try executeInteractiveTurn(cli, aw.written());
                 continue;
             },
             .line => |raw| {
@@ -542,36 +375,6 @@ pub fn runInteractive(cli: *CliContext, initial_prompt: ?[]const u8) !void {
                     continue;
                 }
 
-                // Hybrid @mention routing: `@peer msg` or `@all msg` routes directly over the bus
-                if (trimmed.len > 1 and trimmed[0] == '@') {
-                    const sp = std.mem.indexOfScalar(u8, trimmed, ' ');
-                    const mention = if (sp) |idx| trimmed[1..idx] else trimmed[1..];
-                    const body = if (sp) |idx| std.mem.trim(u8, trimmed[idx + 1 ..], " \t") else "";
-                    if (body.len > 0) {
-                        if (std.mem.eql(u8, mention, "all")) {
-                            _ = cli.agent.sendPeerMessage("you", "*", body) catch 0;
-                            cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
-                            try executeInteractiveTurn(cli, body);
-                            continue;
-                        }
-                        if (!std.mem.eql(u8, mention, cli.agent.name)) {
-                            const delivered = cli.agent.sendPeerMessage("you", mention, body) catch 0;
-                            if (delivered > 0) {
-                                cli.terminal.clearPendingImages();
-                                cli.printStdout("  {s}→ routed to @{s}{s}\n\n", .{ md.FG_DIM, mention, md.RESET });
-                                continue;
-                            }
-                        } else {
-                            cli.hub.appendRoomMessage("you", cli.agent.name, body);
-                            cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
-                            try executeInteractiveTurn(cli, body);
-                            continue;
-                        }
-                    }
-                }
-
-                cli.hub.appendRoomMessage("you", cli.agent.name, effective_prompt);
-                cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
                 try executeInteractiveTurn(cli, effective_prompt);
             },
         }
@@ -583,7 +386,6 @@ fn executeInteractiveTurn(cli: *CliContext, prompt: []const u8) !void {
 }
 
 pub fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_mentions: bool) !void {
-    cli.peer_completed = false;
     cli.renderer.reset();
 
     if (cli.is_tty) {
@@ -606,7 +408,6 @@ pub fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_m
 
     cli.cancel_flag.store(false, .release);
     cli.terminal.out_mutex.lockUncancelable(cli.io);
-    cli.turn_active = true;
     cli.terminal.working_started_ns = Io.Clock.awake.now(cli.io).nanoseconds;
     cli.terminal.cancelling_started_ns = null;
     cli.terminal.working_total_tokens = cli.agent.usage.total_tokens;
@@ -617,7 +418,7 @@ pub fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_m
         var watcher_stop = false;
         const handoff = &cli.modal_state.handoff;
         const watcher = if (cli.is_tty and !cli.json_mode)
-            std.Thread.spawn(.{}, tty_input.watchWorkingInput, .{ inputContext(cli), handoff, &watcher_stop }) catch null
+            std.Thread.spawn(.{}, tty_input.watchWorkingInput, .{ composerPrompt(cli), handoff, &watcher_stop }) catch null
         else
             null;
         defer if (watcher) |t| {
@@ -635,9 +436,7 @@ pub fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_m
     const reply = outcome catch |err| {
         cli.terminal.out_mutex.lockUncancelable(cli.io);
         cli.flushMarkdownLocked();
-        cli.turn_active = false;
         cli.terminal.out_mutex.unlock(cli.io);
-        cli.flushPendingEvents();
         if (err == error.TurnCancelled) {
             cli.printStderr("\n  {s}✗ cancelled{s}\n\n", .{ md.FG_DIM, md.RESET });
         } else {
@@ -653,25 +452,16 @@ pub fn executeInteractiveTurnOpts(cli: *CliContext, prompt: []const u8, expand_m
         return;
     };
     defer cli.gpa.free(reply);
-    cli.peer_completed = true;
 
     cli.terminal.out_mutex.lockUncancelable(cli.io);
     cli.flushMarkdownLocked();
-    cli.turn_active = false;
     cli.terminal.out_mutex.unlock(cli.io);
 
-    if (reply.len > 0) cli.hub.appendRoomMessage(cli.agent.name, "you", reply);
-
     cli.writeStdout("\n");
-    cli.hub.pollEvents();
-    cli.flushPendingEvents();
 }
 
 pub fn printRecentDetails(cli: *CliContext, count: usize) void {
-    cli.hub.mutex.lockUncancelable(cli.io);
-    defer cli.hub.mutex.unlock(cli.io);
-
-    const traces = cli.hub.traces.items;
+    const traces = cli.agent.tool_traces.entries.items;
     const cols = if (traces.len == 0) 0 else stdoutCols();
     output.printRecentDetails(cli.gpa, traces, count, cols, cli, struct {
         fn write(ctx: ?*anyopaque, bytes: []const u8) void {
@@ -744,7 +534,7 @@ fn printHeader(cli: *CliContext) void {
 
 // Refresh between inputs so git is not invoked on every composer redraw.
 fn refreshGitBranch(cli: *CliContext) void {
-    const branch = readGitBranch(cli.gpa, cli.io, cli.launcher.cwd);
+    const branch = readGitBranch(cli.gpa, cli.io, cli.cwd);
     cli.terminal.out_mutex.lockUncancelable(cli.io);
     defer cli.terminal.out_mutex.unlock(cli.io);
     if (cli.terminal.git_branch) |old| cli.gpa.free(old);
@@ -773,7 +563,6 @@ fn composerPrompt(cli: *CliContext) composer.Prompt {
     return .{
         .terminal = &cli.terminal,
         .agent_name = cli.agent.name,
-        .hub = cli.hub,
         .ui_host = &cli.plugin_mgr.ui_host,
         .modal_active = &cli.modal_state.handoff.active,
         .picker_active = &cli.picker_active,
@@ -794,21 +583,6 @@ fn composerMenu(ctx: *anyopaque, text: []const u8, cursor: usize, dismissed: boo
     return buildComposerMenu(cli, text, cursor, dismissed);
 }
 
-fn inputContext(cli: *CliContext) tty_input.Context {
-    return .{ .prompt = composerPrompt(cli), .pollIdle = pollIdleInput, .routeWorkingLine = routeWorkingLine };
-}
-
-fn pollIdleInput(ctx: *anyopaque, draft_empty: bool) ?tty_input.InputAction {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx));
-    if (cli.hub.isShutdownSignaled()) return .eof;
-    if (draft_empty and cli.hub.hasUnreadMessages(cli.agent.name)) return .peer_messages;
-    return null;
-}
-
-fn renderInlinePromptLocked(cli: *CliContext, text: []const u8, cursor: usize) void {
-    composerPrompt(cli).renderInlinePromptLocked(text, cursor);
-}
-
 fn modalContext(cli: *CliContext) modals.Context {
     return .{
         .prompt = composerPrompt(cli),
@@ -818,12 +592,6 @@ fn modalContext(cli: *CliContext) modals.Context {
             fn call(ctx: *anyopaque) void {
                 const caller: *CliContext = @ptrCast(@alignCast(ctx));
                 caller.flushMarkdownLocked();
-            }
-        }.call,
-        .flushPendingEventsLocked = struct {
-            fn call(ctx: *anyopaque) void {
-                const caller: *CliContext = @ptrCast(@alignCast(ctx));
-                caller.flushPendingEventsLocked();
             }
         }.call,
     };
@@ -852,7 +620,7 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
     // Keep cli.approvals_enabled in sync if toggled directly
     if (!cli.approvals_enabled and !payload.ask_requested) return .{ .allow = true };
 
-    const cwd = if (cli.launcher.cwd.len > 0) cli.launcher.cwd else "";
+    const cwd = cli.cwd;
     var eval = cli.approval_policy.evaluateWithIo(cli.io, tool_name, payload.tool_args, cwd, payload.ask_requested) catch {
         return .{ .allow = true };
     };
@@ -886,7 +654,7 @@ fn onPreToolApprovalHook(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: 
 
 pub fn persistPwdApprovals(cli: *CliContext, upd: config.PwdApprovalUpdate) bool {
     const home = if (cli.env) |e| e.get("HOME") else null;
-    config.updatePwdApprovals(cli.gpa, cli.io, home, cli.launcher.cwd, upd) catch |err| {
+    config.updatePwdApprovals(cli.gpa, cli.io, home, cli.cwd, upd) catch |err| {
         if (!cli.json_mode) {
             cli.printStdout("  {s}warning: could not save ~/.badger/approvals.json ({s}){s}\n", .{ md.FG_WARN, @errorName(err), md.RESET });
         }
@@ -1111,36 +879,6 @@ fn expandFilesAndSkills(cli: *CliContext, prompt: []const u8) ![]u8 {
     return try aw.toOwnedSlice();
 }
 
-fn routeWorkingLine(ctx: *anyopaque, line: []const u8) bool {
-    const cli: *CliContext = @ptrCast(@alignCast(ctx));
-    if (line[0] == '@') {
-        if (std.mem.indexOfScalar(u8, line, ' ')) |space| {
-            const target = line[1..space];
-            const body = std.mem.trim(u8, line[space + 1 ..], " \t");
-            if (target.len > 0 and body.len > 0 and !std.mem.eql(u8, target, cli.agent.name) and
-                !std.mem.eql(u8, target, "all") and !std.mem.eql(u8, target, "*"))
-            {
-                const count = cli.agent.sendPeerMessage("you", target, body) catch 0;
-                if (count > 0) {
-                    cli.terminal.out_mutex.lockUncancelable(cli.io);
-                    defer cli.terminal.out_mutex.unlock(cli.io);
-                    if (!cli.modal_state.handoff.active) {
-                        const repaint = suspendWorkingComposerLocked(cli);
-                        defer restoreWorkingComposerLocked(cli, repaint);
-                        var msg: [256]u8 = undefined;
-                        if (std.fmt.bufPrint(&msg, "  → Sent to @{s}\n", .{target})) |receipt| {
-                            CliContext.writeStdoutUnlocked(receipt, cli.io);
-                        } else |_| {}
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-
-    return false;
-}
-
 test "containsIgnoreCase matches case-insensitive substrings" {
     try std.testing.expect(containsIgnoreCase("src/config.zig", "CONF"));
     try std.testing.expect(!containsIgnoreCase("src/config.zig", "xyz"));
@@ -1159,7 +897,6 @@ test "tool blocks format edits and cap previews" {
         false,
         80,
         "main",
-        true,
         "edit_file",
         "{\"path\":\"src/a.zig\",\"old_string\":\"old\",\"new_string\":\"new\"}",
         "edit_file src/a.zig (ok)",
@@ -1182,7 +919,7 @@ test "tool blocks format edits and cap previews" {
     const long_line: [400]u8 = @splat('a');
     var long_aw: Io.Writer.Allocating = .init(gpa);
     defer long_aw.deinit();
-    try output.writeToolCallBlock(wrapTextUtf8, gpa, &long_aw.writer, false, 40, "main", true, "read_file", "{}", "read_file big.js (1/1 lines)", &long_line, &.{}, null, false);
+    try output.writeToolCallBlock(wrapTextUtf8, gpa, &long_aw.writer, false, 40, "main", "read_file", "{}", "read_file big.js (1/1 lines)", &long_line, &.{}, null, false);
     var long_rows: usize = 0;
     for (long_aw.written()) |c| {
         if (c == '\n') long_rows += 1;
@@ -1202,6 +939,6 @@ test "tool blocks format edits and cap previews" {
         "\",\"new_string\":\"const replacement = true;\"}";
     var edit_aw: Io.Writer.Allocating = .init(gpa);
     defer edit_aw.deinit();
-    try output.writeToolCallBlock(wrapTextUtf8, gpa, &edit_aw.writer, false, 40, "main", true, "edit_file", big_edit_args, "edit_file src/x.zig (ok)", "Edited", &.{}, null, false);
+    try output.writeToolCallBlock(wrapTextUtf8, gpa, &edit_aw.writer, false, 40, "main", "edit_file", big_edit_args, "edit_file src/x.zig (ok)", "Edited", &.{}, null, false);
     try std.testing.expect(std.mem.indexOf(u8, edit_aw.written(), "| + const replacement = true;") != null);
 }

@@ -1,5 +1,7 @@
 # Architecture Review: `badger`
 
+> Historical review. Badger no longer includes the peer bus described here.
+
 **Repository:** `thetombrider/badger`  
 **Scope:** Full codebase (`src/`, `build.zig`, `build.zig.zon`, `README.md`, `examples/`) — 20 Zig source files, 21,335 LOC, zero external Zig dependencies  
 **Review Mode:** Independent, read-only architecture audit (no source code modified)

@@ -50,12 +50,6 @@ pub const HookConfig = struct {
     matcher: ?[]u8,
 };
 
-pub const PeerProfileConfig = struct {
-    name: []u8,
-    system_prompt: []u8,
-    model: ?[]u8,
-};
-
 pub const McpServerConfig = struct {
     pub const Transport = union(enum) {
         http: struct { url: []u8, authorization: ?[]u8, oauth: ?ConfigLayer = null },
@@ -81,13 +75,6 @@ fn deinitHook(entry: *Sourced(HookConfig), gpa: std.mem.Allocator) void {
     deinitOrigin(&entry.origin, gpa);
     gpa.free(entry.value.command);
     if (entry.value.matcher) |m| gpa.free(m);
-}
-
-fn deinitPeer(entry: *Sourced(PeerProfileConfig), gpa: std.mem.Allocator) void {
-    deinitOrigin(&entry.origin, gpa);
-    gpa.free(entry.value.name);
-    gpa.free(entry.value.system_prompt);
-    if (entry.value.model) |m| gpa.free(m);
 }
 
 fn deinitMcp(entry: *Sourced(McpServerConfig), gpa: std.mem.Allocator) void {
@@ -133,7 +120,6 @@ pub const UserConfig = struct {
     providers: std.StringHashMapUnmanaged(ProviderSavedConfig) = .empty,
     disabled_plugins: std.ArrayList([]u8) = .empty,
     hooks: std.ArrayList(Sourced(HookConfig)) = .empty,
-    peer_profiles: std.ArrayList(Sourced(PeerProfileConfig)) = .empty,
     mcp_servers: std.ArrayList(Sourced(McpServerConfig)) = .empty,
     skills: std.ArrayList(Sourced(SkillConfig)) = .empty,
     extra_fields: std.StringHashMapUnmanaged([]u8) = .empty,
@@ -166,8 +152,6 @@ pub const UserConfig = struct {
         self.disabled_plugins.deinit(gpa);
         for (self.hooks.items) |*entry| deinitHook(entry, gpa);
         self.hooks.deinit(gpa);
-        for (self.peer_profiles.items) |*entry| deinitPeer(entry, gpa);
-        self.peer_profiles.deinit(gpa);
         for (self.mcp_servers.items) |*entry| deinitMcp(entry, gpa);
         self.mcp_servers.deinit(gpa);
         for (self.skills.items) |*entry| deinitSkill(entry, gpa);
@@ -208,8 +192,8 @@ pub fn loadGlobalUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u
     return cfg;
 }
 
-/// Global first, then project. Scalars and valid same-name MCP servers and
-/// peer profiles take the later value; hooks and skills concatenate, and
+/// Global first, then project. Scalars and valid same-name MCP servers take
+/// the later value; hooks and skills concatenate, and
 /// disabled plugin names form a union. Named replacements keep their slot.
 pub fn loadUserConfig(gpa: std.mem.Allocator, io: Io, home_dir: ?[]const u8) UserConfig {
     return loadUserConfigAt(gpa, io, home_dir, ".badger/config.json");
@@ -294,16 +278,6 @@ fn mergeConfigObject(
             .command = try gpa.dupe(u8, command),
             .matcher = try duplicateOpt(gpa, stringField(item.object, "matcher")),
         } });
-    }
-    for (arrayField(obj, "peer_profiles")) |item| {
-        if (item != .object) continue;
-        const name = stringField(item.object, "name") orelse continue;
-        const value: PeerProfileConfig = .{
-            .name = try gpa.dupe(u8, name),
-            .system_prompt = try gpa.dupe(u8, stringField(item.object, "system_prompt") orelse continue),
-            .model = try duplicateOpt(gpa, stringField(item.object, "model")),
-        };
-        try mergeNamed(PeerProfileConfig, gpa, &cfg.peer_profiles, origin, value);
     }
     for (arrayField(obj, "mcp_servers")) |item| {
         if (item != .object) continue;
@@ -430,9 +404,8 @@ fn captureExtraFields(gpa: std.mem.Allocator, obj: std.json.ObjectMap, cfg: *Use
 
 fn isManagedField(key: []const u8) bool {
     const managed = [_][]const u8{
-        "provider",         "base_url",  "model",            "api_version", "approvals",     "approval_mode",
-        "allowed_commands", "providers", "disabled_plugins", "hooks",       "peer_profiles", "mcp_servers",
-        "skills",
+        "provider",         "base_url",  "model",            "api_version", "approvals",   "approval_mode",
+        "allowed_commands", "providers", "disabled_plugins", "hooks",       "mcp_servers", "skills",
     };
     for (managed) |field| if (std.mem.eql(u8, key, field)) return true;
     return false;
@@ -442,7 +415,6 @@ fn mergeNamed(comptime T: type, gpa: std.mem.Allocator, list: *std.ArrayList(Sou
     const entry: Sourced(T) = .{ .origin = try duplicateOrigin(gpa, origin), .value = value };
     for (list.items) |*existing| {
         if (std.mem.eql(u8, existing.value.name, value.name)) {
-            if (T == PeerProfileConfig) deinitPeer(@ptrCast(existing), gpa);
             if (T == McpServerConfig) deinitMcp(@ptrCast(existing), gpa);
             existing.* = entry;
             return;
@@ -581,23 +553,6 @@ fn writeGlobalConfigFile(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, c
             if (entry.value.matcher) |matcher| {
                 try jw.objectField("matcher");
                 try jw.write(matcher);
-            }
-            try jw.endObject();
-        }
-        try jw.endArray();
-    }
-    if (cfg.peer_profiles.items.len > 0) {
-        try jw.objectField("peer_profiles");
-        try jw.beginArray();
-        for (cfg.peer_profiles.items) |entry| {
-            try jw.beginObject();
-            try jw.objectField("name");
-            try jw.write(entry.value.name);
-            try jw.objectField("system_prompt");
-            try jw.write(entry.value.system_prompt);
-            if (entry.value.model) |model| {
-                try jw.objectField("model");
-                try jw.write(model);
             }
             try jw.endObject();
         }
@@ -1815,9 +1770,8 @@ test "saving provider settings keeps deployment and MCP configuration" {
         .data =
         \\{
         \\  "providers":{"azure-foundry":{"x-provider":true,"deployments":{"prod-assistant":{"api":"responses","x-deployment":true}}}},
-        \\  "disabled_plugins":["peers"],
+        \\  "disabled_plugins":["approvals"],
         \\  "hooks":[{"event":"pre_tool","command":"true","matcher":"read_file","x-hook":true},{"event":42,"x-skipped":true}],
-        \\  "peer_profiles":[{"name":"reviewer","system_prompt":"Review this","model":"keep-model","x-peer":true},{"name":42,"x-skipped":true}],
         \\  "mcp_servers":[{"name":"keep","command":"keep-command","args":["keep-arg"],"x-owner":"team"},{"name":42,"x-skipped":true}],
         \\  "skills":["./skills",{"name":"inline","body":"Keep this"},42],
         \\  "extension":{"keep":true}
@@ -1874,13 +1828,10 @@ test "saving provider settings keeps deployment and MCP configuration" {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    try std.testing.expectEqualStrings("peers", root.get("disabled_plugins").?.array.items[0].string);
+    try std.testing.expectEqualStrings("approvals", root.get("disabled_plugins").?.array.items[0].string);
     try std.testing.expectEqualStrings("read_file", root.get("hooks").?.array.items[0].object.get("matcher").?.string);
     try std.testing.expect(root.get("hooks").?.array.items[0].object.get("x-hook").?.bool);
     try std.testing.expect(root.get("hooks").?.array.items[1].object.get("x-skipped").?.bool);
-    try std.testing.expectEqualStrings("keep-model", root.get("peer_profiles").?.array.items[0].object.get("model").?.string);
-    try std.testing.expect(root.get("peer_profiles").?.array.items[0].object.get("x-peer").?.bool);
-    try std.testing.expect(root.get("peer_profiles").?.array.items[1].object.get("x-skipped").?.bool);
     try std.testing.expectEqualStrings("./skills", root.get("skills").?.array.items[0].string);
     try std.testing.expect(root.get("skills").?.array.items[2] == .integer);
     try std.testing.expect(root.get("extension").?.object.get("keep").?.bool);
@@ -1898,7 +1849,6 @@ test "saving provider settings keeps deployment and MCP configuration" {
     try std.testing.expectEqualStrings("Bearer test-token", configured[3].object.get("authorization").?.string);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"disabled_plugins\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"hooks\""));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"peer_profiles\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"skills\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"mcp_servers\""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"extension\""));
@@ -1917,7 +1867,6 @@ test "loadUserConfig merges global then project with named project precedence" {
         .sub_path = ".badger/config.json",
         .data =
         \\{"model":"global-model","disabled_plugins":["one"],"hooks":[{"event":"pre_turn","command":"global"}],
-        \\ "peer_profiles":[{"name":"reviewer","system_prompt":"global"}],
         \\ "mcp_servers":[{"name":"same","command":"global"},{"name":"global-only","command":"global-only"}]}
         ,
     });
@@ -1925,7 +1874,6 @@ test "loadUserConfig merges global then project with named project precedence" {
         .sub_path = "project/.badger/config.json",
         .data =
         \\{"model":"project-model","disabled_plugins":["two"],"hooks":[{"event":"post_turn","command":"project"}],
-        \\ "peer_profiles":[{"name":"reviewer","system_prompt":"project"}],
         \\ "mcp_servers":[{"name":"same","command":"project"},{"name":"project-only","command":"project-only"}]}
         ,
     });
@@ -1938,8 +1886,6 @@ test "loadUserConfig merges global then project with named project precedence" {
     try std.testing.expectEqualStrings("project-model", cfg.model.?);
     try std.testing.expectEqual(@as(usize, 2), cfg.disabled_plugins.items.len);
     try std.testing.expectEqual(@as(usize, 2), cfg.hooks.items.len);
-    try std.testing.expectEqual(@as(usize, 1), cfg.peer_profiles.items.len);
-    try std.testing.expectEqualStrings("project", cfg.peer_profiles.items[0].value.system_prompt);
     try std.testing.expectEqual(@as(usize, 3), cfg.mcp_servers.items.len);
     try std.testing.expectEqualStrings("project", cfg.mcp_servers.items[0].value.transport.stdio.command);
 }

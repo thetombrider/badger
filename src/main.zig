@@ -13,12 +13,6 @@ const ProviderOptions = struct {
     api_version: ?[]const u8 = null,
 };
 
-const BusOptions = struct {
-    bus_dir: ?[]const u8 = null,
-    session_id: ?[]const u8 = null,
-    session_root: ?[]const u8 = null,
-};
-
 const Skills = struct {
     buf: [16][]const u8 = undefined,
     len: usize = 0,
@@ -30,11 +24,9 @@ const Skills = struct {
 
 const RuntimeOptions = struct {
     provider: ProviderOptions = .{},
-    bus: BusOptions = .{},
+    session_id: ?[]const u8 = null,
     skill: Skills = .{},
     system_prompt: ?[]const u8 = null,
-    peer_name: ?[]const u8 = null,
-    spawner_name: ?[]const u8 = null,
 };
 
 const ConversationOptions = struct {
@@ -46,58 +38,9 @@ const ConversationOptions = struct {
     stream_json: bool = false,
 };
 
-const TargetOptions = struct {
-    bus: BusOptions = .{},
-    json_output: bool = false,
-};
-
 const ParsedArgs = union(enum) {
-    interactive: struct {
-        conversation: ConversationOptions = .{},
-        peer_key_socket: ?[]const u8 = null,
-        peer_reservation: ?[]const u8 = null,
-    },
-    ask: struct {
-        conversation: ConversationOptions = .{},
-    },
-    peer: struct {
-        runtime: RuntimeOptions = .{},
-        peer_reservation: ?[]const u8 = null,
-        task: ?[]const u8 = null,
-    },
-    spawn: struct {
-        runtime: RuntimeOptions = .{},
-        name: ?[]const u8 = null,
-        task: ?[]const u8 = null,
-        from_name: ?[]const u8 = null,
-        shared_workspace: bool = false,
-        pane_mode: bool = false,
-        json_output: bool = false,
-    },
-    send: struct {
-        target: TargetOptions = .{},
-        to: ?[]const u8 = null,
-        body: ?[]const u8 = null,
-        from_name: ?[]const u8 = null,
-    },
-    ls: TargetOptions,
-    read: struct {
-        target: TargetOptions = .{},
-        as_name: ?[]const u8 = null,
-        wait_ms: u32 = 0,
-        follow: bool = false,
-    },
-    wait: struct {
-        target: TargetOptions = .{},
-        peer: ?[]const u8 = null,
-        timeout_ms: u32 = 30_000,
-        until: badger.swarm.WaitUntil = .idle,
-    },
-    stop: struct {
-        target: TargetOptions = .{},
-        peer: ?[]const u8 = null,
-        clean_worktrees: bool = false,
-    },
+    interactive: struct { conversation: ConversationOptions = .{} },
+    ask: struct { conversation: ConversationOptions = .{} },
     sessions: struct { json_output: bool = false },
     skills: struct { json_output: bool = false },
     plugin: struct {
@@ -123,8 +66,6 @@ const Flag = enum {
     provider_preset,
     base_url,
     api_key,
-    peer_key_socket,
-    peer_reservation,
     model,
     api_version,
     continue_latest,
@@ -132,22 +73,8 @@ const Flag = enum {
     json_output,
     stream_json,
     headless,
-    pane_mode,
-    shared_workspace,
-    clean_worktrees,
-    follow,
-    wait_ms,
-    timeout_ms,
-    until,
-    from_name,
-    as_name,
     skill,
-    bus_dir,
     session_id,
-    session_root,
-    peer_name,
-    spawner_name,
-    task,
     system_prompt,
     install,
 
@@ -155,8 +82,6 @@ const Flag = enum {
         .{ "--provider", .provider_preset },
         .{ "--base-url", .base_url },
         .{ "--api-key", .api_key },
-        .{ "--peer-key-socket", .peer_key_socket },
-        .{ "--peer-reservation", .peer_reservation },
         .{ "--model", .model },
         .{ "-m", .model },
         .{ "--api-version", .api_version },
@@ -167,32 +92,15 @@ const Flag = enum {
         .{ "--json", .json_output },
         .{ "--stream-json", .stream_json },
         .{ "--headless", .headless },
-        .{ "--pane", .pane_mode },
-        .{ "--shared", .shared_workspace },
-        .{ "--no-worktree", .shared_workspace },
-        .{ "--worktree", .shared_workspace },
-        .{ "--clean", .clean_worktrees },
-        .{ "--follow", .follow },
-        .{ "-f", .follow },
-        .{ "--wait-ms", .wait_ms },
-        .{ "--timeout-ms", .timeout_ms },
-        .{ "--until", .until },
-        .{ "--from", .from_name },
-        .{ "--as", .as_name },
         .{ "--skill", .skill },
-        .{ "--bus", .bus_dir },
         .{ "--session", .session_id },
-        .{ "--session-root", .session_root },
-        .{ "--name", .peer_name },
-        .{ "--spawner", .spawner_name },
-        .{ "--task", .task },
         .{ "--system-prompt", .system_prompt },
         .{ "--install", .install },
     });
 
     fn takesValue(self: Flag) bool {
         return switch (self) {
-            .continue_latest, .json_output, .stream_json, .headless, .pane_mode, .shared_workspace, .clean_worktrees, .follow, .install => false,
+            .continue_latest, .json_output, .stream_json, .headless, .install => false,
             else => true,
         };
     }
@@ -278,7 +186,6 @@ fn parseCommand(comptime cmd: Command, args: []const []const u8, command_index: 
             if (arg.len > 1 and arg[0] == '-') {
                 const free_text_slot = switch (cmd) {
                     .interactive, .ask => positional == 0,
-                    .send => positional == 1,
                     else => false,
                 };
                 if (!free_text_slot or !isDashLeadingText(arg)) return error.UnknownFlag;
@@ -286,13 +193,6 @@ fn parseCommand(comptime cmd: Command, args: []const []const u8, command_index: 
         }
         const slot: *?[]const u8 = switch (cmd) {
             .interactive, .ask => if (positional == 0) &out.conversation.prompt else return error.UnexpectedArgument,
-            .spawn => if (positional == 0) &out.name else return error.UnexpectedArgument,
-            .send => switch (positional) {
-                0 => &out.to,
-                1 => &out.body,
-                else => return error.UnexpectedArgument,
-            },
-            .wait, .stop => if (positional == 0) &out.peer else return error.UnexpectedArgument,
             .login, .logout => if (positional == 0) &out.positional_provider else return error.UnexpectedArgument,
             else => return error.UnexpectedArgument,
         };
@@ -310,16 +210,12 @@ fn setFlag(out: anytype, comptime flag: Flag, value: []const u8) !bool {
     if (@hasField(T, name)) {
         const field = &@field(out, name);
         switch (@TypeOf(field.*)) {
-            bool => field.* = flag != .shared_workspace or !eql(value, "--worktree"),
+            bool => field.* = true,
             ?[]const u8 => field.* = value,
             ?ProviderPreset => field.* = ProviderPreset.fromString(value) orelse return error.InvalidProvider,
-            u32 => field.* = std.fmt.parseInt(u32, value, 10) catch return error.InvalidNumber,
             Skills => if (field.len < field.buf.len) {
                 field.buf[field.len] = value;
                 field.len += 1;
-            },
-            badger.swarm.WaitUntil => {
-                field.* = if (std.ascii.eqlIgnoreCase(value, "done")) .done else if (std.ascii.eqlIgnoreCase(value, "idle")) .idle else return error.InvalidWaitState;
             },
             else => @compileError("unsupported flag field type for " ++ name),
         }
@@ -328,7 +224,7 @@ fn setFlag(out: anytype, comptime flag: Flag, value: []const u8) !bool {
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |field_name, field_type| {
         if (comptime switch (field_type) {
-            ProviderOptions, BusOptions, RuntimeOptions, ConversationOptions, TargetOptions => true,
+            ProviderOptions, RuntimeOptions, ConversationOptions => true,
             else => false,
         }) {
             if (try setFlag(&@field(out, field_name), flag, value)) return true;
@@ -339,17 +235,11 @@ fn setFlag(out: anytype, comptime flag: Flag, value: []const u8) !bool {
 
 fn printHelp(io: Io) void {
     const text =
-        \\badger — native Zig coding agent with multi-process sibling peers, MCP, hooks, and plugins
+        \\badger — native Zig coding agent with MCP, hooks, and plugins
         \\
         \\Usage:
         \\  badger [options] ["<prompt>"]          Start interactive native-scrollback session
         \\  badger ask [options] ["<prompt>"|-]    Run one non-interactive request (supports stdin, --json, --stream-json)
-        \\  badger spawn <name> [options]          Spawn a sibling peer (isolated git worktree by default; --shared to opt out)
-        \\  badger send <peer|all> ["<msg>"|-]     Send a message to a running peer (or broadcast to all)
-        \\  badger read [--as <p>] [--follow]      Read room or peer inbox messages (--wait-ms, --json)
-        \\  badger ls [--json]                     List live peers, PIDs, statuses, worktrees, and unread counts
-        \\  badger wait <peer|all> [--until done]  Block until peer(s) become idle/done (--timeout-ms)
-        \\  badger stop [peer|all] [--clean]       Stop peer(s) / swarm (--clean removes git worktrees)
         \\  badger skills [--json]                 List discovered SKILL.md Agent Skills
         \\  badger plugin add <source>             Install a plugin from a directory, owner/repo[/subdir][#ref], or git URL
         \\  badger plugin remove <name>            Remove an installed plugin
@@ -366,17 +256,14 @@ fn printHelp(io: Io) void {
         \\  --api-key <key>       API key (or OS keychain / ~/.badger/auth.json / env var)
         \\  --api-version <ver>   Optional Azure OpenAI api-version (e.g. 2024-10-21)
         \\  --skill <name>        Inject a discovered SKILL.md skill into the agent (repeatable)
-        \\  --session <id>        Target session ID (or BADGER_SESSION env var)
-        \\  --bus <dir>           Target IPC peer bus directory (or BADGER_BUS env var)
-        \\  --name <name>         Peer name on the bus (default: main)
+        \\  --session <id>        Use a specific session ID
         \\  -c, --continue        Continue the latest saved session in this workspace
         \\  -r, --resume <id>     Resume a specific session by ID
         \\  --json                Structured JSON output
         \\  --stream-json         NDJSON streaming events for `ask` (delta, tool, done)
         \\  -v, --version         Print version
         \\  -h, --help            Show this help
-        \\  --                   End options. Put it before a prompt or message that looks like a flag.
-        \\                       Example: badger send reviewer -- "--literal message"
+        \\  --                   End options. Put it before a prompt that looks like a flag.
         \\
     ;
     Io.File.stdout().writeStreamingAll(io, text) catch {};
@@ -442,7 +329,7 @@ pub fn main(init: std.process.Init) !void {
                     Io.File.stdout().writeStreamingAll(io, "No saved sessions.\n") catch {};
                 } else {
                     for (list.items) |s| {
-                        const line = try std.fmt.allocPrint(gpa, "{s}  ({d} room, {d} main msgs)\n", .{ s.id, s.room_count, s.message_count });
+                        const line = try std.fmt.allocPrint(gpa, "{s}  ({d} messages)\n", .{ s.id, s.message_count });
                         defer gpa.free(line);
                         Io.File.stdout().writeStreamingAll(io, line) catch {};
                     }
@@ -555,108 +442,16 @@ pub fn main(init: std.process.Init) !void {
             if (code != 0) std.process.exit(code);
             return;
         },
-        .send, .ls, .read, .wait, .stop => {
-            const target_opts = switch (parsed) {
-                .ls => |opts| opts,
-                inline .send, .read, .wait, .stop => |opts| opts.target,
-                else => unreachable,
-            };
-            var target = badger.swarm.resolveTarget(gpa, io, env, target_opts.bus.bus_dir, target_opts.bus.session_id, false) catch {
-                std.debug.print("No active badger session found. Pass --session <id> / --bus <dir> or run `badger spawn <name>` first.\n", .{});
-                std.process.exit(1);
-            };
-            defer target.deinit(gpa);
-
-            var hub = try badger.ipc_bus.IpcBus.init(gpa, io, target.bus_dir);
-            defer hub.deinit();
-            hub.owns_bus = false;
-            try hub.setSession(target.session_id, target_opts.bus.session_root);
-
-            switch (parsed) {
-                .ls => |opts| try badger.swarm.cmdLs(gpa, io, &hub, opts.json_output),
-                .send => |opts| {
-                    const to = opts.to orelse {
-                        std.debug.print("Usage: badger send <peer|all> \"<message>\"\n", .{});
-                        std.process.exit(2);
-                    };
-                    var stdin_owned: ?[]u8 = null;
-                    defer if (stdin_owned) |s| gpa.free(s);
-                    const body: []const u8 = if (opts.body) |msg| blk: {
-                        if (std.mem.eql(u8, msg, "-")) {
-                            stdin_owned = try badger.swarm.readAllStdin(gpa, io);
-                            break :blk std.mem.trim(u8, stdin_owned.?, " \t\r\n");
-                        }
-                        break :blk msg;
-                    } else blk: {
-                        stdin_owned = try badger.swarm.readAllStdin(gpa, io);
-                        break :blk std.mem.trim(u8, stdin_owned.?, " \t\r\n");
-                    };
-                    if (body.len == 0) {
-                        std.debug.print("Error: message body is empty.\n", .{});
-                        std.process.exit(2);
-                    }
-                    try badger.swarm.cmdSend(gpa, io, &hub, opts.from_name orelse "cli", to, body, target_opts.json_output);
-                },
-                .read => |opts| {
-                    try badger.swarm.cmdRead(gpa, io, &hub, .{
-                        .as_peer = opts.as_name,
-                        .wait_ms = opts.wait_ms,
-                        .follow = opts.follow,
-                        .json_output = target_opts.json_output,
-                    });
-                },
-                .wait => |opts| {
-                    const ok = try badger.swarm.cmdWait(
-                        gpa,
-                        io,
-                        &hub,
-                        opts.peer orelse "all",
-                        opts.until,
-                        opts.timeout_ms,
-                        target_opts.json_output,
-                    );
-                    if (!ok) std.process.exit(124);
-                },
-                .stop => |opts| {
-                    try badger.swarm.cmdStop(gpa, io, &hub, opts.peer, opts.clean_worktrees, target_opts.json_output);
-                },
-                else => unreachable,
-            }
-            return;
-        },
-        .interactive, .ask, .peer, .spawn => {},
+        .interactive, .ask => {},
     }
 
-    const runtime = switch (parsed) {
-        .interactive => |opts| opts.conversation.runtime,
-        .ask => |opts| opts.conversation.runtime,
-        .peer => |opts| opts.runtime,
-        .spawn => |opts| opts.runtime,
+    const conversation = switch (parsed) {
+        .interactive => |opts| opts.conversation,
+        .ask => |opts| opts.conversation,
         else => unreachable,
     };
-    const reservation = switch (parsed) {
-        .interactive => |opts| opts.peer_reservation,
-        .peer => |opts| opts.peer_reservation,
-        else => null,
-    };
-    const peer_key_socket = if (parsed == .interactive) parsed.interactive.peer_key_socket else null;
-    const bus_opts = runtime.bus;
+    const runtime = conversation.runtime;
     const provider = runtime.provider;
-
-    // Claim the launch before credential lookup or RPC plugin initialization.
-    var startup_lock: ?Io.File = null;
-    defer if (startup_lock) |lock| lock.close(io);
-    if (reservation) |id| {
-        if (runtime.spawner_name == null) {
-            return error.InvalidPeerReservation;
-        }
-        const bus = bus_opts.bus_dir orelse return error.InvalidPeerReservation;
-        const name = runtime.peer_name orelse return error.InvalidPeerReservation;
-        var launch_hub = try badger.ipc_bus.IpcBus.init(gpa, io, bus);
-        defer launch_hub.deinit();
-        launch_hub.owns_bus = false;
-        startup_lock = try launch_hub.claimPeerStartup(name, id);
-    }
 
     const home_dir = env.get("HOME");
     var user_cfg = badger.config.loadUserConfig(gpa, io, home_dir);
@@ -688,15 +483,7 @@ pub fn main(init: std.process.Init) !void {
     const env_key = preset.resolveApiKeyFromEnv(env);
     var saved_cred: ?badger.auth.LoadedCredential = null;
     defer if (saved_cred) |*sc| sc.deinit(gpa);
-    const relayed_key = if (peer_key_socket) |path| blk: {
-        if (bus_opts.bus_dir == null or runtime.spawner_name == null or provider.api_key != null) {
-            return error.InvalidPeerKeySocket;
-        }
-        break :blk try badger.peer_credential.receive(gpa, io, path);
-    } else null;
-    defer if (relayed_key) |key| gpa.free(key);
-    const explicit_key = provider.api_key orelse relayed_key;
-    const api_key: []const u8 = explicit_key orelse blk: {
+    const api_key: []const u8 = provider.api_key orelse blk: {
         if (env_key.len > 0) break :blk env_key;
         if (badger.auth.loadApiKey(gpa, io, home_dir, preset.asString())) |sc| {
             saved_cred = sc;
@@ -741,54 +528,8 @@ pub fn main(init: std.process.Init) !void {
         .api_version = api_version,
     };
 
-    const raw_exe = if (args.len > 0) args[0] else "badger";
-    const abs_exe_owned: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, raw_exe, gpa) catch null;
-    defer if (abs_exe_owned) |p| gpa.free(p);
-    const self_exe = abs_exe_owned orelse raw_exe;
-
     const cwd_owned: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
     defer if (cwd_owned) |p| gpa.free(p);
-
-    var launcher: badger.peer_launcher.PeerLauncher = .{
-        .gpa = gpa,
-        .io = io,
-        .self_exe = self_exe,
-        .cwd = cwd_owned orelse "",
-        .environ = env,
-        .cli_key = explicit_key,
-    };
-
-    // Scriptable swarm spawn (`badger spawn <name> ...`)
-    if (parsed == .spawn) {
-        const opts = parsed.spawn;
-        const peer_name = opts.name orelse runtime.peer_name orelse {
-            std.debug.print("Usage: badger spawn <name> [--task \"...\"] [--session <id>] [--model <m>] [--skill <s>] [--pane] [--json]\n", .{});
-            std.process.exit(2);
-        };
-        var target = try badger.swarm.resolveTarget(gpa, io, env, bus_opts.bus_dir, bus_opts.session_id, true);
-        defer target.deinit(gpa);
-
-        var hub = try badger.ipc_bus.IpcBus.init(gpa, io, target.bus_dir);
-        defer hub.deinit();
-        hub.owns_bus = false;
-        defer launcher.shutdownChildren(&hub);
-        try hub.setSession(target.session_id, bus_opts.session_root);
-        if (opts.pane_mode) {
-            launcher.spawn_mode = badger.peer_launcher.detectSpawnMode(gpa, io, env);
-        }
-
-        try badger.swarm.cmdSpawn(gpa, io, &hub, &launcher, provider_cfg, .{
-            .name = peer_name,
-            .task = opts.task,
-            .spawner = opts.from_name orelse runtime.spawner_name orelse "cli",
-            .pane_mode = opts.pane_mode,
-            .use_worktree = !opts.shared_workspace,
-            .skills = runtime.skill.slice(),
-            .system_prompt = runtime.system_prompt,
-            .json_output = opts.json_output,
-        });
-        return;
-    }
 
     var hook_reg = badger.hooks.HookRegistry.init(gpa, io);
     defer hook_reg.deinit();
@@ -831,34 +572,8 @@ pub fn main(init: std.process.Init) !void {
         combined_system_prompt = try sp_aw.toOwnedSlice();
     }
 
-    // Standalone headless peer process mode (`badger peer ...`)
-    if (parsed == .peer) {
-        const bus_dir = bus_opts.bus_dir orelse {
-            std.debug.print("Error: `badger peer` requires --bus <dir>.\n", .{});
-            std.process.exit(2);
-        };
-        const peer_name = runtime.peer_name orelse "peer";
-        const spawner_name = runtime.spawner_name orelse "main";
-        const task = parsed.peer.task orelse "";
-
-        var hub = try badger.ipc_bus.IpcBus.init(gpa, io, bus_dir);
-        defer hub.deinit();
-        hub.owns_bus = false;
-        defer launcher.shutdownChildren(&hub);
-        if (bus_opts.session_id) |sid| try hub.setSession(sid, bus_opts.session_root);
-
-        try registerWorker(&hub, peer_name, model, reservation, &startup_lock);
-        try badger.agent.runPeerProcess(gpa, io, .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider_cfg, peer_name, spawner_name, task, combined_system_prompt orelse runtime.system_prompt);
-        return;
-    }
-
-    const conversation = switch (parsed) {
-        .interactive => |opts| opts.conversation,
-        .ask => |opts| opts.conversation,
-        else => unreachable,
-    };
     const session_id: []u8 = blk: {
-        if (bus_opts.session_id) |sid| break :blk try gpa.dupe(u8, sid);
+        if (runtime.session_id) |sid| break :blk try gpa.dupe(u8, sid);
         if (conversation.resume_id) |rid| break :blk try gpa.dupe(u8, rid);
         if (conversation.continue_latest) {
             if (try badger.session.findLatestSessionId(gpa, io)) |latest| break :blk latest;
@@ -868,46 +583,16 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(session_id);
     provider_cfg.session_id = session_id;
 
-    const own_bus_dir: ?[]u8 = if (bus_opts.bus_dir == null)
-        try badger.session.sessionBusDirPath(gpa, session_id)
-    else
-        null;
-    defer if (own_bus_dir) |d| gpa.free(d);
-    const bus_dir = bus_opts.bus_dir orelse own_bus_dir.?;
-    const my_name = runtime.peer_name orelse "main";
-    const is_tty = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false);
-
-    var hub = try badger.ipc_bus.IpcBus.init(gpa, io, bus_dir);
-    defer hub.deinit();
-    hub.owns_bus = (bus_opts.bus_dir == null);
-    defer launcher.shutdownChildren(&hub);
-    try hub.setSession(session_id, bus_opts.session_root);
-    if (hub.owns_bus) {
-        // Both interactive and ask owners can reopen a stopped session.
-        try hub.clearShutdown();
-    }
-    if (parsed == .interactive and is_tty) {
-        launcher.spawn_mode = badger.peer_launcher.detectSpawnMode(gpa, io, env);
-    }
-
-    try registerWorker(&hub, my_name, model, reservation, &startup_lock);
-    defer hub.setPeerStatus(my_name, model, .done);
-
-    if (bus_opts.bus_dir != null) {
-        const join_note = try std.fmt.allocPrint(gpa, "pid {d} joined bus", .{badger.ipc_bus.currentPid()});
-        defer gpa.free(join_note);
-        hub.publishEvent("spawn", my_name, runtime.spawner_name orelse "main", join_note, null, false);
-    }
-
-    var main_agent = try badger.agent.Agent.init(gpa, io, my_name, .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider_cfg, combined_system_prompt orelse runtime.system_prompt, session_id);
+    const my_name = "main";
+    const is_tty = is_tty_init;
+    var main_agent = try badger.agent.Agent.init(gpa, io, my_name, .{ .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider_cfg, combined_system_prompt orelse runtime.system_prompt, session_id);
     defer main_agent.deinit();
-    main_agent.publish_tool_events = true;
+    const session_dir = try badger.session.sessionDirPath(gpa, session_id);
+    defer gpa.free(session_dir);
+    try Io.Dir.cwd().createDirPath(io, session_dir);
 
     if (conversation.continue_latest or conversation.resume_id != null) {
-        // Replay historical tool traces before the live watcher starts. The
-        // restore cursor prevents those same records from being delivered
-        // again, while restoreEvents retains the local agent's traces too.
-        hub.restoreEvents(my_name);
+        main_agent.tool_traces.restore(session_id);
 
         var saved = try badger.session.loadSession(gpa, io, session_id, my_name);
         defer {
@@ -925,9 +610,8 @@ pub fn main(init: std.process.Init) !void {
         end_dec.deinit(gpa);
     }
 
-    var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, &hub, &launcher, is_tty, conversation.json_output);
+    var cli_ctx = badger.cli.CliContext.init(gpa, io, &main_agent, cwd_owned orelse "", is_tty, conversation.json_output);
     cli_ctx.stream_json = conversation.stream_json;
-    cli_ctx.is_sibling_pane = bus_opts.bus_dir != null and runtime.spawner_name != null and is_tty;
     cli_ctx.env = env;
     cli_ctx.requested_skills = runtime.skill.slice();
     cli_ctx.base_system_prompt = base_system_prompt orelse runtime.system_prompt;
@@ -943,7 +627,7 @@ pub fn main(init: std.process.Init) !void {
     for (user_cfg.allowed_commands.items) |cmd_prefix| {
         cli_ctx.approval_policy.addAllowedPrefix(cmd_prefix) catch {};
     }
-    var pwd_approvals = badger.config.loadPwdApprovals(gpa, io, home_dir, launcher.cwd) catch badger.config.PwdApprovals{};
+    var pwd_approvals = badger.config.loadPwdApprovals(gpa, io, home_dir, cli_ctx.cwd) catch badger.config.PwdApprovals{};
     defer pwd_approvals.deinit(gpa);
     if (pwd_approvals.approval_mode) |am| {
         if (badger.approvals.ApprovalMode.fromString(am)) |m| {
@@ -965,13 +649,13 @@ pub fn main(init: std.process.Init) !void {
             defer if (stdin_prompt) |s| gpa.free(s);
             const prompt: []const u8 = if (conversation.prompt) |p| blk: {
                 if (std.mem.eql(u8, p, "-")) {
-                    stdin_prompt = try badger.swarm.readAllStdin(gpa, io);
+                    stdin_prompt = try readAllStdin(gpa, io);
                     break :blk std.mem.trim(u8, stdin_prompt.?, " \t\r\n");
                 }
                 break :blk p;
             } else blk: {
                 if (!is_tty) {
-                    stdin_prompt = try badger.swarm.readAllStdin(gpa, io);
+                    stdin_prompt = try readAllStdin(gpa, io);
                     break :blk std.mem.trim(u8, stdin_prompt.?, " \t\r\n");
                 }
                 std.debug.print("Error: `badger ask` requires a prompt or piped stdin.\n", .{});
@@ -990,14 +674,13 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn registerWorker(hub: *badger.ipc_bus.IpcBus, name: []const u8, model: []const u8, reservation: ?[]const u8, startup_lock: *?Io.File) !void {
-    if (reservation) |id| {
-        try hub.registerClaimedPeer(name, model, id);
-        startup_lock.*.?.close(hub.io);
-        startup_lock.* = null;
-    } else {
-        try hub.registerPeer(name, model, .running);
-    }
+fn readAllStdin(gpa: std.mem.Allocator, io: Io) ![]u8 {
+    var rbuf: [4096]u8 = undefined;
+    var freader = Io.File.stdin().reader(io, &rbuf);
+    var aw: Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    _ = try freader.interface.streamRemaining(&aw.writer);
+    return try aw.toOwnedSlice();
 }
 
 test {
@@ -1008,17 +691,8 @@ test "parseArgs accepts supported flags and positionals by command" {
     const cases = [_]struct { command: Command, args: []const []const u8 }{
         .{ .command = .interactive, .args = &.{"badger"} },
         .{ .command = .interactive, .args = &.{ "badger", "-m", "ask", "check", "-c", "-r", "s", "--json" } },
-        .{ .command = .interactive, .args = &.{ "badger", "--bus", "b", "--name", "n", "--spawner", "s", "--peer-reservation", "r", "--peer-key-socket", "socket", "prompt" } },
         .{ .command = .interactive, .args = &.{ "badger", "--", "ask" } },
         .{ .command = .ask, .args = &.{ "badger", "--provider", "ollama", "ask", "--stream-json", "--json", "-" } },
-        .{ .command = .peer, .args = &.{ "badger", "peer", "--bus", "b", "--name", "n", "--task", "t", "--spawner", "s", "--peer-reservation", "r" } },
-        .{ .command = .spawn, .args = &.{ "badger", "spawn", "peer", "--task", "t", "--model", "m", "--skill", "s", "--pane", "--no-worktree", "--from", "cli", "--json" } },
-        .{ .command = .spawn, .args = &.{ "badger", "spawn", "--name", "peer", "--worktree" } },
-        .{ .command = .send, .args = &.{ "badger", "send", "all", "-", "--from", "cli", "--session", "s", "--json" } },
-        .{ .command = .ls, .args = &.{ "badger", "--json", "ls", "--bus", "b", "--session-root", "root" } },
-        .{ .command = .read, .args = &.{ "badger", "read", "--as", "peer", "-f", "--wait-ms", "5" } },
-        .{ .command = .wait, .args = &.{ "badger", "wait", "peer", "--until", "IDLE", "--timeout-ms", "0" } },
-        .{ .command = .stop, .args = &.{ "badger", "stop", "all", "--clean" } },
         .{ .command = .sessions, .args = &.{ "badger", "sessions", "--json" } },
         .{ .command = .skills, .args = &.{ "badger", "skills", "--json" } },
         .{ .command = .plugin, .args = &.{ "badger", "--json", "plugin", "add", "o/r", "--project" } },
@@ -1039,16 +713,6 @@ test "parseArgs accepts supported flags and positionals by command" {
 
 test "parseArgs rejects unknown flags, misplaced flags, and invalid values" {
     const cases = [_]struct { args: []const []const u8, err: anyerror = error.UnsupportedFlag }{
-        .{ .args = &.{ "badger", "--pane" } },
-        .{ .args = &.{ "badger", "ask", "--peer-key-socket", "path" } },
-        .{ .args = &.{ "badger", "peer", "--continue" } },
-        .{ .args = &.{ "badger", "spawn", "peer", "--headless" } },
-        .{ .args = &.{ "badger", "send", "peer", "--as", "other" } },
-        .{ .args = &.{ "badger", "ls", "--model", "foo", "--clean" } },
-        .{ .args = &.{ "badger", "read", "--timeout-ms", "5" } },
-        .{ .args = &.{ "badger", "wait", "--follow" } },
-        .{ .args = &.{ "badger", "stop", "--shared" } },
-        .{ .args = &.{ "badger", "--bus", "dir", "sessions" } },
         .{ .args = &.{ "badger", "skills", "--skill", "name" } },
         .{ .args = &.{ "badger", "--model", "m", "plugin", "list" } },
         .{ .args = &.{ "badger", "login", "--api-key", "key" } },
@@ -1057,13 +721,10 @@ test "parseArgs rejects unknown flags, misplaced flags, and invalid values" {
         .{ .args = &.{ "badger", "ask", "--install" } },
         .{ .args = &.{ "badger", "update", "v1" }, .err = error.UnexpectedArgument },
         .{ .args = &.{ "badger", "ask", "--typo" }, .err = error.UnknownFlag },
+        .{ .args = &.{ "badger", "ask", "--bus", "dir" }, .err = error.UnknownFlag },
         .{ .args = &.{ "badger", "--typo" }, .err = error.UnknownFlag },
         .{ .args = &.{ "badger", "ask", "--model" }, .err = error.MissingFlagValue },
         .{ .args = &.{ "badger", "--provider", "invalid", "ask" }, .err = error.InvalidProvider },
-        .{ .args = &.{ "badger", "read", "--wait-ms", "-1" }, .err = error.InvalidNumber },
-        .{ .args = &.{ "badger", "wait", "--timeout-ms", "4294967296" }, .err = error.InvalidNumber },
-        .{ .args = &.{ "badger", "wait", "--until", "invalid" }, .err = error.InvalidWaitState },
-        .{ .args = &.{ "badger", "send", "peer", "hello", "extra" }, .err = error.UnexpectedArgument },
         .{ .args = &.{ "badger", "skills", "extra" }, .err = error.UnexpectedArgument },
     };
     for (cases) |case| {
@@ -1072,22 +733,19 @@ test "parseArgs rejects unknown flags, misplaced flags, and invalid values" {
     }
 }
 
-test "parseArgs preserves dash-leading prompts and messages without swallowing flags" {
+test "parseArgs preserves dash-leading prompts without swallowing flags" {
     const cases = [_]struct { args: []const []const u8, want: []const u8 }{
-        .{ .args = &.{ "badger", "send", "reviewer", "- fix the parser test", "--json" }, .want = "- fix the parser test" },
         .{ .args = &.{ "badger", "ask", "- first\n- second", "--json" }, .want = "- first\n- second" },
         .{ .args = &.{ "badger", "-\tinteractive bullet" }, .want = "-\tinteractive bullet" },
         .{ .args = &.{ "badger", "ask", "---" }, .want = "---" },
         .{ .args = &.{ "badger", "---\nheading" }, .want = "---\nheading" },
         .{ .args = &.{ "badger", "ask", "--", "--typo" }, .want = "--typo" },
-        .{ .args = &.{ "badger", "send", "reviewer", "--", "--clean" }, .want = "--clean" },
     };
     for (cases) |case| {
         const parsed = try parseArgs(case.args);
         const text = switch (parsed) {
             .interactive => |opts| opts.conversation.prompt,
             .ask => |opts| opts.conversation.prompt,
-            .send => |opts| opts.body,
             else => unreachable,
         };
         try std.testing.expectEqualStrings(case.want, text.?);
@@ -1095,10 +753,6 @@ test "parseArgs preserves dash-leading prompts and messages without swallowing f
     const invalid = [_]struct { args: []const []const u8, err: anyerror = error.UnknownFlag }{
         .{ .args = &.{ "badger", "ask", "--typo value" } },
         .{ .args = &.{ "badger", "-x" } },
-        .{ .args = &.{ "badger", "send", "reviewer", "--typo" } },
-        .{ .args = &.{ "badger", "send", "- not a recipient", "body" } },
-        .{ .args = &.{ "badger", "wait", "---" } },
-        .{ .args = &.{ "badger", "send", "reviewer", "--clean" }, .err = error.UnsupportedFlag },
     };
     for (invalid) |case| try std.testing.expectError(case.err, parseArgs(case.args));
 }
@@ -1114,18 +768,6 @@ test "parseArgs retains typed flag values, aliases, and plugin tails" {
     try t.expect(ask.json_output and ask.stream_json);
     try t.expectEqualStrings("saved", ask.resume_id.?);
     try t.expectEqualStrings("-", ask.prompt.?);
-
-    const send = (try parseArgs(&.{ "badger", "send", "peer", "--bus", "b", "--", "--literal" })).send;
-    try t.expectEqualStrings("peer", send.to.?);
-    try t.expectEqualStrings("--literal", send.body.?);
-    try t.expectEqualStrings("b", send.target.bus.bus_dir.?);
-
-    const wait = (try parseArgs(&.{ "badger", "wait", "--until", "Done", "--timeout-ms", "5" })).wait;
-    try t.expectEqual(badger.swarm.WaitUntil.done, wait.until);
-    try t.expectEqual(@as(u32, 5), wait.timeout_ms);
-    try t.expect((try parseArgs(&.{ "badger", "read", "-f" })).read.follow);
-    try t.expect((try parseArgs(&.{ "badger", "spawn", "--no-worktree" })).spawn.shared_workspace);
-    try t.expect(!(try parseArgs(&.{ "badger", "spawn", "--shared", "--worktree" })).spawn.shared_workspace);
 
     const plugin = (try parseArgs(&.{ "badger", "--json", "plugin", "add", "o/r", "--project" })).plugin;
     try t.expect(plugin.json_output);

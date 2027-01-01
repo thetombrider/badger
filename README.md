@@ -1,6 +1,6 @@
 # Badger
 
-Badger is a terminal coding agent written in Zig. Use it for an interactive coding session, a one-off request from a script, or work split across peer agents.
+Badger is a terminal coding agent written in Zig. Use it for an interactive coding session or a one-off request from a script.
 
 ## Install Badger
 
@@ -38,7 +38,6 @@ For other providers, see `badger --help` or use `/login` in an interactive sessi
 
 ## What you can do
 
-- **Work with peers**: Run peer agents as separate processes. `badger spawn` creates an isolated Git worktree by default.
 - **Script one-off requests**: Use `badger ask --stream-json` for newline-delimited JSON with response text and tool events.
 - **Add tools and instructions**: Connect Model Context Protocol (MCP) servers and extend Badger with Agent Skills, hooks, and plugins.
 

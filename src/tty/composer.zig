@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
-const ipc = @import("../ipc_bus.zig");
 const md = @import("../markdown.zig");
 const output = @import("../output.zig");
 const types = @import("../types.zig");
@@ -117,7 +116,6 @@ pub const IdleDetails = struct {
 pub const Prompt = struct {
     terminal: *TerminalUi,
     agent_name: []const u8,
-    hub: *ipc.IpcBus,
     ui_host: *ui.UiHost,
     modal_active: *const bool, // Read under terminal.out_mutex.
     picker_active: *const bool,
@@ -154,27 +152,6 @@ pub const Prompt = struct {
         const tok_str = formatTokens(terminal.gpa, total_tokens);
         defer terminal.gpa.free(tok_str);
 
-        // Collect live peer status dots for the footer.
-        var peer_aw: Io.Writer.Allocating = .init(terminal.gpa);
-        defer peer_aw.deinit();
-        if (self.hub.listPeers()) |peers_val| {
-            var peers = peers_val;
-            defer {
-                for (peers.items) |*p| p.deinit(terminal.gpa);
-                peers.deinit(terminal.gpa);
-            }
-            for (peers.items, 0..) |p, idx| {
-                if (idx > 0) peer_aw.writer.writeAll("  ") catch {};
-                const dot = switch (p.status) {
-                    .running => "●",
-                    .idle => "○",
-                    .done => "✓",
-                    .failed => "✗",
-                };
-                peer_aw.writer.print("{s} {s}", .{ dot, p.name }) catch {};
-            }
-        } else |_| {}
-
         const plugin_status = self.ui_host.formatStatusesAlloc(terminal.gpa) catch null;
         defer if (plugin_status) |ps| terminal.gpa.free(ps);
 
@@ -198,18 +175,11 @@ pub const Prompt = struct {
                     .{tok_str},
                 ) catch return;
             }
-        } else if (peer_aw.written().len > 0)
-            std.fmt.allocPrint(
-                terminal.gpa,
-                "{s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
-                .{ tok_str, peer_aw.written() },
-            ) catch return
-        else
-            std.fmt.allocPrint(
-                terminal.gpa,
-                "{s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
-                .{ idle.?.model, tok_str },
-            ) catch return;
+        } else std.fmt.allocPrint(
+            terminal.gpa,
+            "{s} · {s} · Ctrl+J newline · Ctrl+V image · Ctrl+O details · /help",
+            .{ idle.?.model, tok_str },
+        ) catch return;
         defer terminal.gpa.free(footer_base);
 
         var footer_aw: Io.Writer.Allocating = .init(terminal.gpa);
@@ -350,7 +320,7 @@ pub const Prompt = struct {
             body_start += move.len;
         }
 
-        // Keep an owned snapshot for bus events that repaint from another thread.
+        // Keep an owned snapshot for redraws.
         const snapshot = if (text.len > 0) terminal.gpa.dupe(u8, text) catch return else &.{};
         if (terminal.prompt_text.len > 0) terminal.gpa.free(terminal.prompt_text);
         terminal.prompt_text = snapshot;

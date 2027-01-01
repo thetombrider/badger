@@ -6,15 +6,6 @@ const modals = @import("modals.zig");
 const TerminalUi = composer.TerminalUi;
 const utf8DisplayCols = @import("../output.zig").utf8DisplayCols;
 
-pub const Context = struct {
-    prompt: composer.Prompt,
-    // Poll for shutdown or peer messages. The bool means no draft text or images.
-    pollIdle: *const fn (*anyopaque, bool) ?InputAction,
-    // Runs outside the output lock. Return true if the caller routed the line
-    // elsewhere. The input module retains ownership in either case.
-    routeWorkingLine: *const fn (*anyopaque, []const u8) bool,
-};
-
 // Each reader owns its saved settings until it exits. Do not share these with
 // the modal readers: their existing handoff and restore order stays intact.
 const RawMode = struct {
@@ -44,7 +35,6 @@ const RawMode = struct {
 pub const InputAction = union(enum) {
     eof,
     toggle_detail,
-    peer_messages,
     line: []u8,
 };
 
@@ -68,8 +58,7 @@ pub fn readLineNonTty(gpa: std.mem.Allocator, io: Io) !InputAction {
     return .{ .line = try line.toOwnedSlice(gpa) };
 }
 
-pub fn readInlineInputTty(context: Context, history: []const []u8) !InputAction {
-    const prompt = context.prompt;
+pub fn readInlineInputTty(prompt: composer.Prompt, history: []const []u8) !InputAction {
     const terminal = prompt.terminal;
     const fd = Io.File.stdin().handle;
     const raw_mode = RawMode.enter(fd, .FLUSH, 1) catch return readLineNonTty(terminal.gpa, terminal.io);
@@ -104,10 +93,6 @@ pub fn readInlineInputTty(context: Context, history: []const []u8) !InputAction 
         }};
         const ready = std.posix.poll(&fds, 100) catch 0;
         if (ready == 0) {
-            if (context.pollIdle(prompt.ctx, buf.items.len == 0 and terminal.pending_images.items.len == 0)) |action| {
-                terminal.clearInlinePrompt();
-                return action;
-            }
             // A pane can resize without sending any keyboard input.
             terminal.out_mutex.lockUncancelable(terminal.io);
             _ = prompt.refreshInlinePromptOnResizeLocked();
@@ -613,12 +598,10 @@ fn requestTurnCancellationLocked(prompt: composer.Prompt) void {
     prompt.cancel_flag.store(true, .release);
 }
 
-fn submitWorkingInput(context: Context, line: []u8) void {
-    const prompt = context.prompt;
+fn submitWorkingInput(prompt: composer.Prompt, line: []u8) void {
     const terminal = prompt.terminal;
     var queued = false;
     defer if (!queued) terminal.gpa.free(line);
-    if (context.routeWorkingLine(prompt.ctx, line)) return;
 
     terminal.out_mutex.lockUncancelable(terminal.io);
     defer terminal.out_mutex.unlock(terminal.io);
@@ -723,8 +706,7 @@ pub const CancelInput = struct {
     }
 };
 
-pub fn watchWorkingInput(context: Context, handoff: *modals.Handoff, stopped: *const bool) void {
-    const prompt = context.prompt;
+pub fn watchWorkingInput(prompt: composer.Prompt, handoff: *modals.Handoff, stopped: *const bool) void {
     const terminal = prompt.terminal;
     const fd = Io.File.stdin().handle;
     const raw_mode = setup: {
@@ -824,7 +806,7 @@ pub fn watchWorkingInput(context: Context, handoff: *modals.Handoff, stopped: *c
             prompt.drawWorkingComposerLocked();
             break :input null;
         };
-        if (submitted) |line| submitWorkingInput(context, line);
+        if (submitted) |line| submitWorkingInput(prompt, line);
     }
 }
 

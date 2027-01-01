@@ -5,7 +5,7 @@ const types = @import("types.zig");
 
 const ToolDisplay = struct { verb: []const u8 = "", detail: []const u8 };
 
-fn toolDisplay(summary: []const u8, is_error: bool) ToolDisplay {
+fn toolDisplay(summary: []const u8) ToolDisplay {
     if (std.mem.startsWith(u8, summary, "bash `")) return .{ .verb = "Bash ", .detail = summary["bash ".len..] };
     if (std.mem.startsWith(u8, summary, "bash ")) return .{ .verb = "Bash ", .detail = summary["bash ".len..] };
     if (std.mem.startsWith(u8, summary, "read_file ")) return .{ .verb = "Read ", .detail = summary["read_file ".len..] };
@@ -13,14 +13,7 @@ fn toolDisplay(summary: []const u8, is_error: bool) ToolDisplay {
     if (std.mem.startsWith(u8, summary, "write_file ")) return .{ .verb = "Write ", .detail = summary["write_file ".len..] };
     if (std.mem.startsWith(u8, summary, "list_files ")) return .{ .verb = "List ", .detail = summary["list_files ".len..] };
     if (std.mem.startsWith(u8, summary, "grep ")) return .{ .verb = "Grep ", .detail = summary["grep ".len..] };
-    if (is_error) return .{ .detail = summary };
-    if (std.mem.startsWith(u8, summary, "spawn_agent ") and std.mem.endsWith(u8, summary, " (process started)")) {
-        return .{ .verb = "Spawn ", .detail = summary["spawn_agent ".len .. summary.len - " (process started)".len] };
-    }
-    if (std.mem.startsWith(u8, summary, "restart_agent ") and std.mem.endsWith(u8, summary, " (task queued)")) {
-        return .{ .verb = "Restart queued for ", .detail = summary["restart_agent ".len .. summary.len - " (task queued)".len] };
-    }
-    if (std.mem.startsWith(u8, summary, "send_message -> ")) return .{ .verb = "Sent to ", .detail = summary["send_message -> ".len..] };
+
     return .{ .detail = summary };
 }
 
@@ -191,26 +184,6 @@ fn buildToolContentLines(
         return lines;
     }
 
-    if (std.mem.eql(u8, tool_name, "send_message")) {
-        if (parsed_opt) |p| {
-            if (jsonStringField(p.value, "message")) |msg| {
-                try appendPrefixedLines(gpa, &lines, msg, "", "", .normal, 4, "lines");
-            }
-        }
-        if (is_error) try appendPrefixedLines(gpa, &lines, tool_output, "", "", .err, 4, "lines");
-        return lines;
-    }
-
-    if (std.mem.eql(u8, tool_name, "spawn_agent") or std.mem.eql(u8, tool_name, "restart_agent")) {
-        if (parsed_opt) |p| {
-            if (jsonStringField(p.value, "task")) |task| {
-                try appendPrefixedLines(gpa, &lines, task, "task: ", "      ", .normal, 4, "lines");
-            }
-        }
-        if (is_error) try appendPrefixedLines(gpa, &lines, tool_output, "", "", .err, 4, "lines");
-        return lines;
-    }
-
     // Generic MCP / plugin / custom tool: show concise key-value args + output preview
     if (parsed_opt) |p| {
         if (p.value == .object) {
@@ -334,7 +307,6 @@ pub fn writeToolCallBlock(
     is_tty: bool,
     cols: usize,
     agent_name: []const u8,
-    local: bool,
     tool_name: []const u8,
     tool_args: []const u8,
     summary: []const u8,
@@ -346,20 +318,16 @@ pub fn writeToolCallBlock(
     const dot_color = if (is_error) md.FG_RED else if (approval != null) md.FG_GREEN else md.FG_LINK;
     const dot = if (is_error) "✗" else if (approval != null) "✓" else "●";
     const approval_label = if (approval) |allowed| (if (allowed) "Approved · " else "Denied · ") else "";
-    const display = if (approval == false) ToolDisplay{ .detail = tool_name } else toolDisplay(summary, is_error);
+    const display = if (approval == false) ToolDisplay{ .detail = tool_name } else toolDisplay(summary);
 
     if (is_tty) {
         const header = try std.fmt.allocPrint(
             gpa,
-            "  {s}{s}{s} {s}{s}{s}{s}{s}{s}{s}{s}",
+            "  {s}{s}{s} {s}{s}{s}{s}",
             .{
                 dot_color,
                 dot,
                 md.RESET,
-                md.agentColor(agent_name),
-                if (local) "" else agent_name,
-                md.RESET,
-                if (local) "" else " · ",
                 md.FG_DIM,
                 approval_label,
                 md.BOLD ++ md.FG_HEADING,

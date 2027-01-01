@@ -6,7 +6,7 @@ Run `badger --help` for command-line options or type `/help` in an interactive s
 
 Type `/resume` in an interactive session to list saved sessions in the current workspace. Use the arrow keys to choose a session, Enter to open it, or Esc to cancel. Use `/resume <id>` to open a session directly.
 
-Reopening a session restores its conversation in the current pane. It also shuts down peers from the session you leave. Close the target session first if it is open elsewhere.
+Reopening a session restores its conversation and recent tool details. Do not open the same session in two processes at once.
 
 ## Connect an MCP server
 
@@ -78,7 +78,3 @@ To use the Responses API for an Azure deployment, add the deployment name under 
 ```
 
 Use the exact deployment name you pass to `--model` or `/model`. The default is `chat_completions`.
-
-## Restart a completed peer
-
-A peer stays alive after it finishes a task. An agent can call `restart_agent` with the peer’s `name` and a new `task` when the peer is `done`. The peer keeps its process, conversation, and workspace. If the process has exited, `restart_agent` does not start a replacement.

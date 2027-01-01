@@ -33,11 +33,10 @@ After creating or editing a plugin, run `/reload` inside Badger to hot-reload it
   "entry": ["python3", "plugin.py"],
   "skills": ["skills/my-skill/SKILL.md"],
   "hooks": [],
-  "peer_profiles": [],
   "mcp_servers": []
 }
 ```
-- `"entry"` is optional. Static manifests without `"entry"` can still declare `"skills"`, `"hooks"`, `"peer_profiles"`, and `"mcp_servers"`.
+- `"entry"` is optional. Static manifests without `"entry"` can still declare `"skills"`, `"hooks"`, and `"mcp_servers"`.
 - Any `<plugin_dir>/skills/*/SKILL.md` is auto-discovered automatically; `"skills"` can also list extra relative paths or inline objects `{"name": "...", "description": "...", "body": "..."}` (and RPC plugins can return `"skills"` from `initialize`).
 - Relative paths in `"entry"` (e.g. `"plugin.py"`) are resolved relative to the plugin directory.
 - Badger also passes `BADGER_PLUGIN_DIR` in the plugin's environment (working directory stays the user's workspace).
@@ -72,7 +71,7 @@ Badger spawns the `"entry"` process once per session and speaks newline-delimite
        ]
      }
      ```
-   - Supported hook events: `pre_tool`, `post_tool`, `pre_turn`, `post_turn`, `peer_spawn`, `peer_message`, `session_start`, `session_end`.
+   - Supported hook events: `pre_tool`, `post_tool`, `pre_turn`, `post_turn`, `session_start`, `session_end`.
 
 2. **`tool/call`**:
    - Params: `{"name": "my_tool", "arguments": { ... }}`
@@ -92,7 +91,7 @@ Badger spawns the `"entry"` process once per session and speaks newline-delimite
    - Result: `{"output": "Printed to terminal", "is_error": false}`
 
 4. **`hook/fire`**:
-   - Params: `{"event": "pre_tool", "agent": "main", "tool_name": "bash", "tool_args": "...", "tool_output": "...", "peer_name": "...", "message": "..."}`
+   - Params: `{"event": "pre_tool", "agent": "main", "tool_name": "bash", "tool_args": "...", "tool_output": "...", "message": "..."}`
    - Result: `{"action": "allow" | "block" | "ask", "reason": "optional message"}`
 
 ### Plugin -> Host UI calls (3-tier inline native-scrollback UI)
@@ -116,7 +115,7 @@ After the plugin sends `ui/custom`, Badger draws an inline bordered card in scro
   - Keep open & redraw in place: `{"done": false, "lines": ["updated line 1", ...]}`
   - Close card & return to `ui/custom`: `{"done": true, "result": { ... }}`
 - Once the plugin returns `done: true`, Badger clears the card and sends the final JSON-RPC response to the plugin's `ui/custom` request.
-- Always check `has_ui` from `initialize` (or `null` responses) so tools/commands degrade gracefully in headless `--json` / sibling-peer runs.
+- Always check `has_ui` from `initialize` (or `null` responses) so tools/commands degrade gracefully in non-interactive runs.
 
 ## 3. Minimal Python Plugin Template
 

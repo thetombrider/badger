@@ -5,7 +5,6 @@ const Io = std.Io;
 const cli_mod = @import("cli.zig");
 const CliContext = cli_mod.CliContext;
 const types = @import("types.zig");
-const ipc = @import("ipc_bus.zig");
 const md = @import("markdown.zig");
 const session = @import("session.zig");
 const hooks = @import("hooks.zig");
@@ -31,8 +30,6 @@ fn writeStdoutUnlocked(bytes: []const u8, io: Io) void {
 }
 
 fn startNewSession(cli: *CliContext) !void {
-    if (!cli.hub.owns_bus) return error.SharedBus;
-
     const sid = try session.generateSessionId(cli.gpa, cli.io);
     defer cli.gpa.free(sid);
     const dir = try session.sessionDirPath(cli.gpa, sid);
@@ -45,7 +42,10 @@ fn startNewSession(cli: *CliContext) !void {
 }
 
 fn resumeSession(cli: *CliContext, sid: []const u8) !void {
-    if (!cli.hub.owns_bus) return error.SharedBus;
+    const path = try session.sessionDirPath(cli.gpa, sid);
+    defer cli.gpa.free(path);
+    var dir = try Io.Dir.cwd().openDir(cli.io, path, .{});
+    defer dir.close(cli.io);
 
     var saved = try session.loadSession(cli.gpa, cli.io, sid, cli.agent.name);
     defer {
@@ -56,67 +56,31 @@ fn resumeSession(cli: *CliContext, sid: []const u8) !void {
 }
 
 fn switchSession(cli: *CliContext, sid: []const u8, saved: *std.ArrayList(types.Message), resuming: bool) !void {
-    const hub = cli.hub;
     const agent = cli.agent;
     const owned_sid = try cli.gpa.dupe(u8, sid);
     errdefer cli.gpa.free(owned_sid);
     // Reserve before switching so restoring history cannot fail mid-transition.
     try agent.messages.ensureTotalCapacity(cli.gpa, 1 + saved.items.len);
 
-    const bus = try session.sessionBusDirPath(cli.gpa, sid);
-    defer cli.gpa.free(bus);
-    var provider = agent.provider_config;
-    provider.session_id = owned_sid;
-    var next = try ipc.IpcBus.init(cli.gpa, cli.io, bus);
-    // A failed switch must not signal shutdown on the target bus.
-    next.owns_bus = false;
-    errdefer next.deinit();
-    try next.setSession(sid, null);
-    const was_shutdown = resuming and next.isShutdownSignaled();
-    if (resuming) {
-        var peers = try next.listPeers();
-        defer {
-            for (peers.items) |*peer| peer.deinit(cli.gpa);
-            peers.deinit(cli.gpa);
-        }
-        for (peers.items) |peer| {
-            if ((peer.status != .done or peer.restartable) and ipc.isPidAlive(peer.pid)) {
-                return error.SessionActive;
-            }
-        }
-        next.restoreEvents(agent.name);
-        try next.clearShutdown();
-    }
-    errdefer if (was_shutdown) next.signalShutdown();
-    try next.registerPeer(agent.name, provider.model, .idle);
+    var next_traces: session.ToolTraceLog = .{ .gpa = cli.gpa, .io = cli.io };
+    if (resuming) next_traces.restore(sid);
 
-    // Keep the existing session active until the new bus is ready. Join the
-    // watcher before replacing the hub it reads from.
-    const watching = hub.watcher_thread != null;
-    hub.stopEventWatcher();
     var end = cli.hook_reg.dispatch(.{ .event = .session_end, .agent_name = agent.name }) catch hooks.Decision{};
     end.deinit(cli.gpa);
-    hub.setPeerStatus(agent.name, provider.model, .done);
-    cli.launcher.shutdownChildren(hub);
     cli.mcp_mgr.removeSessionOnlyServers();
-    hub.deinit();
-    next.owns_bus = true;
-    hub.* = next;
+    agent.tool_traces.deinit();
+    agent.tool_traces = next_traces;
 
     if (agent.session_id) |old| cli.gpa.free(old);
     agent.session_id = owned_sid;
-    agent.provider_config = provider;
+    agent.provider_config.session_id = owned_sid;
     agent.clearHistory();
     agent.loadSavedMessages(saved) catch unreachable; // capacity reserved above
     agent.clearLastError();
     agent.usage = .{};
-    cli.peer_completed = false;
 
     var start = cli.hook_reg.dispatch(.{ .event = .session_start, .agent_name = agent.name }) catch hooks.Decision{};
     start.deinit(cli.gpa);
-    if (watching) cli.startEventWatcher() catch |err| {
-        cli.printStderr("  Could not restart the peer event watcher: {s}.\n", .{@errorName(err)});
-    };
 }
 
 /// Dispatch a submitted command. Return false when the REPL should exit.
@@ -135,7 +99,6 @@ pub fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             \\    {s}/provider [preset] [url] [model]{s}   Hot-swap provider (openrouter|opencode-go|azure-foundry|openai|ollama|custom)
             \\    {s}/login [provider] [headless]{s}       Configure & authenticate any provider (OAuth / API key / Azure)
             \\    {s}/approvals [smart|strict|off|clear]{s}  Configure smart tool approvals & session rules
-            \\    {s}/agents{s}                            List sibling peer processes on the bus
             \\    {s}/plugins [enable|disable <name>]{s}   List or toggle built-in and external plugins
             \\    {s}/skills{s}                            List workspace, global, plugin, and built-in skills
             \\    {s}/mcp [list|add|remove ...]{s}        Open the MCP menu or run an MCP command
@@ -149,23 +112,20 @@ pub fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             md.FG_LINK,               md.RESET,
             md.FG_LINK,               md.RESET,
             md.FG_LINK,               md.RESET,
-            md.FG_LINK,               md.RESET,
         });
         cli.printStdout(
             \\    {s}/reload{s}                            Hot-reload plugins and skills without restarting
             \\    {s}/detail{s}                            Show full output of recent tool calls (or Ctrl+O)
-            \\    {s}/status{s}                            Show session, provider, usage, and bus path
-            \\    {s}/new{s}                               Start a new session and shut down current peers
+            \\    {s}/status{s}                            Show session, provider, and usage
+            \\    {s}/new{s}                               Start a new session
             \\    {s}/resume [id]{s}                       List or reopen saved sessions in this workspace
             \\    {s}/compact{s}                           Compact older conversation turns
             \\    {s}/clear{s}                             Clear conversation history
-            \\    {s}/quit{s}                              Shut down peers and exit
+            \\    {s}/quit{s}                              Exit Badger
             \\    {s}@<file> / $<skill>{s}                 Attach workspace files or invoke SKILL.md skills
-            \\    {s}@<peer> <msg> / @all <msg>{s}         Route a message to sibling peer(s) from any pane
             \\
             \\
         , .{
-            md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
             md.FG_LINK, md.RESET,
@@ -229,21 +189,15 @@ pub fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
             return true;
         }
         startNewSession(cli) catch |err| {
-            if (err == error.SharedBus) {
-                cli.printStderr("  Run /new from the pane that owns the session.\n\n", .{});
-            } else {
-                cli.printStderr("  Could not start a new session: {s}.\n\n", .{@errorName(err)});
-            }
+            cli.printStderr("  Could not start a new session: {s}.\n\n", .{@errorName(err)});
             return true;
         };
-        cli.printStdout("  {s}New session: {s}{s}\n\n", .{ md.FG_DIM, cli.hub.session_id, md.RESET });
+        cli.printStdout("  {s}New session: {s}{s}\n\n", .{ md.FG_DIM, cli.agent.session_id.?, md.RESET });
         return true;
     }
 
     if (std.mem.eql(u8, head, "/resume")) {
         runResumeCommand(cli, std.mem.trim(u8, it.rest(), " \t")) catch |err| switch (err) {
-            error.SharedBus => cli.printStderr("  Run /resume from the pane that owns the session.\n\n", .{}),
-            error.SessionActive => cli.printStderr("  That session is still active in another process. Close it before resuming.\n\n", .{}),
             else => cli.printStderr("  Could not resume session: {s}.\n\n", .{@errorName(err)}),
         };
         return true;
@@ -263,44 +217,6 @@ pub fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     if (std.mem.eql(u8, head, "/detail")) {
         cli_mod.printRecentDetails(cli, 5);
-        return true;
-    }
-
-    if (std.mem.eql(u8, head, "/agents")) {
-        var peers = try cli.hub.listPeers();
-        defer {
-            for (peers.items) |*p| p.deinit(cli.gpa);
-            peers.deinit(cli.gpa);
-        }
-        cli.printStdout("  {s}{s}Peer processes{s} {s}({s}){s}\n", .{ md.BOLD, md.FG_HEADING, md.RESET, md.FG_DIM, cli.hub.bus_dir, md.RESET });
-        for (peers.items) |p| {
-            const st_col = switch (p.status) {
-                .running => md.FG_ACCENT,
-                .idle => md.FG_WARN,
-                .done => md.FG_GREEN,
-                .failed => md.FG_RED,
-            };
-            cli.printStdout(
-                "    {s}●{s} {s}{s}{s}  {s}pid {d}{s}  {s}{s}{s}  {s}{s}{s}\n",
-                .{
-                    st_col,
-                    md.RESET,
-                    md.agentColor(p.name),
-                    p.name,
-                    md.RESET,
-                    md.FG_DIM,
-                    p.pid,
-                    md.RESET,
-                    st_col,
-                    p.status.asString(),
-                    md.RESET,
-                    md.FG_SECONDARY,
-                    p.model,
-                    md.RESET,
-                },
-            );
-        }
-        cli.writeStdout("\n");
         return true;
     }
 
@@ -405,7 +321,6 @@ pub fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
         };
         defer cli.gpa.free(expanded);
         cli.printStdout("  {s}● expanded /mcp:{s}:{s}{s}\n", .{ md.FG_DIM, srv_name, prompt_name, md.RESET });
-        cli.hub.setPeerStatus(cli.agent.name, cli.agent.provider_config.model, .running);
         try cli_mod.executeInteractiveTurnOpts(cli, expanded, false);
         return true;
     }
@@ -572,14 +487,13 @@ pub fn handleSlashCommand(cli: *CliContext, cmd: []const u8) !bool {
 
     if (std.mem.eql(u8, head, "/status")) {
         cli.printStdout(
-            "  {s}Session{s}   {s}\n  {s}Provider{s}  {s} ({s})\n  {s}Model{s}     {s}\n  {s}Tokens{s}    {d} (prompt {d}, completion {d})\n  {s}Bus{s}       {s}\n\n",
+            "  {s}Session{s}   {s}\n  {s}Provider{s}  {s} ({s})\n  {s}Model{s}     {s}\n  {s}Tokens{s}    {d} (prompt {d}, completion {d})\n\n",
             .{
                 md.FG_DIM,                          md.RESET,                      cli.agent.session_id orelse "(ephemeral)",
                 md.FG_DIM,                          md.RESET,                      cli.agent.provider_config.preset.asString(),
                 cli.agent.provider_config.base_url, md.FG_DIM,                     md.RESET,
                 cli.agent.provider_config.model,    md.FG_DIM,                     md.RESET,
                 cli.agent.usage.total_tokens,       cli.agent.usage.prompt_tokens, cli.agent.usage.completion_tokens,
-                md.FG_DIM,                          md.RESET,                      cli.hub.bus_dir,
             },
         );
         return true;
@@ -613,19 +527,18 @@ pub const SLASH_COMMANDS = [_]SlashCmd{
     .{ .name = "/model", .desc = "Hot-swap active model or Azure deployment" },
     .{ .name = "/login", .desc = "Configure & authenticate providers (OAuth / API key)" },
     .{ .name = "/approvals", .desc = "Toggle Accept/Deny tool approval cards" },
-    .{ .name = "/agents", .desc = "List sibling peer processes on the bus" },
     .{ .name = "/plugins", .desc = "List or toggle built-in & external plugins" },
     .{ .name = "/skills", .desc = "List workspace, global, plugin, and built-in skills" },
     .{ .name = "/mcp", .desc = "Open the MCP server manager" },
     .{ .name = "/reload", .desc = "Hot-reload plugins and skills" },
     .{ .name = "/detail", .desc = "Show full output of recent tool calls" },
-    .{ .name = "/status", .desc = "Show session, provider, usage & bus path" },
-    .{ .name = "/new", .desc = "Start a new session and shut down current peers" },
+    .{ .name = "/status", .desc = "Show session, provider, and usage" },
+    .{ .name = "/new", .desc = "Start a new session" },
     .{ .name = "/resume", .desc = "List or reopen saved sessions in this workspace" },
     .{ .name = "/compact", .desc = "Compact older conversation turns" },
     .{ .name = "/clear", .desc = "Clear conversation history" },
     .{ .name = "/help", .desc = "List all commands" },
-    .{ .name = "/quit", .desc = "Shut down peers and exit" },
+    .{ .name = "/quit", .desc = "Exit Badger" },
 };
 
 pub fn matchingSlashCommands(text: []const u8, dismissed: bool, out_buf: *[SLASH_COMMANDS.len]usize) []usize {
@@ -662,7 +575,6 @@ fn applyModelHotSwap(cli: *CliContext, new_model: []const u8) !void {
         cli.agent.provider_config.api = user_cfg.deploymentApi(.azure_foundry, dup);
     }
     cli.agent.provider_config.model = dup;
-    cli.hub.setPeerStatus(cli.agent.name, dup, .idle);
     persistGlobalSettings(cli);
     cli.printStdout("  {s}Model hot-swapped to{s} {s}{s}{s} {s}({s}){s}\n\n", .{
         md.FG_DIM, md.RESET, md.FG_HEADING, dup, md.RESET, md.FG_DIM, cli.agent.provider_config.preset.asString(), md.RESET,
@@ -731,7 +643,6 @@ fn applyProviderHotSwap(
         cli.agent.provider_config.api_version = null;
     }
 
-    cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
     persistGlobalSettings(cli);
 
     const key_note = if (key_dup.len > 0 or preset == .ollama) "key ok" else "no key — run /login";
@@ -856,7 +767,6 @@ fn promptPickerCardTty(cli: *CliContext, title: []const u8, items: []const Picke
     cli.terminal.out_mutex.lockUncancelable(cli.io);
     cli.picker_active = true;
     cli.terminal.out_mutex.unlock(cli.io);
-    defer cli.flushPendingEvents();
 
     var selected: usize = @min(initial_idx, items.len - 1);
     var drawn_up_rows = renderPickerCard(cli, title, items, selected, 0, false);
@@ -1252,7 +1162,6 @@ fn promptMcpField(cli: *CliContext, title: []const u8, placeholder: []const u8, 
         cli.terminal.out_mutex.lockUncancelable(cli.io);
         cli.picker_active = false;
         cli.terminal.out_mutex.unlock(cli.io);
-        cli.flushPendingEvents();
     }
     return promptInputCardTty(cli, title, placeholder, "", secret, hint);
 }
@@ -1372,11 +1281,11 @@ fn runResumeCommand(cli: *CliContext, requested_id: []const u8) !void {
         const alloc = arena.allocator();
         const items = try alloc.alloc(PickerItem, list.items.len);
         for (list.items, items) |entry, *item| {
-            const current = std.mem.eql(u8, cli.hub.session_id, entry.id);
+            const current = std.mem.eql(u8, cli.agent.session_id orelse "", entry.id);
             item.* = .{
                 .label = try sanitizeTerminalAlloc(alloc, entry.id),
-                .detail = try std.fmt.allocPrint(alloc, "{d} room, {d} main msgs{s}", .{
-                    entry.room_count, entry.message_count,
+                .detail = try std.fmt.allocPrint(alloc, "{d} messages{s}", .{
+                    entry.message_count,
                     if (current) " · current" else "",
                 }),
                 .active = current,
@@ -1392,7 +1301,7 @@ fn runResumeCommand(cli: *CliContext, requested_id: []const u8) !void {
         break :choose list.items[selected].id;
     };
 
-    if (std.mem.eql(u8, cli.hub.session_id, sid)) {
+    if (std.mem.eql(u8, cli.agent.session_id orelse "", sid)) {
         cli.printStdout("  That session is already open in this pane.\n\n", .{});
         return;
     }
@@ -1755,7 +1664,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
             cli.agent.provider_config.api_version = null;
-            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             const saved = saveLoginKey(cli, home, .openrouter, key_dup);
             config.saveProviderConfig(cli.gpa, cli.io, home, .openrouter, .{
@@ -1801,7 +1709,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
             cli.agent.provider_config.api_version = null;
-            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             const saved = saveLoginKey(cli, home, preset, key_dup);
             config.saveProviderConfig(cli.gpa, cli.io, home, preset, .{
@@ -1921,7 +1828,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_version = ver_dup;
             cli.agent.provider_config.api_key = key_dup;
-            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             const saved = if (key_trim.len > 0) saveLoginKey(cli, home, .azure_foundry, key_dup) else null;
             config.saveProviderConfig(cli.gpa, cli.io, home, .azure_foundry, .{
@@ -1984,7 +1890,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = "";
             cli.agent.provider_config.api_version = null;
-            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             config.saveProviderConfig(cli.gpa, cli.io, home, .ollama, .{
                 .base_url = url_dup,
@@ -2078,7 +1983,6 @@ fn runProviderLoginFlow(cli: *CliContext, preset: types.ProviderPreset, headless
             cli.agent.provider_config.model = model_dup;
             cli.agent.provider_config.api_key = key_dup;
             cli.agent.provider_config.api_version = null;
-            cli.hub.setPeerStatus(cli.agent.name, model_dup, .idle);
 
             const saved = if (key_trim.len > 0) saveLoginKey(cli, home, .custom, key_dup) else null;
             config.saveProviderConfig(cli.gpa, cli.io, home, .custom, .{
@@ -2193,8 +2097,6 @@ test "session switching restores saved history and preserves the active session 
     const dir = try session.sessionDirPath(gpa, sid);
     defer gpa.free(dir);
     defer Io.Dir.cwd().deleteTree(io, dir) catch {};
-    const bus = try session.sessionBusDirPath(gpa, sid);
-    defer gpa.free(bus);
     const provider: types.ProviderConfig = .{
         .preset = .ollama,
         .base_url = "http://localhost",
@@ -2202,133 +2104,39 @@ test "session switching restores saved history and preserves the active session 
         .model = "test-model",
         .session_id = sid,
     };
-    var hub = try ipc.IpcBus.init(gpa, io, bus);
-    defer hub.deinit();
-    try hub.setSession(sid, null);
-    try hub.registerPeer("main", provider.model, .idle);
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .user, .content = @constCast("saved question") });
     try session.appendMessage(gpa, io, sid, "main", .{ .role = .assistant, .content = @constCast("saved reply") });
 
-    var launcher: @import("peer_launcher.zig").PeerLauncher = .{ .gpa = gpa, .io = io, .self_exe = "badger" };
-    defer launcher.shutdownChildren(&hub);
-    var agent = try @import("agent.zig").Agent.init(gpa, io, "main", .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider, "test system prompt", sid);
+    var agent = try @import("agent.zig").Agent.init(gpa, io, "main", .{ .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider, "test system prompt", sid);
     defer agent.deinit();
-    var cli = CliContext.init(gpa, io, &agent, &hub, &launcher, false, false);
+    var cli = CliContext.init(gpa, io, &agent, "", false, false);
     defer cli.deinit();
-    try cli.startEventWatcher();
-    defer hub.stopEventWatcher();
 
+    agent.tool_traces.record(sid, "main", "read_file", "Read", "saved tool output", false);
     try startNewSession(&cli);
-    const new_dir = try session.sessionDirPath(gpa, hub.session_id);
+    const new_dir = try session.sessionDirPath(gpa, agent.session_id.?);
     defer gpa.free(new_dir);
     defer Io.Dir.cwd().deleteTree(io, new_dir) catch {};
-    const new_bus = try gpa.dupe(u8, hub.bus_dir);
-    defer gpa.free(new_bus);
-    const shutdown = try std.fs.path.join(gpa, &.{ bus, "shutdown" });
-    defer gpa.free(shutdown);
-    try Io.Dir.cwd().access(io, shutdown, .{});
+    try std.testing.expectEqual(@as(usize, 0), agent.tool_traces.entries.items.len);
     try std.testing.expectEqual(@as(usize, 1), agent.messages.items.len);
 
     try agent.messages.append(gpa, .{ .role = .user, .content = try gpa.dupe(u8, "new session question") });
     try resumeSession(&cli, sid);
-    try std.testing.expectEqualStrings(sid, hub.session_id);
     try std.testing.expectEqualStrings(sid, agent.session_id.?);
     try std.testing.expectEqualStrings(sid, agent.provider_config.session_id.?);
-    try std.testing.expectEqualStrings(bus, hub.bus_dir);
-    try std.testing.expect(!hub.isShutdownSignaled());
-    try std.testing.expect(hub.watcher_thread != null);
     try std.testing.expectEqual(@as(usize, 3), agent.messages.items.len);
     try std.testing.expect(std.mem.startsWith(u8, agent.messages.items[0].content.?, "test system prompt"));
     try std.testing.expectEqualStrings("saved question", agent.messages.items[1].content.?);
     try std.testing.expectEqualStrings("saved reply", agent.messages.items[2].content.?);
 
-    var other = try ipc.IpcBus.init(gpa, io, new_bus);
-    other.owns_bus = false;
-    defer other.deinit();
-    try other.clearShutdown();
-    try other.registerPeer("main", provider.model, .running);
-    const new_sid = std.fs.path.basename(new_dir);
-    try std.testing.expectError(error.SessionActive, resumeSession(&cli, new_sid));
-    try std.testing.expect(!other.isShutdownSignaled());
-    try std.testing.expectEqualStrings(sid, hub.session_id);
+    try std.testing.expectEqual(@as(usize, 1), agent.tool_traces.entries.items.len);
+    try std.testing.expectEqualStrings("saved tool output", agent.tool_traces.entries.items[0].full_output);
+
+    const missing = try std.fmt.allocPrint(gpa, "{s}-missing", .{sid});
+    defer gpa.free(missing);
+    try std.testing.expectError(error.FileNotFound, resumeSession(&cli, missing));
+    try std.testing.expectEqualStrings(sid, agent.session_id.?);
     try std.testing.expectEqualStrings("saved reply", agent.messages.items[2].content.?);
-
-    hub.owns_bus = false;
-    defer hub.owns_bus = true;
-    try std.testing.expectError(error.SharedBus, resumeSession(&cli, new_sid));
-}
-
-test "resuming a session restores its persisted custom room root" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var hook_reg = hooks.HookRegistry.init(gpa, io);
-    defer hook_reg.deinit();
-    var mcp_mgr = mcp.McpManager.init(gpa, io);
-    defer mcp_mgr.deinit();
-    var plugin_mgr = @import("plugins.zig").PluginManager.init(gpa, io);
-    defer plugin_mgr.deinit();
-
-    const sid = try session.generateSessionId(gpa, io);
-    defer gpa.free(sid);
-    const dir = try session.sessionDirPath(gpa, sid);
-    defer gpa.free(dir);
-    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
-    var room_tmp = std.testing.tmpDir(.{});
-    defer room_tmp.cleanup();
-    const custom_root = try room_tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(custom_root);
-
-    const bus = try session.sessionBusDirPath(gpa, sid);
-    defer gpa.free(bus);
-    const provider: types.ProviderConfig = .{
-        .preset = .ollama,
-        .base_url = "http://localhost",
-        .api_key = "",
-        .model = "test-model",
-        .session_id = sid,
-    };
-    var hub = try ipc.IpcBus.init(gpa, io, bus);
-    defer hub.deinit();
-    try hub.setSession(sid, custom_root);
-    try hub.registerPeer("main", provider.model, .idle);
-    hub.appendRoomMessage("main", "you", "before resume");
-
-    var launcher: @import("peer_launcher.zig").PeerLauncher = .{ .gpa = gpa, .io = io, .self_exe = "badger" };
-    defer launcher.shutdownChildren(&hub);
-    var agent = try @import("agent.zig").Agent.init(gpa, io, "main", .{ .bus = &hub, .launcher = &launcher, .hooks = &hook_reg, .mcp = &mcp_mgr, .plugins = &plugin_mgr }, provider, "test system prompt", sid);
-    defer agent.deinit();
-    var cli = CliContext.init(gpa, io, &agent, &hub, &launcher, false, false);
-    defer cli.deinit();
-
-    try startNewSession(&cli);
-    const new_dir = try session.sessionDirPath(gpa, hub.session_id);
-    defer gpa.free(new_dir);
-    defer Io.Dir.cwd().deleteTree(io, new_dir) catch {};
-    const cwd = try std.process.currentPathAlloc(io, gpa);
-    defer gpa.free(cwd);
-    const new_root = try std.fs.path.join(gpa, &.{ cwd, new_dir });
-    defer gpa.free(new_root);
-    try std.testing.expectEqualStrings(new_root, hub.session_root.?);
-    try std.testing.expect(!std.mem.eql(u8, custom_root, hub.session_root.?));
-
-    try resumeSession(&cli, sid);
-    try std.testing.expectEqualStrings(custom_root, hub.session_root.?);
-    hub.appendRoomMessage("main", "you", "after resume");
-
-    var entries = try session.loadRoomAt(gpa, io, custom_root);
-    defer {
-        for (entries.items) |*entry| entry.deinit(gpa);
-        entries.deinit(gpa);
-    }
-    try std.testing.expectEqual(@as(usize, 2), entries.items.len);
-    try std.testing.expectEqualStrings("after resume", entries.items[1].body);
-
-    var default_entries = try session.loadRoom(gpa, io, sid);
-    defer {
-        for (default_entries.items) |*entry| entry.deinit(gpa);
-        default_entries.deinit(gpa);
-    }
-    try std.testing.expectEqual(@as(usize, 0), default_entries.items.len);
 }
 
 test "picker viewport keeps each selected item on screen" {

@@ -63,44 +63,6 @@ pub const builtin_tool_defs: []const types.ToolDef = &.{
     },
 };
 
-pub const peer_tool_defs: []const types.ToolDef = &.{
-    .{
-        .name = "spawn_agent",
-        .description = "Spawn a sibling peer agent that runs concurrently and can exchange messages with you and other peers.",
-        .parameters_json =
-        \\{"type":"object","properties":{"name":{"type":"string","description":"Unique peer name (e.g. 'reviewer', 'tester')"},"task":{"type":"string","description":"Initial task or objective for the peer"},"model":{"type":"string","description":"Optional model override"},"profile":{"type":"string","description":"Optional plugin peer_profile name"},"system_prompt":{"type":"string","description":"Optional custom system prompt"},"worktree":{"type":"boolean","description":"Optional: run peer in an isolated git worktree (default false)"}},"required":["name","task"]}
-        ,
-    },
-    .{
-        .name = "restart_agent",
-        .description = "Give a live sibling peer in the done state a new task. Keeps its process, PID, conversation, and workspace. Does not spawn a replacement.",
-        .parameters_json =
-        \\{"type":"object","properties":{"name":{"type":"string","description":"Name of the completed sibling peer"},"task":{"type":"string","description":"New task for the same peer"}},"required":["name","task"]}
-        ,
-    },
-    .{
-        .name = "send_message",
-        .description = "Send a message to a sibling peer agent by name, or '*' to broadcast to all peers.",
-        .parameters_json =
-        \\{"type":"object","properties":{"to":{"type":"string"},"message":{"type":"string"}},"required":["to","message"]}
-        ,
-    },
-    .{
-        .name = "read_messages",
-        .description = "Read unread messages sent to you by sibling peers. Optional wait_ms waits up to that many ms for a message.",
-        .parameters_json =
-        \\{"type":"object","properties":{"wait_ms":{"type":"integer"}}}
-        ,
-    },
-    .{
-        .name = "list_agents",
-        .description = "List all sibling agents on the hub and their status (running, idle, done).",
-        .parameters_json =
-        \\{"type":"object","properties":{}}
-        ,
-    },
-};
-
 pub fn executeBuiltin(
     gpa: std.mem.Allocator,
     io: Io,

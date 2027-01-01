@@ -69,16 +69,10 @@ pub const Handoff = struct {
     }
 };
 
-/// The approval overlay and tool result marker are guarded by the output lock.
+/// The tool result marker is guarded by the output lock.
 pub const State = struct {
     handoff: Handoff = .{},
-    overlay: ?[]u8 = null,
-    frame_rows: usize = 4,
     tool_approval: ?bool = null,
-
-    pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
-        if (self.overlay) |frame| gpa.free(frame);
-    }
 };
 
 /// The backend borrows this context for synchronous UiHost calls. Uninstall it
@@ -88,7 +82,6 @@ pub const Context = struct {
     state: *State,
     is_tty: bool,
     flushMarkdownLocked: *const fn (*anyopaque) void,
-    flushPendingEventsLocked: *const fn (*anyopaque) void,
 
     pub fn backend(self: *Context) ui.UiBackend {
         if (!self.is_tty) return .{ .ctx = self, .notify_fn = uiNotify };
@@ -101,18 +94,6 @@ pub const Context = struct {
             .notify_fn = uiNotify,
             .custom_fn = uiCustomCardTty,
         };
-    }
-
-    pub fn redrawApprovalForEventLocked(self: Context, line: []const u8) bool {
-        const frame = self.state.overlay orelse return false;
-        const io = self.prompt.terminal.io;
-        writeStdoutUnlocked(sync_update_begin, io);
-        defer writeStdoutUnlocked(sync_update_end, io);
-        writeStdoutUnlocked(approval_erase, io);
-        Io.File.stderr().writeStreamingAll(io, line) catch {};
-        writeStdoutUnlocked(frame, io);
-        drawComposerBelowModalLocked(self, self.state.frame_rows);
-        return true;
     }
 };
 
@@ -132,9 +113,6 @@ fn endModalInput(self: Context, nested: bool) void {
     terminal.out_mutex.lockUncancelable(terminal.io);
     defer terminal.out_mutex.unlock(terminal.io);
     self.state.handoff.endLocked(terminal.io, nested);
-    if (!nested and terminal.working_input and !terminal.prompt_active) {
-        self.flushPendingEventsLocked(self.prompt.ctx);
-    }
     self.prompt.drawWorkingComposerLocked();
 }
 
@@ -294,14 +272,6 @@ fn renderApprovalCard(
         aw.writer.print("\x1b[{d}F", .{frame_rows - 1}) catch return false;
     }
 
-    const out = aw.toOwnedSlice() catch return false;
-    defer if (!show_composer) terminal.gpa.free(out);
-    if (show_composer) {
-        if (self.state.overlay) |old| terminal.gpa.free(old);
-        self.state.overlay = out;
-    }
-    self.state.frame_rows = frame_rows;
-
     const sync = redraw or show_composer;
     if (sync) writeStdoutUnlocked(sync_update_begin, terminal.io);
     defer if (sync) writeStdoutUnlocked(sync_update_end, terminal.io);
@@ -311,7 +281,7 @@ fn renderApprovalCard(
         if (show_composer) terminal.clearInlinePromptLocked();
         self.flushMarkdownLocked(self.prompt.ctx);
     }
-    writeStdoutUnlocked(out, terminal.io);
+    writeStdoutUnlocked(aw.written(), terminal.io);
     if (show_composer) drawComposerBelowModalLocked(self, frame_rows);
     return true;
 }
@@ -436,8 +406,6 @@ pub fn promptApprovalCardTty(
     terminal.out_mutex.lockUncancelable(terminal.io);
     defer terminal.out_mutex.unlock(terminal.io);
     writeStdoutUnlocked(approval_erase, terminal.io);
-    if (self.state.overlay) |frame| terminal.gpa.free(frame);
-    self.state.overlay = null;
     self.state.tool_approval = (choice != .deny);
 
     return choice;

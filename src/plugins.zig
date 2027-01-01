@@ -40,21 +40,6 @@ pub const PluginSkill = struct {
     }
 };
 
-pub const PeerProfile = struct {
-    name: []u8,
-    source: []u8,
-    from_rpc: bool = false,
-    system_prompt: []u8,
-    model: ?[]u8 = null,
-
-    pub fn deinit(self: *PeerProfile, gpa: std.mem.Allocator) void {
-        gpa.free(self.name);
-        gpa.free(self.source);
-        gpa.free(self.system_prompt);
-        if (self.model) |m| gpa.free(m);
-    }
-};
-
 pub const LoadedPlugin = struct {
     name: []u8,
     version: []u8,
@@ -489,17 +474,8 @@ pub const RpcPluginProcess = struct {
     }
 };
 
-/// Borrowed for one dispatch; never retained by the manager.
-pub const ToolCallContext = struct {
-    peer: ?struct {
-        ctx: *anyopaque,
-        call: *const fn (*anyopaque, []const u8, []const u8) anyerror!?tools.ToolOutcome,
-    } = null,
-};
-
 pub const ToolProviderCallFn = *const fn (
     pm: *PluginManager,
-    context: ToolCallContext,
     tool_name: []const u8,
     arguments_json: []const u8,
 ) anyerror!?tools.ToolOutcome;
@@ -516,7 +492,6 @@ pub const PluginManager = struct {
     ui_host: ui.UiHost,
     plugins: std.ArrayList(LoadedPlugin) = .empty,
     providers: std.ArrayList(ToolProvider) = .empty,
-    peer_profiles: std.ArrayList(PeerProfile) = .empty,
     rpc_plugins: std.ArrayList(*RpcPluginProcess) = .empty,
     tools: std.ArrayList(RegisteredTool) = .empty,
     commands: std.ArrayList(RegisteredCommand) = .empty,
@@ -536,7 +511,6 @@ pub const PluginManager = struct {
         self.clearLoaded();
         self.plugins.deinit(self.gpa);
         self.providers.deinit(self.gpa);
-        self.peer_profiles.deinit(self.gpa);
         self.rpc_plugins.deinit(self.gpa);
         self.tools.deinit(self.gpa);
         self.commands.deinit(self.gpa);
@@ -569,9 +543,6 @@ pub const PluginManager = struct {
         for (self.plugins.items) |*p| p.deinit(self.gpa);
         self.plugins.clearRetainingCapacity();
 
-        for (self.peer_profiles.items) |*pp| pp.deinit(self.gpa);
-        self.peer_profiles.clearRetainingCapacity();
-
         self.ui_host.clearAll();
     }
 
@@ -588,7 +559,6 @@ pub const PluginManager = struct {
     pub fn registerBuiltins(self: *PluginManager) !void {
         const builtins = [_]struct { name: []const u8, desc: []const u8 }{
             .{ .name = "core-tools", .desc = "Built-in file and shell tools (read_file, write_file, edit_file, list_files, grep, bash)" },
-            .{ .name = "peers", .desc = "Built-in sibling peer tools (spawn_agent, send_message, read_messages, list_agents)" },
             .{ .name = "approvals", .desc = "Built-in interactive pre-tool approval cards" },
         };
         for (builtins) |b| {
@@ -607,26 +577,10 @@ pub const PluginManager = struct {
             .definitions = tools.builtin_tool_defs,
             .call = callCoreToolsProvider,
         });
-        try self.registerToolProvider(.{
-            .plugin_name = "peers",
-            .definitions = tools.peer_tool_defs,
-            .call = callPeerToolsProvider,
-        });
-    }
-
-    fn callPeerToolsProvider(
-        _: *PluginManager,
-        context: ToolCallContext,
-        tool_name: []const u8,
-        arguments_json: []const u8,
-    ) !?tools.ToolOutcome {
-        const peer = context.peer orelse return null;
-        return peer.call(peer.ctx, tool_name, arguments_json);
     }
 
     fn callCoreToolsProvider(
         pm: *PluginManager,
-        _: ToolCallContext,
         tool_name: []const u8,
         arguments_json: []const u8,
     ) !?tools.ToolOutcome {
@@ -649,7 +603,7 @@ pub const PluginManager = struct {
         try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .project, home_dir);
 
         // Keep project config/manifests ahead of global config/manifests so
-        // first-match MCP and peer lookup retains project precedence.
+        // MCP lookup retains project precedence.
         self.scanPluginsDir(".badger/plugins", hook_reg, mcp_mgr) catch {};
         try self.loadConfigFeatures(user_cfg, hook_reg, mcp_mgr, .global, home_dir);
         if (home_dir) |home| {
@@ -695,15 +649,6 @@ pub const PluginManager = struct {
         for (user_cfg.hooks.items) |entry| {
             if (entry.origin.layer != layer) continue;
             try hook_reg.addShell(entry.value.event, entry.value.command, entry.value.matcher, entry.origin.name);
-        }
-        for (user_cfg.peer_profiles.items) |entry| {
-            if (entry.origin.layer != layer) continue;
-            try self.peer_profiles.append(self.gpa, .{
-                .name = try self.gpa.dupe(u8, entry.value.name),
-                .source = try self.gpa.dupe(u8, entry.origin.name),
-                .system_prompt = try self.gpa.dupe(u8, entry.value.system_prompt),
-                .model = if (entry.value.model) |model| try self.gpa.dupe(u8, model) else null,
-            });
         }
         for (user_cfg.mcp_servers.items) |entry| {
             if (entry.origin.layer != layer) continue;
@@ -938,13 +883,6 @@ pub const PluginManager = struct {
             }
         }
 
-        // Register peer profiles
-        if (root.get("peer_profiles")) |pp_v| {
-            if (pp_v == .array) {
-                try self.appendPeerProfilesFromJson(pp_v.array.items, name_str, false);
-            }
-        }
-
         // Connect MCP servers declared in manifest
         if (root.get("mcp_servers")) |mcp_v| {
             if (mcp_v == .array) {
@@ -1151,13 +1089,6 @@ pub const PluginManager = struct {
             }
         }
 
-        // Register peer profiles declared by plugin
-        if (res.get("peer_profiles")) |pp_v| {
-            if (pp_v == .array) {
-                try self.appendPeerProfilesFromJson(pp_v.array.items, plugin_name, true);
-            }
-        }
-
         // Register skills declared by RPC plugin during initialize
         if (res.get("skills")) |sv| {
             if (sv == .array) {
@@ -1314,22 +1245,6 @@ pub const PluginManager = struct {
         return null;
     }
 
-    fn appendPeerProfilesFromJson(self: *PluginManager, items: []const std.json.Value, source: []const u8, from_rpc: bool) !void {
-        for (items) |p_item| {
-            if (p_item != .object) continue;
-            const pname = getStr(p_item.object, "name") orelse continue;
-            const sp = getStr(p_item.object, "system_prompt") orelse continue;
-            const model = getStr(p_item.object, "model");
-            try self.peer_profiles.append(self.gpa, .{
-                .name = try self.gpa.dupe(u8, pname),
-                .source = try self.gpa.dupe(u8, source),
-                .from_rpc = from_rpc,
-                .system_prompt = try self.gpa.dupe(u8, sp),
-                .model = if (model) |m| try self.gpa.dupe(u8, m) else null,
-            });
-        }
-    }
-
     pub fn findPluginIndex(self: *const PluginManager, name: []const u8) ?usize {
         for (self.plugins.items, 0..) |p, idx| {
             if (std.mem.eql(u8, p.name, name)) return idx;
@@ -1343,7 +1258,6 @@ pub const PluginManager = struct {
         }
         // Built-ins default to enabled even if loadAll wasn't called in minimal unit tests
         return std.mem.eql(u8, name, "core-tools") or
-            std.mem.eql(u8, name, "peers") or
             std.mem.eql(u8, name, "approvals");
     }
 
@@ -1411,7 +1325,6 @@ pub const PluginManager = struct {
 
         hook_reg.removeShellHooksBySource(p.name);
         mcp_mgr.removeServersBySource(p.name);
-        self.removeManifestPeerProfilesBySource(p.name);
         self.removeManifestSkillsBySource(p.name);
         const plugin_dir = std.fs.path.dirname(p.path) orelse ".";
         try self.registerManifestFeatures(root, p.name, plugin_dir, true, hook_reg, mcp_mgr);
@@ -1425,19 +1338,6 @@ pub const PluginManager = struct {
             const sk = self.skills.items[i];
             if (!sk.from_rpc and std.mem.eql(u8, sk.plugin_name, source)) {
                 var rem = self.skills.orderedRemove(i);
-                rem.deinit(self.gpa);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn removeManifestPeerProfilesBySource(self: *PluginManager, source: []const u8) void {
-        var i: usize = 0;
-        while (i < self.peer_profiles.items.len) {
-            const pp = self.peer_profiles.items[i];
-            if (!pp.from_rpc and std.mem.eql(u8, pp.source, source)) {
-                var rem = self.peer_profiles.orderedRemove(i);
                 rem.deinit(self.gpa);
             } else {
                 i += 1;
@@ -1494,7 +1394,7 @@ pub const PluginManager = struct {
     }
 
     /// Executes a tool registered by an enabled external RPC plugin, or returns null if not found.
-    pub fn tryCallTool(self: *PluginManager, tool_name: []const u8, arguments_json: []const u8, context: ToolCallContext) !?tools.ToolOutcome {
+    pub fn tryCallTool(self: *PluginManager, tool_name: []const u8, arguments_json: []const u8) !?tools.ToolOutcome {
         for (self.tools.items) |t| {
             if (!std.mem.eql(u8, t.name, tool_name)) continue;
             if (!self.isPluginEnabled(t.plugin_name)) continue;
@@ -1540,7 +1440,7 @@ pub const PluginManager = struct {
                 }
             }
             if (!declares_tool) continue;
-            if (try p.call(self, context, tool_name, arguments_json)) |out| {
+            if (try p.call(self, tool_name, arguments_json)) |out| {
                 return out;
             }
         }
@@ -1673,16 +1573,6 @@ pub const PluginManager = struct {
         }
         return null;
     }
-
-    pub fn findPeerProfile(self: *const PluginManager, name: []const u8) ?PeerProfile {
-        for (self.peer_profiles.items) |pp| {
-            if (std.mem.eql(u8, pp.name, name)) {
-                if (self.findPluginIndex(pp.source) != null and !self.isPluginEnabled(pp.source)) continue;
-                return pp;
-            }
-        }
-        return null;
-    }
 };
 
 fn dispatchRpcHookCallback(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload: hooks.HookPayload) hooks.Decision {
@@ -1709,10 +1599,6 @@ fn dispatchRpcHookCallback(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, payload
     }
     if (payload.tool_output) |v| {
         jw.objectField("tool_output") catch return .{ .allow = true };
-        jw.write(v) catch return .{ .allow = true };
-    }
-    if (payload.peer_name) |v| {
-        jw.objectField("peer_name") catch return .{ .allow = true };
         jw.write(v) catch return .{ .allow = true };
     }
     if (payload.message) |v| {
@@ -1795,7 +1681,7 @@ test "PluginManager discovers symlinked plugin directories" {
     try std.testing.expect(pm.isPluginEnabled("linked"));
 }
 
-test "PluginManager parses plugin manifest hooks and peer profiles" {
+test "PluginManager parses plugin manifest hooks" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pm = PluginManager.init(gpa, io);
@@ -1809,12 +1695,9 @@ test "PluginManager parses plugin manifest hooks and peer profiles" {
         \\{
         \\  "name": "security-guard",
         \\  "version": "1.0.0",
-        \\  "description": "Audit hooks and reviewer peer",
+        \\  "description": "Audit hooks",
         \\  "hooks": [
         \\    { "event": "pre_tool", "matcher": "bash", "command": "cat >/dev/null" }
-        \\  ],
-        \\  "peer_profiles": [
-        \\    { "name": "reviewer", "system_prompt": "You review diffs critically." }
         \\  ]
         \\}
     ;
@@ -1823,7 +1706,6 @@ test "PluginManager parses plugin manifest hooks and peer profiles" {
     try std.testing.expectEqual(@as(usize, 1), pm.plugins.items.len);
     try std.testing.expectEqualStrings("security-guard", pm.plugins.items[0].name);
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
-    try std.testing.expect(pm.findPeerProfile("reviewer") != null);
 }
 
 test "PluginManager loads typed config features without parsing config files" {
@@ -1832,7 +1714,7 @@ test "PluginManager loads typed config features without parsing config files" {
     var cfg: config.UserConfig = .{};
     defer cfg.deinit(gpa);
     try config.parseConfigJson(gpa,
-        \\{"disabled_plugins":["peers"],"hooks":[{"event":"pre_turn","command":"true"}],"peer_profiles":[{"name":"reviewer","system_prompt":"Review"}]}
+        \\{"disabled_plugins":["approvals"],"hooks":[{"event":"pre_turn","command":"true"}]}
     , &cfg);
 
     var pm = PluginManager.init(gpa, io);
@@ -1847,50 +1729,11 @@ test "PluginManager loads typed config features without parsing config files" {
     try pm.loadConfigFeatures(&cfg, &hr, &mm, .project, null);
     pm.applyDisabledConfig();
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
-    try std.testing.expect(pm.findPeerProfile("reviewer") != null);
-    try std.testing.expect(!pm.isPluginEnabled("peers"));
+    try std.testing.expect(!pm.isPluginEnabled("approvals"));
 
     try pm.reload(&hr, &mm, &cfg, null);
     try std.testing.expectEqual(@as(usize, 1), hr.shell_hooks.items.len);
-    try std.testing.expectEqual(@as(usize, 1), pm.peer_profiles.items.len);
-    try std.testing.expect(!pm.isPluginEnabled("peers"));
-}
-
-test "PluginManager keeps project manifest peers ahead of global config" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer gpa.free(home);
-    try tmp.dir.createDirPath(io, ".badger");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = ".badger/config.json",
-        .data = "{\"peer_profiles\":[{\"name\":\"reviewer\",\"system_prompt\":\"global\"}]}",
-    });
-    var cfg = config.loadGlobalUserConfig(gpa, io, home);
-    defer cfg.deinit(gpa);
-
-    var pm = PluginManager.init(gpa, io);
-    defer pm.deinit();
-    var hr = hooks.HookRegistry.init(gpa, io);
-    defer hr.deinit();
-    var mm = mcp.McpManager.init(gpa, io);
-    defer mm.deinit();
-
-    try pm.registerBuiltins();
-    try pm.loadConfigFeatures(&cfg, &hr, &mm, .project, null);
-    try pm.parseManifestJson(
-        "{\"name\":\"project-plugin\",\"peer_profiles\":[{\"name\":\"reviewer\",\"system_prompt\":\"project\"}]}",
-        "project/plugin.json",
-        "project-plugin",
-        &hr,
-        &mm,
-        true,
-    );
-    try pm.loadConfigFeatures(&cfg, &hr, &mm, .global, null);
-    const reviewer = pm.findPeerProfile("reviewer").?;
-    try std.testing.expectEqualStrings("project", reviewer.system_prompt);
+    try std.testing.expect(!pm.isPluginEnabled("approvals"));
 }
 
 test "PluginManager routes MCP prompts to project manifests before global config" {
@@ -1977,19 +1820,18 @@ test "PluginManager registers built-ins and respects disable toggle" {
 
     try pm.registerBuiltins();
     try std.testing.expect(pm.isPluginEnabled("core-tools"));
-    try std.testing.expect(pm.isPluginEnabled("peers"));
     try std.testing.expect(pm.isPluginEnabled("approvals"));
     for (pm.plugins.items) |p| try std.testing.expectEqualStrings(@import("build_options").version, p.version);
 
     var defs: std.ArrayList(types.ToolDef) = .empty;
     defer defs.deinit(gpa);
     try pm.appendToolDefs(&defs);
-    try std.testing.expectEqual(tools.builtin_tool_defs.len + tools.peer_tool_defs.len, defs.items.len);
+    try std.testing.expectEqual(tools.builtin_tool_defs.len, defs.items.len);
 
-    try std.testing.expect(pm.setPluginEnabled("peers", false));
+    try std.testing.expect(pm.setPluginEnabled("core-tools", false));
     defs.clearRetainingCapacity();
     try pm.appendToolDefs(&defs);
-    try std.testing.expectEqual(tools.builtin_tool_defs.len, defs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), defs.items.len);
 }
 
 test "End-to-end RPC plugin todo-board: tools, hooks, commands, and 3-tier UI" {
@@ -2065,12 +1907,12 @@ test "End-to-end RPC plugin todo-board: tools, hooks, commands, and 3-tier UI" {
     try std.testing.expectEqual(@as(usize, 1), hr.plugin_hooks.items.len);
 
     // 1. Plugin tool calls + Tier-2 render_lines + Tier-1 status/widget/notify
-    var out1 = (try pm.tryCallTool("todo_add", "{\"text\":\"Build plugin runtime\"}", .{})).?;
+    var out1 = (try pm.tryCallTool("todo_add", "{\"text\":\"Build plugin runtime\"}")).?;
     defer out1.deinit(gpa);
     try std.testing.expect(!out1.is_error);
     try std.testing.expect(out1.render_lines.len >= 1);
 
-    var out2 = (try pm.tryCallTool("todo_add", "{\"text\":\"Write tests\"}", .{})).?;
+    var out2 = (try pm.tryCallTool("todo_add", "{\"text\":\"Write tests\"}")).?;
     defer out2.deinit(gpa);
     try std.testing.expect(!out2.is_error);
     try std.testing.expectEqual(@as(usize, 2), mock_state.notify_count);
@@ -2194,7 +2036,7 @@ test "PluginManager inline virtual plugin skills" {
         pm.plugins.items[0].enabled = case.enabled;
         const args = try std.fmt.allocPrint(gpa, "{{\"path\":\"{s}\",\"limit\":1}}", .{case.path});
         defer gpa.free(args);
-        var result = (try PluginManager.callCoreToolsProvider(&pm, .{}, "read_file", args)).?;
+        var result = (try PluginManager.callCoreToolsProvider(&pm, "read_file", args)).?;
         defer result.deinit(gpa);
         try std.testing.expectEqual(case.is_error, result.is_error);
         try std.testing.expect(std.mem.indexOf(u8, result.output, case.output) != null);
@@ -2214,10 +2056,10 @@ test "PluginManager dispatches core-tools through ToolProvider and respects disa
 
     try pm.registerBuiltins();
 
-    var out = (try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}", .{})).?;
+    var out = (try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}")).?;
     defer out.deinit(gpa);
     try std.testing.expect(!out.is_error);
 
     try std.testing.expect(try pm.togglePlugin("core-tools", false, &hr, &mm));
-    try std.testing.expect((try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}", .{})) == null);
+    try std.testing.expect((try pm.tryCallTool("list_files", "{\"path\":\"src\",\"max_files\":3}")) == null);
 }

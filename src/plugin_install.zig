@@ -6,7 +6,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const manifest_limit = 512 * 1024;
-const builtin_names = [_][]const u8{ "core-tools", "peers", "approvals" };
+const builtin_names = [_][]const u8{ "core-tools", "approvals" };
 
 pub const usage =
     \\Usage:
